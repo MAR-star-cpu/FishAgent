@@ -1,3 +1,4 @@
+import { TrendPanel, WatchPanel } from './TrendPanel';
 import { useState, useEffect } from 'react';
 import type { ProductsApi } from '../api';
 import type { HotProductsVM } from '../types';
@@ -134,8 +135,15 @@ export function HotProductsPanel({ api, accountId, onBack }: Props) {
           </button>
         </p>
       ) : visible && data ? (
-        <Ranking data={data} market={market} category={category} />
+        <>
+          {' '}
+          <Ranking data={data} market={market} category={category} />
+          {data.trend && <TrendPanel key={data.generatedAt} trend={data.trend} />}
+        </>
       ) : null}
+      {market && (
+        <WatchPanel api={api} accountId={accountId} data={!busy && !error && visible ? data : undefined} />
+      )}
     </article>
   );
 }

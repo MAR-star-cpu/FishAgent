@@ -23,6 +23,17 @@ describe('products canonical API adapter', () => {
     expect(detail.id).toBe('product-1');
   });
 
+  it('sends monitor updates with an account scope and idempotency key', async () => {
+    const api = createProductsApi({ async get<T>() { throw new Error('unexpected read'); },
+      async post<T>(path: string, body?: unknown, init?: RequestInit) {
+        expect(path).toBe('/api/v1/products/hot/watches?accountId=a');
+        expect(new Headers(init?.headers).get('Idempotency-Key')).toMatch(/^hot-watch-/);
+        expect(body).toMatchObject({kind:'price',topic:'123',threshold:150});
+        return {success:true,data:{wechat:true,items:[]}} as T;
+      }});
+    expect((await api.watches('a',{action:'save',kind:'price',topic:'123',threshold:150})).wechat).toBe(true);
+  });
+
   it('reads category hot-product aggregates with scoped query parameters', async () => {
     const calls: string[] = [];
     const api = createProductsApi({ async get<T>(path: string) { calls.push(path); return { success: true, data: { accountId: 'account-1', generatedAt: '2026-12-19T00:00:00.000Z', source: 'synced-product-details', measuredProductCount: 2, totalProductCount: 3, categories: [], products: [] } } as T; } });

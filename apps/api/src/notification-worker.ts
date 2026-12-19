@@ -92,7 +92,7 @@ export class NotificationWorker {
         if (row.issue !== issue)
           await db.query(
             `update accounts.notification_jobs set status='cancelled'
-          where admin_id=$1 and account_id=$2 and status='queued' and event<>'test'`,
+          where admin_id=$1 and account_id=$2 and status='queued' and event not in ('test','breakout','price')`,
             ids,
           );
         if (!event || !p) continue;
@@ -127,6 +127,7 @@ export class NotificationWorker {
         job.event,
         job.display_name || '闲鱼账号',
         job.created_at,
+        job.hot_message,
       );
     } catch {
       status = job.attempts >= 5 ? 'failed' : 'queued';
