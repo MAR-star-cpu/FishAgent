@@ -259,3 +259,15 @@ FishAgent 采用 **GNU Affero General Public License v3.0（AGPL-3.0-only）** �
 ## 版本与分支
 
 首个版本标签为 `v0.1.0`，采用带说明的 Git tag。`main` 为默认交付分支，所有变更必须通过 PR 合入，禁止直接推送、强制推送和删除，管理员同样受保护。仅为该分支上的已合并提交创建正式版本 tag。
+
+## 闲鱼账号掉线提醒
+
+升级时在仓库根目录执行 `npm ci` 和 `npm run db:migrate`，确认 PostgreSQL 已应用 083，API 和 Worker 使用相同且稳定的 `CREDENTIAL_ENCRYPTION_KEY`。启动新版前端、API 和 Worker。
+
+在「设置 → 消息通知」核对当前闲鱼账号。可同时开启两个渠道，每个账号分别保存。
+
+- 微信使用 [PushPlus](https://www.pushplus.plus/doc/guide/use.html)。绑定服务号后填写个人 Token。账号昵称、事件和时间会发给此第三方。
+- 邮件支持 QQ、163、126 或 Gmail 发件。开通 SMTP，填写发件地址、授权码或应用专用密码和收件地址。请勿填写邮箱登录密码。
+- 保存后点击「测试微信」或「测试邮件」，两次测试间隔至少 10 秒。查看「最近通知」并在手机或邮箱核对是否收到。关闭渠道并保存会清除该渠道的配置凭证。
+
+监测到掉线持续 1 分钟后提醒，过期或安全验证在检测到时提醒。异常持续 15 分钟再提醒一次，稳定恢复后发送恢复通知。关闭网页后仍可推送，Worker 或数据库停机期间无法推送。详见[运维和验证记录](docs/operations/account-health-alerts-20261219.md)。

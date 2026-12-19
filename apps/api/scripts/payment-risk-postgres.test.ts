@@ -57,14 +57,16 @@ test('Postgres risk episode, durable payment lease and delivery guard remain ato
     assert.equal((await first.getAccount(admin.id, account.id))?.status, 'degraded');
     await first.clearAccountDegraded({ adminId: admin.id, accountId: account.id, source: 'order.detail', startedAt: new Date(Date.now() + 1000).toISOString() });
     assert.equal((await second.getAccount(admin.id, account.id))?.status, 'connected');
-    assert.equal(await first.flushAccountRiskAlerts(10), 4);
+    assert.equal(await first.flushAccountRiskAlerts(10), 6);
     assert.equal(await second.flushAccountRiskAlerts(10), 0);
     const notifications = await second.listRiskNotifications(admin.id);
-    assert.equal(notifications.length, 4);
+    assert.equal(notifications.length, 6);
+    assert.equal(notifications.filter((item) => item.eventType === 'transport_disconnected').length, 1);
+    assert.equal(notifications.filter((item) => item.eventType === 'transport_reconnected').length, 1);
     assert.equal(await first.acknowledgeRiskNotification(admin.id, notifications[0]!.id), true);
-    assert.equal((await second.listRiskNotifications(admin.id)).length, 3);
+    assert.equal((await second.listRiskNotifications(admin.id)).length, 5);
     const audited = await first.pool.query("select count(*)::int as count from observability.audit_events where account_id=$1 and action like 'account.risk.%'", [account.id]);
-    assert.equal(Number(audited.rows[0].count), 4);
+    assert.equal(Number(audited.rows[0].count), 6);
 
     const input = { adminId: admin.id, accountId: account.id, eventRef: 'event-1', orderNo: '2503688126356636370', buyerRef: 'buyer-1', itemRef: 'item-1', conversationRef: 'conversation-1', receivedAt: new Date().toISOString() };
     const inserted = await first.enqueuePaymentEvent(input);

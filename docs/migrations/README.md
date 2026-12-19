@@ -2,6 +2,20 @@
 
 本目录记录阶段 5 新增迁移的 apply、verify、回滚边界和已有 PostgreSQL volume 处理方式。迁移脚本实际位于 `apps/api/migrations/`，本文件不替代 SQL。
 
+## 081_account_transport_alerts.sql
+
+- 内容：为账号连接故障增加 `transport_episode`，并允许风险通知事件 `transport_disconnected` 与 `transport_reconnected`。
+- Apply：`npm run db:migrate`。迁移使用幂等 DDL，已有 PostgreSQL volume 必须显式执行迁移。
+- Verify：连接从 `connected` 变为 `disconnected` 或 `failed` 时只生成一条断开通知，恢复连接后生成一条恢复通知，重复状态回调不重复生成。
+- Rollback：先回退应用并停止新的连接通知写入，保留历史通知和 `transport_episode` 字段。不要在已有通知数据的数据库上直接删除字段或缩减事件约束。
+
+## 082_account_alert_webhook.sql
+
+- 内容：为账号风险通知增加 Webhook 投递状态、重试次数、下一次重试时间和错误摘要。
+- Apply：`npm run db:migrate`。迁移使用幂等 DDL，已有 PostgreSQL volume 必须显式执行迁移。
+- Verify：配置 `ACCOUNT_ALERT_WEBHOOK_URL` 后，Worker 对待发送告警执行 HTTP POST。非 2xx 或超时最多重试 8 次，成功后停止重试。未配置 URL 时不发送外部请求。
+- Rollback：先将 `ACCOUNT_ALERT_WEBHOOK_URL` 置空并回退应用，保留投递字段和历史状态。不要直接删除已有投递字段。
+
 ## 043_workspace_confirmations.sql
 
 - 归属切片：WS-VS-02 / `S4-VS6B` 商品发布确认子片。
@@ -39,3 +53,7 @@
 - Apply：`npm run db:migrate`。迁移是幂等 DDL；发布时先应用迁移再启动允许多次确认的 API。
 - Verify：`node apps/api/scripts/workspace-confirmation-postgres-smoke.mjs` 在隔离 PostgreSQL 完整迁移后，验证同一 Run/Step 第一张卡确认、第二张卡创建和最新卡回读。
 - Rollback：先停用新的多次确认写入并回退应用。已有一个 Run 多张历史卡时不可直接重建旧唯一约束；保留 049 的扩展 schema，待备份和历史数据兼容方案审定后再做 DDL 回退。
+
+## 083 账号通知渠道
+
+执行 `npm run db:migrate` 创建 accounts.notification_settings 和 accounts.notification_jobs。用户与账号组合隔离密文、配置版本、异常计时和投递历史。旧应用忽略新增表。082 在首次加列时禁用历史 Webhook，重复执行不再重置待重试任务。隔离库验证见 apps/api/scripts/notification-postgres.test.ts。回退时停止新版 Worker，回退应用并保留表和加密密钥，重新启用前检查待发送任务。

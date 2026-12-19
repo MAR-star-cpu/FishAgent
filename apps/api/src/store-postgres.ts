@@ -382,17 +382,26 @@ export class PostgresStore implements Store {
     } catch (error) { await client.query('rollback'); throw error; } finally { client.release(); }
   }
   async setAccountTransport(input: { adminId: string; accountId: string; status: 'connecting' | 'connected' | 'disconnected' | 'failed'; expectedGeneration?: number }): Promise<void> {
-    const updated = await this.pool.query(`with previous as materialized (select id,transport_status from accounts.accounts where id=$2), updated as (
+    const updated = await this.pool.query(`with previous as materialized (select id,transport_status,transport_episode from accounts.accounts where id=$2 for update), updated as (
       update accounts.accounts a set transport_status=$3,transport_seen_at=case when $3='connected' then now() else transport_seen_at end,
+      transport_episode=case when $3<>'connected' and previous.transport_status='connected' then coalesce(a.transport_episode,gen_random_uuid())
+        when $3='connected' then null else a.transport_episode end,
       status=case when a.risk_episode is not null or a.status in ('disabled','expired','verification_required') then a.status
         when $3='connected' and a.status in ('pending','disconnected','connected') then 'connected'
         when $3<>'connected' and a.status='connected' then 'disconnected' else a.status end,
       last_connected_at=case when $3='connected' then now() else last_connected_at end,updated_at=now()
       from previous where a.id=previous.id and a.deletion_started_at is null and ($4::bigint is null or a.credential_generation=$4)
         and exists(select 1 from auth.account_scopes s where s.admin_id=$1 and s.account_id=a.id and s.status='active' and (s.expires_at is null or s.expires_at>now()))
-      returning previous.transport_status as old_status) select old_status from updated`,
+      returning previous.transport_status as old_status, previous.id as account_id, a.transport_episode as new_episode, previous.transport_episode as old_episode),
+      alerts as (
+        insert into accounts.risk_alert_outbox(account_id,episode,event_type)
+        select account_id,coalesce(new_episode,old_episode),
+          case when new_episode is null then 'transport_reconnected' else 'transport_disconnected' end
+        from updated where new_episode is distinct from old_episode on conflict do nothing
+      ) select old_status from updated`,
     [input.adminId, input.accountId, input.status, input.expectedGeneration ?? null]);
-    if (input.status === 'connected' && updated.rows[0] && updated.rows[0].old_status !== 'connected') await this.pool.query("update orders.payment_event_jobs set next_attempt_at=now(),updated_at=now() where account_id=$1 and status in ('pending','resolve_pending') and last_error='XIANYU_IM_NOT_READY'", [input.accountId]);
+    const row = updated.rows[0];
+    if (input.status === 'connected' && row && row.old_status !== 'connected') await this.pool.query("update orders.payment_event_jobs set next_attempt_at=now(),updated_at=now() where account_id=$1 and status in ('pending','resolve_pending') and last_error='XIANYU_IM_NOT_READY'", [input.accountId]);
   }
   async flushAccountRiskAlerts(limit: number): Promise<number> {
     const client = await this.pool.connect();
@@ -417,15 +426,34 @@ export class PostgresStore implements Store {
       return delivered;
     } catch (error) { await client.query('rollback'); throw error; } finally { client.release(); }
   }
-  async listRiskNotifications(adminId: string): Promise<Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string }>> {
+  async listAccountAlertWebhookCandidates(limit: number): Promise<Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected'; episode: string; createdAt: string; attempts: number }>> {
+    const result = await this.pool.query(`select id,account_id,event_type,episode,created_at,webhook_attempts
+      from accounts.risk_alert_outbox
+      where webhook_status='pending' and webhook_next_attempt_at<=now() and webhook_attempts<8
+      order by webhook_next_attempt_at,created_at
+      limit $1`, [Math.max(1, Math.min(100, limit))]);
+    return result.rows.map((row) => ({ id: String(row.id), accountId: String(row.account_id), eventType: row.event_type as 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected', episode: String(row.episode), createdAt: dateIso(row.created_at), attempts: Number(row.webhook_attempts ?? 0) }));
+  }
+  async markAccountAlertWebhookSent(id: string): Promise<boolean> {
+    const result = await this.pool.query("update accounts.risk_alert_outbox set webhook_status='sent',webhook_sent_at=now(),webhook_last_error=null where id=$1 and webhook_status='pending'", [id]);
+    return (result.rowCount ?? 0) === 1;
+  }
+  async markAccountAlertWebhookRetry(id: string, errorCode: string, nextAttemptAt: string): Promise<boolean> {
+    const result = await this.pool.query(`update accounts.risk_alert_outbox
+      set webhook_attempts=webhook_attempts+1,webhook_last_error=$2,webhook_next_attempt_at=$3::timestamptz,
+      webhook_status=case when webhook_attempts+1>=8 then 'disabled' else 'pending' end
+      where id=$1 and webhook_status='pending'`, [id, errorCode.slice(0, 160), nextAttemptAt]);
+    return (result.rowCount ?? 0) === 1;
+  }
+  async listRiskNotifications(adminId: string): Promise<Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected'; createdAt: string }>> {
     const result = await this.pool.query(`select n.alert_id,n.account_id,n.event_type,n.created_at from accounts.risk_notifications n
-      where n.admin_id=$1 and n.read_at is null and exists(select 1 from auth.account_scopes s where s.admin_id=$1 and s.account_id=n.account_id and s.status='active')
+      where n.admin_id=$1 and n.read_at is null and exists(select 1 from auth.account_scopes s where s.admin_id=$1 and s.account_id=n.account_id and s.status='active' and (s.expires_at is null or s.expires_at>now()))
       order by n.created_at desc limit 100`, [adminId]);
-    return result.rows.map((row) => ({ id: String(row.alert_id), accountId: String(row.account_id), eventType: row.event_type as 'verification_required' | 'verification_cleared', createdAt: dateIso(row.created_at) }));
+    return result.rows.map((row) => ({ id: String(row.alert_id), accountId: String(row.account_id), eventType: row.event_type as 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected', createdAt: dateIso(row.created_at) }));
   }
   async acknowledgeRiskNotification(adminId: string, id: string): Promise<boolean> {
     const result = await this.pool.query(`update accounts.risk_notifications n set read_at=now() where n.alert_id=$2 and n.admin_id=$1 and n.read_at is null
-      and exists(select 1 from auth.account_scopes s where s.admin_id=$1 and s.account_id=n.account_id and s.status='active')`, [adminId, id]);
+      and exists(select 1 from auth.account_scopes s where s.admin_id=$1 and s.account_id=n.account_id and s.status='active' and (s.expires_at is null or s.expires_at>now()))`, [adminId, id]);
     return (result.rowCount ?? 0) === 1;
   }
   async withAccountArtifactWrite<T>(key: string, work: () => Promise<T>): Promise<T> {
@@ -2752,7 +2780,7 @@ export class PostgresStore implements Store {
     const transportSeenAt = iso(row.transport_seen_at);
     const transportFresh = row.transport_status === 'connected' && transportSeenAt !== undefined && Date.parse(transportSeenAt) > Date.now() - 15_000;
     const status = row.risk_episode ? 'verification_required' : ['disabled', 'expired'].includes(String(row.status)) ? row.status as AccountRecord['status'] : row.degraded_source ? 'degraded' : row.status === 'connected' && !transportFresh ? 'disconnected' : row.status as AccountRecord['status'];
-    return { credentialGeneration: Number(row.credential_generation ?? 1), id: String(row.id), platform: String(row.platform), sellerRef: String(row.seller_ref), displayName: row.display_name ? String(row.display_name) : undefined, remark: row.remark ? String(row.remark) : undefined, avatarUrl: row.avatar_url ? String(row.avatar_url) : undefined, platformUserId: row.platform_user_id ? String(row.platform_user_id) : undefined, status, createdAt: new Date(String(row.created_at)).toISOString(), updatedAt: new Date(String(row.updated_at)).toISOString(), lastConnectedAt: iso(row.last_connected_at), riskCode: row.risk_code ? String(row.risk_code) : undefined, riskSource: row.risk_source ? String(row.risk_source) : undefined, riskFirstSeenAt: iso(row.risk_first_seen_at), riskLastSeenAt: iso(row.risk_last_seen_at), riskEpisode: row.risk_episode ? String(row.risk_episode) : undefined, degradedSource: row.degraded_source ? String(row.degraded_source) : undefined, degradedAt: iso(row.degraded_at), transportStatus: row.transport_status as AccountRecord['transportStatus'], transportSeenAt };
+    return { credentialGeneration: Number(row.credential_generation ?? 1), id: String(row.id), platform: String(row.platform), sellerRef: String(row.seller_ref), displayName: row.display_name ? String(row.display_name) : undefined, remark: row.remark ? String(row.remark) : undefined, avatarUrl: row.avatar_url ? String(row.avatar_url) : undefined, platformUserId: row.platform_user_id ? String(row.platform_user_id) : undefined, status, createdAt: new Date(String(row.created_at)).toISOString(), updatedAt: new Date(String(row.updated_at)).toISOString(), lastConnectedAt: iso(row.last_connected_at), riskCode: row.risk_code ? String(row.risk_code) : undefined, riskSource: row.risk_source ? String(row.risk_source) : undefined, riskFirstSeenAt: iso(row.risk_first_seen_at), riskLastSeenAt: iso(row.risk_last_seen_at), riskEpisode: row.risk_episode ? String(row.risk_episode) : undefined, degradedSource: row.degraded_source ? String(row.degraded_source) : undefined, degradedAt: iso(row.degraded_at), transportStatus: row.transport_status as AccountRecord['transportStatus'], transportSeenAt, transportEpisode: row.transport_episode ? String(row.transport_episode) : undefined };
   }
   private toProduct(row: Row): ProductRecord {
     const attributes = row.attributes_json && typeof row.attributes_json === 'object' && !Array.isArray(row.attributes_json) ? row.attributes_json as Record<string, unknown> : {};

@@ -133,8 +133,8 @@ export class MemoryStore implements Store {
   private readonly deliveryGuards = new Map<string, { executionKey: string; status: 'active' | 'unknown' }>();
   private readonly deliveryConfirmations = new Map<string, { executionKey: string; noLogisticsForm: boolean; tradeText?: string }>();
   private readonly deliverySteps = new Map<string, { executionKey: string; status: 'sending' | 'succeeded' | 'unknown'; externalRef?: string }>();
-  private readonly riskAlerts = new Map<string, { id: string; accountId: string; episode: string; eventType: 'verification_required' | 'verification_cleared'; delivered: boolean }>();
-  private readonly riskNotifications = new Map<string, { id: string; adminId: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string; read: boolean }>();
+  private readonly riskAlerts = new Map<string, { id: string; accountId: string; episode: string; eventType: 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected'; delivered: boolean; webhookStatus: 'pending' | 'sent' | 'disabled'; webhookAttempts: number; webhookNextAttemptAt: string; webhookLastError?: string; webhookSentAt?: string }>();
+  private readonly riskNotifications = new Map<string, { id: string; adminId: string; accountId: string; eventType: 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected'; createdAt: string; read: boolean }>();
   private readonly healthSignals = new Map<string, { accountId: string; kind: 'verification_required' | 'degraded'; source: string; code?: string; episode?: string; revision?: string; seenAt: string; recoveryRequest?: VerificationRecoveryRequest }>();
   private readonly deliveryRecords = new Map<string, DeliveryRecord>();
   private readonly automationExecutions = new Map<string, AutomationExecutionLedgerRecord>();
@@ -312,7 +312,7 @@ export class MemoryStore implements Store {
     account.riskLastSeenAt = now;
     account.updatedAt = now;
     const key = `${account.id}:${account.riskEpisode}:verification_required`;
-    if (!this.riskAlerts.has(key)) this.riskAlerts.set(key, { id: createId(), accountId: account.id, episode: account.riskEpisode!, eventType: 'verification_required', delivered: false });
+    if (!this.riskAlerts.has(key)) this.riskAlerts.set(key, this.createRiskAlert(account.id, account.riskEpisode!, 'verification_required'));
     return { ...account };
   }
   async listAccountVerificationRisks(adminId: string, accountId: string): Promise<AccountVerificationRisk[]> {
@@ -346,8 +346,11 @@ export class MemoryStore implements Store {
     account.updatedAt = new Date().toISOString();
     for (const job of this.paymentEvents.values()) if (job.accountId === account.id && ['pending', 'resolve_pending'].includes(job.status) && /ACCOUNT_NOT_READY|ACCOUNT_VALIDATION_REQUIRED|SESSION_EXPIRED|CREDENTIAL_MISSING|MTOP_RETRY_EXHAUSTED/.test(job.lastError ?? '')) job.nextAttemptAt = account.updatedAt;
     const key = `${account.id}:${input.episode}:verification_cleared`;
-    if (!this.riskAlerts.has(key)) this.riskAlerts.set(key, { id: createId(), accountId: account.id, episode: input.episode, eventType: 'verification_cleared', delivered: false });
+    if (!this.riskAlerts.has(key)) this.riskAlerts.set(key, this.createRiskAlert(account.id, input.episode, 'verification_cleared'));
     return { ...account };
+  }
+  private createRiskAlert(accountId: string, episode: string, eventType: 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected') {
+    return { id: createId(), accountId, episode, eventType, delivered: false, webhookStatus: 'pending' as const, webhookAttempts: 0, webhookNextAttemptAt: new Date().toISOString() };
   }
   async flushAccountRiskAlerts(limit: number): Promise<number> {
     const pending = [...this.riskAlerts.values()].filter((alert) => !alert.delivered).slice(0, limit);
@@ -362,7 +365,30 @@ export class MemoryStore implements Store {
     }
     return delivered;
   }
-  async listRiskNotifications(adminId: string): Promise<Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string }>> {
+  async listAccountAlertWebhookCandidates(limit: number): Promise<Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected'; episode: string; createdAt: string; attempts: number }>> {
+    const now = Date.now();
+    return [...this.riskAlerts.values()]
+      .filter((alert) => alert.webhookStatus === 'pending' && Date.parse(alert.webhookNextAttemptAt) <= now && alert.webhookAttempts < 8)
+      .slice(0, Math.max(1, Math.min(100, limit)))
+      .map((alert) => ({ id: alert.id, accountId: alert.accountId, eventType: alert.eventType, episode: alert.episode, createdAt: new Date().toISOString(), attempts: alert.webhookAttempts }));
+  }
+  async markAccountAlertWebhookSent(id: string): Promise<boolean> {
+    const alert = [...this.riskAlerts.values()].find((item) => item.id === id);
+    if (!alert || alert.webhookStatus !== 'pending') return false;
+    alert.webhookStatus = 'sent';
+    alert.webhookSentAt = new Date().toISOString();
+    return true;
+  }
+  async markAccountAlertWebhookRetry(id: string, errorCode: string, nextAttemptAt: string): Promise<boolean> {
+    const alert = [...this.riskAlerts.values()].find((item) => item.id === id);
+    if (!alert || alert.webhookStatus !== 'pending') return false;
+    alert.webhookAttempts += 1;
+    alert.webhookLastError = errorCode.slice(0, 160);
+    alert.webhookNextAttemptAt = nextAttemptAt;
+    if (alert.webhookAttempts >= 8) alert.webhookStatus = 'disabled';
+    return true;
+  }
+  async listRiskNotifications(adminId: string): Promise<Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected'; createdAt: string }>> {
     const result = [];
     for (const notification of this.riskNotifications.values()) if (notification.adminId === adminId && !notification.read && await this.hasAccountScope(adminId, notification.accountId)) result.push({ id: notification.id, accountId: notification.accountId, eventType: notification.eventType, createdAt: notification.createdAt });
     return result.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 100);
@@ -378,11 +404,21 @@ export class MemoryStore implements Store {
     if (!account) return;
     if (input.expectedGeneration !== undefined && (account.credentialGeneration ?? 1) !== input.expectedGeneration) return;
     const wasConnected = account.transportStatus === 'connected';
+    const previousEpisode = account.transportEpisode;
     account.transportStatus = input.status;
     if (input.status === 'connected') account.transportSeenAt = new Date().toISOString();
     if (!account.riskEpisode && !['disabled', 'expired', 'verification_required'].includes(account.status)) {
       if (input.status === 'connected' && ['pending', 'disconnected', 'connected'].includes(account.status)) account.status = 'connected';
       else if (input.status !== 'connected' && account.status === 'connected') account.status = 'disconnected';
+    }
+    if (wasConnected && input.status !== 'connected') {
+      account.transportEpisode = createId();
+      const key = `${account.id}:${account.transportEpisode}:transport_disconnected`;
+      this.riskAlerts.set(key, this.createRiskAlert(account.id, account.transportEpisode, 'transport_disconnected'));
+    } else if (!wasConnected && input.status === 'connected' && previousEpisode) {
+      const key = `${account.id}:${previousEpisode}:transport_reconnected`;
+      this.riskAlerts.set(key, this.createRiskAlert(account.id, previousEpisode, 'transport_reconnected'));
+      account.transportEpisode = undefined;
     }
     account.updatedAt = new Date().toISOString();
     if (input.status === 'connected' && !wasConnected) for (const job of this.paymentEvents.values()) if (job.accountId === input.accountId && (job.status === 'pending' || job.status === 'resolve_pending') && job.lastError === 'XIANYU_IM_NOT_READY') job.nextAttemptAt = new Date().toISOString();

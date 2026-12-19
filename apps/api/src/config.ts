@@ -67,6 +67,8 @@ export interface AppConfig {
   autoReplyOutcomeReviewWorkerPollMs: number;
   autoReplyOutcomeReviewWorkerBatchSize: number;
   autoReplyOutcomeReviewWorkerLeaseSeconds: number;
+  accountAlertWebhookUrl?: string;
+  accountAlertWebhookTimeoutMs: number;
 }
 
 export const DEFAULT_DATABASE_URL = 'postgres://xianyu:xianyu_dev_only@127.0.0.1:5432/xianyu_agent';
@@ -146,10 +148,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     autoReplyOutcomeReviewWorkerPollMs: positiveNumber(env.AUTO_REPLY_OUTCOME_REVIEW_WORKER_POLL_MS, 1_000),
     autoReplyOutcomeReviewWorkerBatchSize: positiveNumber(env.AUTO_REPLY_OUTCOME_REVIEW_WORKER_BATCH_SIZE, 10),
     autoReplyOutcomeReviewWorkerLeaseSeconds: positiveNumber(env.AUTO_REPLY_OUTCOME_REVIEW_WORKER_LEASE_SECONDS, 60),
+    accountAlertWebhookUrl: normalizeWebhookUrl(env.ACCOUNT_ALERT_WEBHOOK_URL),
+    accountAlertWebhookTimeoutMs: positiveNumber(env.ACCOUNT_ALERT_WEBHOOK_TIMEOUT_MS, 8_000),
     autoReplyAgent,
     productAutomationExecutionMode: productAutomationLive.executionMode,
     productAutomationLiveConfirmed: productAutomationLive.liveConfirmed,
   };
+}
+
+function normalizeWebhookUrl(value: string | undefined): string | undefined {
+  const raw = value?.trim();
+  if (!raw) return undefined;
+  try {
+    const url = new URL(raw);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.toString() : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function normalizeWireApi(value: string | undefined): ModelWireApi {
