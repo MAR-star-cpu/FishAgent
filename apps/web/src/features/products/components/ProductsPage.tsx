@@ -9,6 +9,7 @@ import { ProductDetailPanel } from './ProductDetailPanel';
 import { ProductDrawer } from './ProductDrawer';
 import { ProductListStateView } from './ProductStateView';
 import { ProductTable } from './ProductTable';
+import { HotProductsPanel } from './HotProductsPanel';
 import { ProductToolbar } from './ProductToolbar';
 import { ProductKnowledgeBaseModal } from './ProductKnowledgeBaseModal';
 import { XianyuDetailDrawer } from './XianyuDetailDrawer';
@@ -38,6 +39,7 @@ function AccountProductsPage({ api: providedApi, automationApi: providedAutomati
   const currentAccountId = accountId;
   const scopedAccountId = accountId;
   const controller = useProductsController({ api, initialFilters: { accountId: scopedAccountId, sortBy: 'xianyuOrder', sortOrder: 'asc' } });
+  const [view, setView] = useState<'catalog' | 'hot'>('catalog');
   const [drawer, setDrawer] = useState<{ mode: 'create' | 'edit'; product?: NonNullable<typeof controller.detail.data> } | null>(null);
   const [selectedProductIds, setSelectedProductIds] = useState<string[]>([]);
   const [automationProductId, setAutomationProductId] = useState<string | undefined>();
@@ -70,6 +72,7 @@ function AccountProductsPage({ api: providedApi, automationApi: providedAutomati
 
   useEffect(() => {
     setFilters((previous) => previous.accountId === scopedAccountId ? previous : { ...previous, accountId: scopedAccountId, page: 1 });
+    setView('catalog');
     setDrawer(null);
     setAutomationProductId(undefined);
     setKnowledgeBaseProductId(undefined);
@@ -145,8 +148,9 @@ function AccountProductsPage({ api: providedApi, automationApi: providedAutomati
 
   return (
     <section className="page-stack products-domain" data-products-domain>
+      {view === 'hot' ? <HotProductsPanel api={api} accountId={currentAccountId} onBack={() => setView('catalog')} /> : <>
       <article className="card panel products-panel">
-        <ProductToolbar currentAccount={currentAccount} contextLoading={accountsLoading} contextError={accountsError} contextMissing={contextMissing} filters={controller.filters} phase={controller.state.phase} syncing={controller.mutation.phase === 'saving'} selectedCount={selectedProductIds.length} onKeywordChange={controller.setKeyword} onStatusChange={(status) => controller.setFilters((previous) => ({ ...previous, status, page: 1 }))} onRefresh={controller.reload} onSync={() => { if (currentAccountId) void controller.syncFromXianyu(currentAccountId); }} onCreate={() => { if (!currentAccountId) return; openProductEditor({ mode: 'create' }); }} onChooseAccount={() => { window.history.pushState({}, '', buildAccountsReauthorizePath()); window.dispatchEvent(new PopStateEvent('popstate')); }} onBatchConfigure={openBatchAutomation} />
+        <ProductToolbar currentAccount={currentAccount} contextLoading={accountsLoading} contextError={accountsError} contextMissing={contextMissing} filters={controller.filters} phase={controller.state.phase} syncing={controller.mutation.phase === 'saving'} selectedCount={selectedProductIds.length} onKeywordChange={controller.setKeyword} onStatusChange={(status) => controller.setFilters((previous) => ({ ...previous, status, page: 1 }))} onRefresh={controller.reload} onSync={() => { if (currentAccountId) void controller.syncFromXianyu(currentAccountId); }} onCreate={() => { if (!currentAccountId) return; openProductEditor({ mode: 'create' }); }} onChooseAccount={() => { window.history.pushState({}, '', buildAccountsReauthorizePath()); window.dispatchEvent(new PopStateEvent('popstate')); }} onBatchConfigure={openBatchAutomation} onOpenHot={() => setView('hot')} />
         {controller.mutation.error && <div className="products-inline-error" role="alert">{controller.mutation.error.message}</div>}
         {controller.state.phase === 'success' && pageData && <ProductTable products={products} page={pageData.page} totalPages={pageData.totalPages} total={pageData.total} sortBy={controller.filters.sortBy ?? 'xianyuOrder'} sortOrder={controller.filters.sortOrder ?? 'asc'} onSortChange={(sortBy, sortOrder) => controller.setFilters((previous) => ({ ...previous, sortBy, sortOrder, page: 1 }))} onPageChange={(page) => controller.setFilters((previous) => ({ ...previous, page }))} onOpen={openProduct} onOpenXianyuDetail={openXianyuDetail} onOpenKnowledgeBase={openKnowledgeBase} selectedIds={selectedProductIds} onToggleSelected={(productId) => setSelectedProductIds((previous) => previous.includes(productId) ? previous.filter((id) => id !== productId) : [...previous, productId])} onToggleAll={(checked) => setSelectedProductIds(checked ? products.map((product) => product.id) : [])} onOpenAutomation={(productId) => { setAutomationNotice(null); openAutomation(productId); }} automationSummary={(product) => automationSummaries[product.id] ?? { label: '读取中...', detail: '正在读取规则', tone: 'muted' }} />}
         <ProductListStateView phase={controller.state.phase} error={controller.state.error} onRetry={controller.reload} accountSelectionRequired={contextMissing} />
@@ -161,6 +165,7 @@ function AccountProductsPage({ api: providedApi, automationApi: providedAutomati
       <AutomationDrawer open={Boolean(automationProductId)} product={products.find((product) => product.id === automationProductId) ?? null} accountLabel={currentAccount?.displayName ?? '当前账号'} config={automationController.config} coupons={automationController.coupons} loadPhase={automationController.loadPhase} savePhase={automationController.savePhase} error={automationController.error} draft={automationProductId ? automationDrafts[`${currentAccountId ?? 'unknown'}:${automationProductId}`] ?? null : null} onClose={(draft) => { if (automationProductId && draft) setAutomationDrafts((previous) => ({ ...previous, [`${currentAccountId ?? 'unknown'}:${automationProductId}`]: draft })); setAutomationProductId(undefined); }} onSave={async (input) => { const result = await automationController.save(input); if (result) { await controller.reload(); if (automationProductId) setAutomationDrafts((previous) => { const next = { ...previous }; delete next[`${currentAccountId ?? 'unknown'}:${automationProductId}`]; return next; }); setAutomationNotice('商品自动化配置已保存'); setAutomationProductId(undefined); } return result; }} />
       <BatchAutomationDialog open={batchOpen} productIds={selectedProductIds} error={automationController.error} onCancel={() => setBatchOpen(false)} onSave={async (input) => { const result = await automationController.saveBatch(input); if (result) { setAutomationNotice(`已保存 ${result.updatedCount} 件商品的自动化规则`); setBatchOpen(false); setSelectedProductIds([]); } return result; }} />
       {accountsError && <div className="products-inline-error" role="alert">账号上下文加载失败：{accountsError}</div>}
+      </>}
     </section>
   );
 }

@@ -14,7 +14,7 @@ const statuses: Array<{ value: ProductStatus | 'all'; label: string }> = [
   { value: 'archived', label: '已归档' },
 ];
 
-export function ProductToolbar({ currentAccount, contextLoading, contextError, contextMissing, filters, phase, syncing, selectedCount = 0, onKeywordChange, onStatusChange, onRefresh, onSync, onCreate, onChooseAccount, onBatchConfigure }: {
+export function ProductToolbar({ currentAccount, contextLoading, contextError, contextMissing, filters, phase, syncing, selectedCount = 0, onKeywordChange, onStatusChange, onRefresh, onSync, onCreate, onChooseAccount, onBatchConfigure, onOpenHot }: {
   currentAccount?: AccountVM;
   contextLoading: boolean;
   contextError: string | null;
@@ -30,6 +30,7 @@ export function ProductToolbar({ currentAccount, contextLoading, contextError, c
   onCreate: () => void;
   onChooseAccount: () => void;
   onBatchConfigure?: () => void;
+  onOpenHot?: () => void;
 }) {
   const actionDisabled = contextLoading || contextMissing;
   return <div className="products-toolbar">
@@ -39,6 +40,7 @@ export function ProductToolbar({ currentAccount, contextLoading, contextError, c
       {contextError && <span className="products-account-error" role="alert">账号上下文加载失败</span>}
       <SearchField className="products-search" aria-label="搜索商品" value={filters.keyword ?? ''} onChange={(event) => onKeywordChange(event.target.value)} onClear={() => onKeywordChange('')} clearable placeholder="搜索商品名称或外部编号" />
       <SelectField aria-label="商品状态" className="products-status-select" value={filters.status ?? 'all'} onChange={(event) => onStatusChange(event.target.value as ProductStatus | 'all')} options={statuses} />
+      {onOpenHot && <Button variant="ghost" type="button" onClick={onOpenHot}>热点分析</Button>}
       {onBatchConfigure && <Button variant="ghost" className="products-batch-button" type="button" data-testid="batch-automation" onClick={onBatchConfigure} disabled={actionDisabled || selectedCount === 0}>批量配置自动化{selectedCount > 0 ? ` ${selectedCount}件` : ''}</Button>}
       <Button variant="ghost" type="button" data-testid="refresh-products" onClick={onRefresh} disabled={phase === 'loading' || actionDisabled}>刷新</Button>
       <Button variant="ghost" type="button" data-testid="sync-products" onClick={onSync} disabled={syncing || actionDisabled}>{syncing ? '同步中…' : '同步闲鱼'}</Button>

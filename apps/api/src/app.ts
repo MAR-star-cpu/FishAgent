@@ -1,4 +1,5 @@
 import { notificationSettings } from './notification-settings.js';
+import { hotProducts } from './hot-product-analysis.js';
 import { isRoutineAudit } from './record-retention-policy.js';
 import { VerificationRuntime, type VerificationRuntimeOptions } from './verification-runtime.js';
 import { accountOverviews } from './account-overview.js';
@@ -1752,6 +1753,10 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
         : await runtime.productKnowledgeBase.appendFromConversations(input);
       return success(ctx, { ...result, product: toProductView(result.product) });
     });
+  }
+  if (ctx.path === '/api/v1/products/hot' && ctx.method === 'GET') {
+    response.setHeader('Cache-Control','no-store');
+    return success(ctx, await hotProducts(store, products, runtime.xianyu, authContext.admin.id, ctx.query));
   }
   const productMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)$/);
   if (ctx.path === '/api/v1/products/sync' && ctx.method === 'POST') {
