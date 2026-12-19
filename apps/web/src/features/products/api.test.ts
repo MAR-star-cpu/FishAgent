@@ -23,6 +23,14 @@ describe('products canonical API adapter', () => {
     expect(detail.id).toBe('product-1');
   });
 
+  it('reads category hot-product aggregates with scoped query parameters', async () => {
+    const calls: string[] = [];
+    const api = createProductsApi({ async get<T>(path: string) { calls.push(path); return { success: true, data: { accountId: 'account-1', generatedAt: '2026-12-19T00:00:00.000Z', source: 'synced-product-details', measuredProductCount: 2, totalProductCount: 3, categories: [], products: [] } } as T; } });
+    const result = await api.getHotProducts({ accountId: 'account-1', categoryCode: 'digital', limit: 5 });
+    expect(calls[0]).toBe('/api/v1/products/hot?accountId=account-1&categoryCode=digital&limit=5');
+    expect(result).toMatchObject({ measuredProductCount: 2, totalProductCount: 3 });
+  });
+
   it('sends explicit default date sorting parameters', async () => {
     const calls: string[] = [];
     const api = createProductsApi({ async get<T>(path: string) { calls.push(path); return { success: true, data: { items: [], total: 0, page: 1, pageSize: 20, totalPages: 1 } } as T; } });

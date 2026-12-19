@@ -1,0 +1,159 @@
+.hot-panel {
+  min-width: 0;
+  overflow: auto;
+  padding: 22px;
+  color: var(--text);
+  font-size: 14px;
+}
+.hot-panel header,
+.hot-panel form,
+.hot-tabs,
+.hot-tags,
+.hot-counts {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.hot-panel header {
+  justify-content: space-between;
+}
+.hot-panel h2 {
+  margin: 0;
+  font-size: 19px;
+}
+.hot-panel p,
+.hot-panel small {
+  color: var(--sub);
+  font-size: 12px;
+  line-height: 1.65;
+}
+.hot-panel [role='alert'] {
+  color: var(--danger);
+}
+.hot-tabs {
+  margin: 16px 0;
+  border-bottom: 1px solid var(--border);
+}
+.hot-tabs button,
+.hot-tags button {
+  padding: 9px 12px;
+  background: transparent;
+  border: 0;
+  color: var(--sub);
+  font-weight: 600;
+}
+.hot-tabs button[aria-pressed='true'] {
+  color: var(--link);
+  box-shadow: inset 0 -3px var(--link);
+}
+.hot-panel input,
+.hot-panel select {
+  min-width: 0;
+  width: min(340px, 65%);
+  padding: 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: inherit;
+  background: white;
+}
+.hot-tags {
+  gap: 6px;
+  margin-top: 10px;
+}
+.hot-tags button {
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 16px;
+  background: var(--bg);
+}
+.hot-tags button:hover {
+  color: var(--link);
+}
+.hot-stats {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+}
+.hot-stats div {
+  padding: 14px;
+  background: var(--soft-blue-bg);
+  border-radius: 9px;
+  font-size: 12px;
+  color: var(--sub);
+}
+.hot-stats strong {
+  display: block;
+  margin-top: 7px;
+  font-size: 19px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.hot-panel ol {
+  padding: 0;
+}
+.hot-panel li {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 28px minmax(0, 1fr) 105px auto;
+  gap: 12px;
+  padding: 15px 0;
+  border-bottom: 1px solid var(--border);
+}
+.hot-panel li b {
+  text-align: center;
+  padding: 5px;
+  border-radius: 6px;
+  background: var(--bg);
+}
+.hot-panel li:nth-child(-n + 3) b {
+  color: white;
+  background: var(--link);
+}
+.hot-title {
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+.hot-title a {
+  color: inherit;
+}
+.hot-title small {
+  display: block;
+  font-weight: 400;
+}
+.hot-counts {
+  font-size: 13px;
+  color: var(--sub);
+}
+.hot-counts strong {
+  color: var(--link);
+}
+.hot-empty {
+  padding: 20px;
+  text-align: center;
+  background: var(--bg);
+}
+@media (max-width: 900px) {
+  .hot-panel {
+    padding: 14px;
+    flex: none;
+    overflow: visible;
+  }
+  .hot-panel li {
+    grid-template-columns: 25px minmax(0, 1fr) auto;
+    gap: 8px;
+  }
+  .hot-counts {
+    grid-column: 2/-1;
+    font-size: 12px;
+  }
+  .hot-panel form > *:first-child {
+    flex: 1;
+  }
+  .hot-stats {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.hot-panel p { margin: 10px 0; }
+.hot-panel h3 { margin: 20px 0 12px; }

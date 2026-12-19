@@ -117,6 +117,33 @@ export interface ProductFilters {
   pageSize?: number;
 }
 
+interface HotMetrics {
+  browseCount: number | null;
+  wantCount: number | null;
+  favoriteCount: number | null;
+  soldCount: number | null;
+}
+export interface HotProductItemVM extends HotMetrics {
+  productId: string;
+  itemId?: string;
+  title: string;
+  categoryCode: string;
+  priceMinor?: number;
+  detailSyncedAt?: string;
+}
+export interface HotProductsVM extends HotMetrics {
+  accountId: string;
+  generatedAt: string;
+  source: 'synced-product-details' | 'market-search';
+  keyword?: string;
+  medianPriceMinor: number | null;
+  priceCount: number;
+  measuredProductCount: number;
+  totalProductCount: number;
+  categories: Array<{ categoryCode: string; productCount: number }>;
+  products: HotProductItemVM[];
+}
+
 export interface ProductsPageVM {
   items: ProductVM[];
   total: number;

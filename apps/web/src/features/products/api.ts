@@ -1,4 +1,4 @@
-import type { ProductAssetVM, ProductCouponVM, ProductDraftInput, ProductDraftPatch, ProductFilters, ProductSkuVM, ProductStatus, ProductSyncResultVM, ProductVM, ProductsPageVM, XianyuItemDetailVM, XianyuItemImageVM, XianyuItemSellerVM } from './types';
+import type { HotProductsVM, ProductAssetVM, ProductCouponVM, ProductDraftInput, ProductDraftPatch, ProductFilters, ProductSkuVM, ProductStatus, ProductSyncResultVM, ProductVM, ProductsPageVM, XianyuItemDetailVM, XianyuItemImageVM, XianyuItemSellerVM } from './types';
 import type { ProductPostageMode, ProductPublishSpecOverride, ProductPublishSpecPreview, PublishAttachment } from './product-publish';
 
 export interface ProductsApiTransport {
@@ -9,6 +9,7 @@ export interface ProductsApiTransport {
 
 export interface ProductsApi {
   list(filters?: ProductFilters): Promise<ProductsPageVM>;
+  getHotProducts(input: { source?: 'market' | 'shop'; keyword?: string; accountId: string; categoryCode?: string; limit?: number }): Promise<HotProductsVM>;
   getDetail(productId: string): Promise<ProductVM>;
   getXianyuDetail(productId: string): Promise<XianyuItemDetailVM>;
   syncXianyuDetail(productId: string): Promise<XianyuItemDetailVM>;
@@ -402,6 +403,15 @@ export function createProductsApi(transport: ProductsApiTransport): ProductsApi 
       const payload = await transport.get<ProductsPayload | ApiEnvelope<ProductsPayload>>(`/api/v1/products${queryString(filters)}`);
       return toPage(unwrapEnvelope(payload));
     },
+    async getHotProducts(input) {
+      const params = new URLSearchParams({ accountId: input.accountId });
+      if (input.source) params.set('source', input.source);
+      if (input.keyword) params.set('keyword', input.keyword);
+      if (input.categoryCode) params.set('categoryCode', input.categoryCode);
+      if (input.limit !== undefined) params.set('limit', String(input.limit));
+      const payload = await transport.get<HotProductsVM | ApiEnvelope<HotProductsVM>>(`/api/v1/products/hot?${params.toString()}`);
+      return unwrapEnvelope(payload);
+    },
     async getDetail(productId) {
       const payload = await transport.get<ProductPayload | ApiEnvelope<ProductPayload>>(`/api/v1/products/${encodeURIComponent(productId)}`);
       return toProductVM(unwrapEnvelope(payload));
@@ -547,6 +557,10 @@ export function createMockProductsApi(seed: ProductVM[] = [
       const pageSize = filters.pageSize ?? 20;
       const start = (page - 1) * pageSize;
       return { items: filtered.slice(start, start + pageSize), total: filtered.length, page, pageSize, totalPages: Math.max(1, Math.ceil(filtered.length / pageSize)) };
+    },
+
+    async getHotProducts() {
+      throw new Error('请连接正式 API 查看热点数据');
     },
     async getDetail(productId) {
       const product = seed.find((item) => item.id === productId);
