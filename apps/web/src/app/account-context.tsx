@@ -7,7 +7,7 @@ const STORAGE_KEY = 'xianyu.activeAccountId';
 
 export interface AccountContextValue {
   accounts: AccountVM[];
-  riskNotifications: Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string }>;
+  riskNotifications: Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected'; createdAt: string }>;
   acknowledgeRiskNotifications: () => Promise<void>;
   accountsLoading: boolean;
   accountsError: string | null;

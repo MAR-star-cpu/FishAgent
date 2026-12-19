@@ -92,6 +92,7 @@
   "dependencies": {
     "fuse.js": "^7.5.0",
     "ioredis": "^5.7.0",
+    "nodemailer": "^10.6.7",
     "patchright": "^1.63.0",
     "pg": "^8.16.3",
     "qrcode": "^1.5.4",
@@ -100,6 +101,7 @@
   },
   "devDependencies": {
     "@types/node": "^24.5.2",
+    "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.15.5",
     "@types/qrcode": "^1.5.6",
     "@types/ws": "^8.18.1",

@@ -1,3 +1,4 @@
+import { notificationSettings } from './notification-settings.js';
 import { isRoutineAudit } from './record-retention-policy.js';
 import { VerificationRuntime, type VerificationRuntimeOptions } from './verification-runtime.js';
 import { accountOverviews } from './account-overview.js';
@@ -864,6 +865,18 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   const inviteAction=ctx.path.match(/^\/api\/v1\/auth\/invites\/([^/]+)\/(enable|disable|renew)$/);
   if (inviteAction && ctx.method === 'POST') { await auth.validateCsrf(authContext,ctx.headers,ctx.cookies); const id=decodeURIComponent(inviteAction[1]); if(inviteAction[2]==='renew') return {statusCode:200,body:success(ctx,{expiresAt:await invites.renew(authContext.admin.id,id,Number(ctx.body.days??7),ctx.requestId,ctx.traceId)}).body}; await invites.setStatus(authContext.admin.id,id,inviteAction[2]==='enable'?'active':'disabled',ctx.requestId,ctx.traceId); return {statusCode:200,body:success(ctx,{updated:true}).body}; }
   if (ctx.method !== 'GET' && ctx.method !== 'HEAD' && ctx.path !== '/api/v1/auth/logout') await auth.validateCsrf(authContext, ctx.headers, ctx.cookies);
+  const notificationPath = ctx.path.match(/^\/api\/v1\/accounts\/([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\/notifications$/i);
+  if (notificationPath && ['GET','POST'].includes(ctx.method)) {
+    if (!(store instanceof PostgresStore)) throw new ServiceError(503,'POSTGRES_REQUIRED','消息通知需要 PostgreSQL');
+    if (config.credentialEncryptionKey === 'development-only-credential-key-change-me')
+      throw new ServiceError(503,'NOTIFICATION_KEY_REQUIRED','请先为 API 和 Worker 配置独立的凭证加密密钥');
+    const accountId = notificationPath[1];
+    const pool = store.pool;
+    response.setHeader('Cache-Control','no-store');
+    const read = (body?: Record<string,unknown>) => notificationSettings(pool,config.credentialEncryptionKey,authContext.admin.id,accountId,body);
+    if (ctx.method === 'GET') return success(ctx,await read());
+    return mutation(runtime,ctx,authContext,accountId,async()=>success(ctx,await read(ctx.body)));
+  }
   if (ctx.path === '/api/v1/verification-sessions' || ctx.path.startsWith('/api/v1/verification-sessions/')) {
     if (!runtime.verification || !runtime.verificationRealtime) throw new ServiceError(503, 'VERIFICATION_DISABLED', '远程验证未启用');
     return verificationHttp(runtime.verification, runtime.verificationRealtime, ctx, authContext);

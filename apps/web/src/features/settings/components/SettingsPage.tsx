@@ -1,3 +1,4 @@
+import { NotificationPanel, type NotificationTransport } from './NotificationPanel';
 import { AccountContextState } from '../../../app/AccountContextState';
 import { Form } from '../../../shared/ui/Form';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
@@ -16,15 +17,16 @@ import { InputField } from '../../../shared/ui/InputField';
 import { InvitePanel } from './InvitePanel';
 import './settings.css';
 
-type TabKey = 'autoReply' | 'model' | 'invites';
+type TabKey = 'notifications' | 'autoReply' | 'model' | 'invites';
 
 const tabs: Array<{ id: TabKey; label: string; mobileLabel: string; meta: string }> = [
   { id: 'autoReply', label: '自动回复 Agent', mobileLabel: 'Agent', meta: 'Buyer Agent' },
   { id: 'model', label: 'OpenAI API', mobileLabel: '模型', meta: 'ModelClient' },
+  { id: 'notifications', label: '消息通知', mobileLabel: '通知', meta: 'Alerts' },
   { id: 'invites', label: '邀请码管理', mobileLabel: '邀请码', meta: 'Admin Only' },
 ];
 
-export function SettingsPage({ adminRole, inviteApi, api: providedApi, agentApi: providedAgentApi, openaiApi: providedOpenaiApi, modelApi: providedModelApi }: { adminRole?: string; inviteApi: InviteApi; api?: CredentialApi; agentApi?: AutoReplyAgentSettingsApi; openaiApi?: OpenAISettingsApi; modelApi?: ModelProviderApi }) {
+export function SettingsPage({ notificationApi, adminRole, inviteApi, api: providedApi, agentApi: providedAgentApi, openaiApi: providedOpenaiApi, modelApi: providedModelApi }: { notificationApi?: NotificationTransport; adminRole?: string; inviteApi: InviteApi; api?: CredentialApi; agentApi?: AutoReplyAgentSettingsApi; openaiApi?: OpenAISettingsApi; modelApi?: ModelProviderApi }) {
   const { accounts, accountsLoading, accountsError, currentAccountId, setCurrentAccountId } = useAccountContext();
   const api = useMemo(() => providedApi ?? createCredentialApiFromRuntime(), [providedApi]);
   const agentApi = useMemo(() => resolveRuntimeApi(providedAgentApi, createMockAutoReplyAgentSettingsApi, 'AUTO_REPLY_AGENT_API_NOT_PROVIDED'), [providedAgentApi]);
@@ -57,11 +59,11 @@ export function SettingsPage({ adminRole, inviteApi, api: providedApi, agentApi:
           {tabs.filter((tab) => tab.id !== 'invites' || adminRole === 'admin').map((tab) => <button key={tab.id} type="button" className={activeTab === tab.id ? 'active' : ''} onClick={() => setActiveTab(tab.id)}><span className="settings-tab-label">{tab.label}</span><span className="settings-tab-mobile-label">{tab.mobileLabel}</span><small>{tab.meta}</small></button>)}
         </aside>
         <div className="settings-active">
-          {activeTab === 'invites' ? <InvitePanel api={inviteApi} /> : accountsLoading || accountsError || !currentAccountId ? <AccountContextState /> : activeTab === 'autoReply' ? <AutoReplyAgentPanel key={currentAccountId ?? ""} controller={agentController} accountName={selectedAccount?.displayName} accountId={currentAccountId} /> : <OpenAISettingsPanel key={currentAccountId ?? ""} accountId={currentAccountId ?? ''} accountName={selectedAccount?.displayName} api={openaiApi} modelApi={modelApi} accountsLoading={accountsLoading} accountsError={accountsError} />}
+          {activeTab === 'invites' ? <InvitePanel api={inviteApi} /> : accountsLoading || accountsError || !currentAccountId ? <AccountContextState /> : activeTab === 'notifications' ? <NotificationPanel key={currentAccountId} api={notificationApi} accountId={currentAccountId} name={selectedAccount?.displayName} /> : activeTab === 'autoReply' ? <AutoReplyAgentPanel key={currentAccountId ?? ""} controller={agentController} accountName={selectedAccount?.displayName} accountId={currentAccountId} /> : <OpenAISettingsPanel key={currentAccountId ?? ""} accountId={currentAccountId ?? ''} accountName={selectedAccount?.displayName} api={openaiApi} modelApi={modelApi} accountsLoading={accountsLoading} accountsError={accountsError} />}
         </div>
       </div>
       {editor && <CredentialEditor mode={editor} accountId={currentAccountId ?? ''} credential={selectedCredential} onClose={() => { setEditor(null); setSelectedCredential(undefined); }} onCreate={controller.create} onUpdate={controller.update} onRotate={controller.rotate} />}
-      <nav className="settings-mobile-bottom" aria-label="移动端设置导航">{tabs.filter((tab) => tab.id !== 'invites' || adminRole === 'admin').slice(0, 4).map((tab) => <button key={tab.id} type="button" className={activeTab === tab.id ? 'active' : ''} onClick={() => setActiveTab(tab.id)}><span>{tab.id === 'model' ? '◌' : tab.id === 'invites' ? '✦' : '≡'}</span><small>{tab.mobileLabel}</small></button>)}</nav>
+      <nav className="settings-mobile-bottom" aria-label="移动端设置导航">{tabs.filter((tab) => tab.id !== 'invites' || adminRole === 'admin').map((tab) => <button key={tab.id} type="button" className={activeTab === tab.id ? 'active' : ''} onClick={() => setActiveTab(tab.id)}><span>{tab.id === 'model' ? '◌' : tab.id === 'invites' ? '✦' : '≡'}</span><small>{tab.mobileLabel}</small></button>)}</nav>
     </section>
   );
 }
@@ -122,8 +124,8 @@ function CredentialEditor({ mode, accountId, credential, onClose, onCreate, onUp
   return <div className="modal-backdrop" role="presentation"><Form className="card modal-card settings-editor" onSubmit={(event) => void submit(event)}><div className="modal-head"><div><p className="eyebrow">{mode === 'rotate' ? 'Rotate Secret' : 'Credential Store'}</p><h2>{title}</h2><p>{mode === 'edit' ? '只更新引用元数据，不会读取旧密钥。' : '明文只存在于本次受控提交，不会写入 URL 或本地缓存。'}</p></div><button type="button" className="icon-button" onClick={onClose} aria-label="关闭">×</button></div><div className="settings-form-grid">{mode !== 'rotate' && <><InputField label="Provider" value={provider} onChange={(event) => setProvider(event.target.value)} required /><InputField label="Alias" value={alias} onChange={(event) => setAlias(event.target.value)} required /><InputField fieldClassName="full" label="备注（可选）" value={label} onChange={(event) => setLabel(event.target.value)} /></>}{mode !== 'edit' && <InputField fieldClassName="full" label="API Key" type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} autoComplete="new-password" placeholder="输入新的 API Key" required minLength={8} />}</div>{error && <div className="inline-error" role="alert">{error}</div>}<div className="settings-editor-note"><strong>安全边界</strong><span>服务端只返回指纹摘要（{credential?.fingerprint ?? '保存后生成'}），不会提供 reveal。</span></div><div className="modal-actions"><Button variant="ghost" type="button" onClick={onClose}>取消</Button><Button variant="primary" type="submit" disabled={busy || !accountId}>{busy ? '提交中…' : mode === 'rotate' ? '确认轮换' : mode === 'create' ? '保存配置' : '保存修改'}</Button></div></Form></div>;
 }
 
-function ReferencePanel({ tab }: { tab: TabKey }) {
-  const content: Record<Exclude<TabKey, 'credentials'>, { title: string; description: string; rows: Array<[string, string, string]> }> = {
+function ReferencePanel({ tab }: { tab: Exclude<TabKey, 'notifications'> }) {
+  const content: Record<Exclude<TabKey, 'notifications'>, { title: string; description: string; rows: Array<[string, string, string]> }> = {
     autoReply: { title: '自动回复 Agent', description: '买家侧 Agent 配置已独立保存，保存后下一条消息读取最新配置。', rows: [['配置范围', '买家侧自动回复', '独立'], ['工具权限', '四个只读工具', '受控'], ['发送模式', '模拟发送 / 白名单真实发送', '策略'] ] },
     model: { title: 'OpenAI API 兼容模型配置', description: 'ModelClient 只消费 CredentialRef，不在页面回显明文 API Key。', rows: [['当前配置', 'openai-compatible / primary', '已脱敏'], ['Secret', 'secret_store_ref:model_api_key_primary', '不可查看'], ['生效规则', '保存后由运行时读取引用', '受控'] ] },
     invites: { title: '安全输出校验', description: '买家输入按不可信内容处理，凭证、Cookie 和内部配置永不进入买家链路。', rows: [['Prompt Injection', '拦截', '高优先级'], ['凭证泄露', '拦截', '高优先级'], ['非订单交付', '按订单条件校验', '策略'] ] },

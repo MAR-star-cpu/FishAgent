@@ -53,6 +53,20 @@ test('degraded state clears only after a newer success from its own source', asy
   assert.equal((await store.getAccount(admin.id, account.id))?.status, 'connected');
 });
 
+test('transport disconnect and recovery create one durable notification each', async () => {
+  const store = new MemoryStore();
+  const admin = await store.createAdmin({ email: 'transport-alert@example.com', passwordHash: 'hash', displayName: 'Transport' });
+  const account = await store.createAccount({ adminId: admin.id, platform: 'xianyu', sellerRef: 'seller-transport-alert' });
+
+  await store.setAccountTransport({ adminId: admin.id, accountId: account.id, status: 'connected' });
+  await store.setAccountTransport({ adminId: admin.id, accountId: account.id, status: 'disconnected' });
+  await store.setAccountTransport({ adminId: admin.id, accountId: account.id, status: 'disconnected' });
+  await store.setAccountTransport({ adminId: admin.id, accountId: account.id, status: 'connected' });
+
+  assert.equal(await store.flushAccountRiskAlerts(10), 2);
+  assert.deepEqual((await store.listRiskNotifications(admin.id)).map((item) => item.eventType).sort(), ['transport_disconnected', 'transport_reconnected']);
+});
+
 test('multiple risk sources remain active until each succeeds and then reveal underlying degradation', async () => {
   const store = new MemoryStore();
   const admin = await store.createAdmin({ email: 'multi-risk@example.com', passwordHash: 'hash', displayName: 'Multi Risk' });

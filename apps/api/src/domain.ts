@@ -615,6 +615,7 @@ export interface AccountRecord {
   degradedAt?: string;
   transportStatus?: 'connecting' | 'connected' | 'disconnected' | 'failed';
   transportSeenAt?: string;
+  transportEpisode?: string;
 }
 
 export interface AccountListQuery {
@@ -1476,7 +1477,10 @@ export interface Store {
   clearAccountDegraded(input: { adminId: string; accountId: string; source: string; startedAt: string; expectedGeneration?: number; isCurrent?: () => boolean }): Promise<AccountRecord | undefined>;
   setAccountTransport(input: { adminId: string; accountId: string; status: 'connecting' | 'connected' | 'disconnected' | 'failed'; expectedGeneration?: number }): Promise<void>;
   flushAccountRiskAlerts(limit: number): Promise<number>;
-  listRiskNotifications(adminId: string): Promise<Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string }>>;
+  listAccountAlertWebhookCandidates(limit: number): Promise<Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected'; episode: string; createdAt: string; attempts: number }>>;
+  markAccountAlertWebhookSent(id: string): Promise<boolean>;
+  markAccountAlertWebhookRetry(id: string, errorCode: string, nextAttemptAt: string): Promise<boolean>;
+  listRiskNotifications(adminId: string): Promise<Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected'; createdAt: string }>>;
   acknowledgeRiskNotification(adminId: string, id: string): Promise<boolean>;
   withAccountWriteGuard<T>(accountId: string, work: () => Promise<T>): Promise<T>;
   withAccountArtifactWrite<T>(key: string, work: () => Promise<T>): Promise<T>;

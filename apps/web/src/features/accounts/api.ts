@@ -18,7 +18,7 @@ export interface AccountsApiTransport {
 
 export interface AccountsApi {
   list(filters?: AccountListFilters): Promise<AccountsPageVM>;
-  listRiskNotifications(): Promise<Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string }>>;
+  listRiskNotifications(): Promise<Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected'; createdAt: string }>>;
   acknowledgeRiskNotification(id: string): Promise<void>;
   createAccount(input: { platform: 'xianyu'; sellerRef: string; displayName?: string }): Promise<AccountVM>;
   deleteAccount?(accountId: string): Promise<void>;
@@ -147,7 +147,7 @@ export function createAccountsApi(transport: AccountsApiTransport): AccountsApi 
   const presenterId=crypto.randomUUID();
   return {
     async list(filters) { return toCanonicalPage(unwrapEnvelope(await transport.get<CanonicalAccountsPayload | ApiEnvelope<CanonicalAccountsPayload>>(`/api/v1/accounts${queryString(filters)}`))); },
-    async listRiskNotifications() { const result = unwrapEnvelope(await transport.get<{ items: Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string }> } | ApiEnvelope<{ items: Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string }> }>>('/api/v1/accounts/risk-notifications')); return result.items; },
+    async listRiskNotifications() { const result = unwrapEnvelope(await transport.get<{ items: Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected'; createdAt: string }> } | ApiEnvelope<{ items: Array<{ id: string; accountId: string; eventType: 'verification_required' | 'verification_cleared' | 'transport_disconnected' | 'transport_reconnected'; createdAt: string }> }>>('/api/v1/accounts/risk-notifications')); return result.items; },
     async acknowledgeRiskNotification(id) { const post = requirePost(transport); await post(`/api/v1/accounts/risk-notifications/${encodeURIComponent(id)}/read`, {}, { headers: { 'Idempotency-Key': `risk-read-${id}` } }); },
     async createAccount(input) { const post = requirePost(transport); return toAccountVM(unwrapEnvelope(await post<CanonicalAccountResponse | ApiEnvelope<CanonicalAccountResponse>>('/api/v1/accounts', input, { headers: { 'Idempotency-Key': `account-create-${input.sellerRef}-${Date.now()}` } }))); },
     async deleteAccount(accountId) { const del = requireDelete(transport); await del<unknown>(`/api/v1/accounts/${encodeURIComponent(accountId)}`, { headers: { 'Idempotency-Key': `account-delete-${accountId}-${Date.now()}` } }); },

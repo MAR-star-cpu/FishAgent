@@ -1,3 +1,5 @@
+import { PostgresStore } from './store-postgres.js';
+import { NotificationWorker } from './notification-worker.js';
 import crypto from 'node:crypto';
 import { createApp } from './app.js';
 import { loadConfig } from './config.js';
@@ -7,6 +9,7 @@ import { RECORD_RETENTION_DAYS } from './record-retention-policy.js';
 import { ProductAutomationOrderRefreshWorker } from './product-automation-order-worker.js';
 import { ProductAutomationReminderWorker } from './product-automation-reminder-worker.js';
 import { AccountRiskAlertWorker } from './account-risk-alert-worker.js';
+import { AccountAlertWebhookNotifier } from './account-alert-webhook.js';
 
 const config = loadConfig();
 const runtime = createApp(config, { verificationRecoveryOwner: false,
@@ -48,7 +51,8 @@ const productAutomationOrderRefreshWorker = new ProductAutomationOrderRefreshWor
   maxPages: positiveNumber(process.env.PRODUCT_AUTOMATION_ORDER_REFRESH_MAX_PAGES, 20),
   onError: (error) => console.error('product automation order refresh worker poll failed', error),
 });
-const accountRiskAlertWorker = new AccountRiskAlertWorker(runtime.store, (error) => console.error('account risk alert worker poll failed', error));
+const accountAlertWebhook = new AccountAlertWebhookNotifier(runtime.store, { url: config.accountAlertWebhookUrl, timeoutMs: config.accountAlertWebhookTimeoutMs });
+const accountRiskAlertWorker = new AccountRiskAlertWorker(runtime.store, (error) => console.error('account risk alert worker poll failed', error), accountAlertWebhook);
 console.log(`xianyu-agent-worker started; redis=${config.redisUrl ?? 'not_configured'} workerId=${workerId} repairMode=${runtime.autoReplyRepair.currentMode} recordRetentionDays=${RECORD_RETENTION_DAYS} recordCleanupPollMs=${recordCleanupPollMs} recordCleanupBatchSize=${recordCleanupBatchSize} outcomeReviewWorker=${outcomeReviewWorker ? 'enabled' : 'disabled'} productAutomationOrderRefreshWorker=${productAutomationOrderRefreshWorker ? 'enabled' : 'disabled'} productAutomationReminderWorker=${productAutomationReminderWorker ? 'enabled' : 'disabled'}`);
 worker.start();
 recordRetentionWorker.start();
@@ -56,9 +60,12 @@ outcomeReviewWorker?.start();
 productAutomationOrderRefreshWorker.start();
 runtime.paymentEventWorker.start();
 accountRiskAlertWorker.start();
+const notifications = runtime.store instanceof PostgresStore ? new NotificationWorker(runtime.store.pool,config.credentialEncryptionKey) : undefined;
+notifications?.start();
 productAutomationReminderWorker.start();
 const shutdown = (signal: string) => {
   void (async () => {
+    await notifications?.stop();
     await outcomeReviewWorker?.stop();
     await recordRetentionWorker.stop();
     await productAutomationOrderRefreshWorker.stop();
