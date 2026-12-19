@@ -1,3 +1,4 @@
+import { HotWatchWorker } from './hot-watch-worker.js';
 import { PostgresStore } from './store-postgres.js';
 import { NotificationWorker } from './notification-worker.js';
 import crypto from 'node:crypto';
@@ -62,9 +63,12 @@ runtime.paymentEventWorker.start();
 accountRiskAlertWorker.start();
 const notifications = runtime.store instanceof PostgresStore ? new NotificationWorker(runtime.store.pool,config.credentialEncryptionKey) : undefined;
 notifications?.start();
+const hotWatches = runtime.store instanceof PostgresStore ? new HotWatchWorker(runtime.store.pool,runtime) : undefined;
+hotWatches?.start();
 productAutomationReminderWorker.start();
 const shutdown = (signal: string) => {
   void (async () => {
+    await hotWatches?.stop();
     await notifications?.stop();
     await outcomeReviewWorker?.stop();
     await recordRetentionWorker.stop();

@@ -1,3 +1,5 @@
+import type { Pool } from 'pg';
+import { history, saveSamples } from './hot-history.js';
 import type { ProductRecord, Store } from './domain.js';
 import { ServiceError, type ProductService } from './services.js';
 import type { XianyuMtopClient } from './xianyu-mtop.js';
@@ -139,7 +141,13 @@ function parseMarket(
     });
   }
   if (cards.length && !recognized) throw new ServiceError(502, 'MARKET_FORMAT', '暂时无法识别闲鱼搜索结果');
-  return { source: 'market-search', keyword, categories: [], ...summarize([...items.values()], true, limit) };
+  return {
+    source: 'market-search',
+    samples: [...items.values()],
+    keyword,
+    categories: [],
+    ...summarize([...items.values()], true, limit),
+  };
 }
 export async function hotProducts(
   store: Store,
@@ -147,6 +155,7 @@ export async function hotProducts(
   client: XianyuMtopClient,
   admin: string,
   q: Record<string, string>,
+  pool?: Pool,
 ) {
   const accountId = q.accountId?.trim(),
     keyword = q.keyword?.trim(),
@@ -157,7 +166,7 @@ export async function hotProducts(
     limit < 1 ||
     limit > 50 ||
     !['shop', 'market'].includes(q.source ?? 'shop') ||
-    (q.source === 'market' && (!keyword || keyword.length > 60))
+    (q.source === 'market' && (!keyword || keyword.length > 60 || /[\u0000-\u001f]/.test(keyword)))
   )
     throw new ServiceError(422, 'VALIDATION_FAILED', '请选择账号、数据来源及有效的查询条件');
   const catalog = new Map<string, ProductRecord>();
@@ -175,8 +184,20 @@ export async function hotProducts(
   }
   const list = [...catalog.values()];
   const meta = { accountId, generatedAt: new Date().toISOString() };
-  if (q.source !== 'market' || !keyword)
-    return { ...meta, ...analyzeHotProducts(list, { accountId, categoryCode: q.categoryCode, limit }) };
+  if (q.source !== 'market' || !keyword) {
+    const result = analyzeHotProducts(list, { accountId, categoryCode: q.categoryCode, limit });
+    if (!pool) return { ...meta, ...result };
+    const samples = list.map(storeItem);
+    await saveSamples(pool, [admin, accountId], 'shop', '', samples, meta.generatedAt);
+    const ids = samples
+      .filter((i) => !q.categoryCode || i.categoryCode === q.categoryCode)
+      .map((p) => p.productId);
+    return {
+      ...meta,
+      ...result,
+      trend: await history(pool, [admin, accountId], 'shop', q.categoryCode ?? '', ids),
+    };
+  }
   const account = await store.getAccount(admin, accountId);
   if (!account) throw new ServiceError(403, 'FORBIDDEN', '无权访问该账号');
   const result = await client.callApi(
@@ -215,8 +236,26 @@ export async function hotProducts(
       .filter(Boolean)
       .map((id) => id.replace(/@goofish$/, '')),
   );
+  const market = parseMarket(
+    cards,
+    keyword,
+    new Set(list.map((p) => p.externalProductRef ?? '')),
+    sellers,
+    50,
+  );
+  const { samples, ...ranking } = market;
+  if (!pool) return { ...meta, ...ranking, products: ranking.products.slice(0, limit) };
+  await saveSamples(pool, [admin, accountId], 'market', keyword, samples, meta.generatedAt);
   return {
     ...meta,
-    ...parseMarket(cards, keyword, new Set(list.map((p) => p.externalProductRef ?? '')), sellers, limit),
+    ...ranking,
+    products: ranking.products.slice(0, limit),
+    trend: await history(
+      pool,
+      [admin, accountId],
+      'market',
+      keyword,
+      samples.map((p) => p.productId),
+    ),
   };
 }

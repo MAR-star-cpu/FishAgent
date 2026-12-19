@@ -54,6 +54,7 @@ export function preferences(body: Record<string, unknown>, old: Preferences): Pr
   return next;
 }
 export const titles = {
+  breakout: '发现热门商品', price: '竞品价格变动',
   offline: '消息连接已断开',
   expired: '授权已过期，请重新登录',
   verification: '需要安全验证',
@@ -67,13 +68,14 @@ export async function sendNotification(
   event: keyof typeof titles,
   name: string,
   date: Date,
+  message?: string,
 ) {
   const title = 'FishAgent · ' + titles[event];
   const content = [
     name.replace(/[\r\n]/g, ' ').slice(0, 48),
     titles[event],
     date.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) + '（北京时间）',
-    event === 'test' ? '收到此消息表示通知渠道可用。' : '请在 FishAgent 账号管理中查看详情。',
+    message || (event === 'test' ? '收到此消息表示通知渠道可用。' : '请在 FishAgent 账号管理中查看详情。'),
   ].join('\n');
   if (channel === 'wechat') {
     const response = await fetch('https://www.pushplus.plus/send', {

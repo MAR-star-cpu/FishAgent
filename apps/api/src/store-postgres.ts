@@ -1,3 +1,4 @@
+import { saveSamples } from './hot-history.js';
 import { isRecoverableAutomationSkip, RECOVERABLE_AUTOMATION_SKIP_REASONS } from './product-automation-execution-policy.js';
 import { cleanupRecordTable, writeAuditEvent, writeInboundQuarantine } from './record-retention-postgres.js';
 import { ACCOUNT_MESSAGE_CONNECTION_SQL } from './account-connection.js';
@@ -760,7 +761,7 @@ export class PostgresStore implements Store {
     const client = await this.pool.connect();
     try {
       await client.query('begin');
-      const existing = await client.query('select attributes_json from products.products where id=$1 for update', [input.productId]);
+      const existing = await client.query('select attributes_json,title,category_code,status from products.products where id=$1 for update', [input.productId]);
       if (!existing.rows[0]) { await client.query('rollback'); return undefined; }
       const attributes = existing.rows[0].attributes_json && typeof existing.rows[0].attributes_json === 'object' && !Array.isArray(existing.rows[0].attributes_json)
         ? existing.rows[0].attributes_json as Record<string, unknown>
@@ -776,6 +777,13 @@ export class PostgresStore implements Store {
       const xianyuUpdatedAt = typeof input.summary.xianyuUpdatedAt === 'string' && input.summary.xianyuUpdatedAt.trim() ? input.summary.xianyuUpdatedAt : null;
       await client.query(`update products.products set external_product_ref=coalesce(external_product_ref,$2), title=coalesce($3,title), description=coalesce($4,description), price_minor=coalesce($5,price_minor), attributes_json=$6::jsonb, source='xianyu', last_synced_at=$7, xianyu_updated_at=coalesce($8,xianyu_updated_at), source_payload_digest=$9, config_version=config_version+1, updated_at=$7 where id=$1`, [input.productId, input.itemId, title ?? null, description ?? null, priceMinor ?? null, JSON.stringify(nextAttributes), input.syncedAt, xianyuUpdatedAt, input.sourcePayloadDigest]);
       const currentStorageKeys = input.assets.map((asset) => asset.storageKey);
+      const saved=existing.rows[0];
+      if(saved.status==='published' && Number.isSafeInteger(input.summary.wantCount) && Number(input.summary.wantCount)>=0){
+        await saveSamples(client,[input.adminId,accountId],'shop','',[{
+          productId:input.productId,title:title??saved.title,categoryCode:saved.category_code?.trim()||String(input.summary.categoryId??'未分类'),
+          wantCount:Number(input.summary.wantCount),priceMinor,detailSyncedAt:input.syncedAt
+        }],input.syncedAt);
+      }
       const detailPrefix = `products/${input.productId}/xianyu/${input.itemId}/images/`;
       await client.query(`update products.asset_refs
         set status='archived'

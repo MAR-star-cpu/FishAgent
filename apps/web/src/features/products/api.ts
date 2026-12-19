@@ -1,3 +1,4 @@
+import type { WatchInput, Watches } from './types';
 import type { HotProductsVM, ProductAssetVM, ProductCouponVM, ProductDraftInput, ProductDraftPatch, ProductFilters, ProductSkuVM, ProductStatus, ProductSyncResultVM, ProductVM, ProductsPageVM, XianyuItemDetailVM, XianyuItemImageVM, XianyuItemSellerVM } from './types';
 import type { ProductPostageMode, ProductPublishSpecOverride, ProductPublishSpecPreview, PublishAttachment } from './product-publish';
 
@@ -8,6 +9,7 @@ export interface ProductsApiTransport {
 }
 
 export interface ProductsApi {
+  watches(accountId:string,input?:WatchInput):Promise<Watches>;
   list(filters?: ProductFilters): Promise<ProductsPageVM>;
   getHotProducts(input: { source?: 'market' | 'shop'; keyword?: string; accountId: string; categoryCode?: string; limit?: number }): Promise<HotProductsVM>;
   getDetail(productId: string): Promise<ProductVM>;
@@ -403,6 +405,11 @@ export function createProductsApi(transport: ProductsApiTransport): ProductsApi 
       const payload = await transport.get<ProductsPayload | ApiEnvelope<ProductsPayload>>(`/api/v1/products${queryString(filters)}`);
       return toPage(unwrapEnvelope(payload));
     },
+    async watches(accountId,input){
+      const path='/api/v1/products/hot/watches?accountId='+encodeURIComponent(accountId);
+      const response=input? await requireTransportMethod(transport,'post')<ApiEnvelope<Watches>>(path,input,{headers:{'Idempotency-Key':idempotencyKey('hot-watch')}}):await transport.get<ApiEnvelope<Watches>>(path);
+      return unwrapEnvelope(response);
+    },
     async getHotProducts(input) {
       const params = new URLSearchParams({ accountId: input.accountId });
       if (input.source) params.set('source', input.source);
@@ -559,6 +566,7 @@ export function createMockProductsApi(seed: ProductVM[] = [
       return { items: filtered.slice(start, start + pageSize), total: filtered.length, page, pageSize, totalPages: Math.max(1, Math.ceil(filtered.length / pageSize)) };
     },
 
+    async watches(){throw new Error('请连接正式 API 查看监控')},
     async getHotProducts() {
       throw new Error('请连接正式 API 查看热点数据');
     },

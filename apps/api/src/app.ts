@@ -1,3 +1,4 @@
+import { watches } from './hot-history.js';
 import { notificationSettings } from './notification-settings.js';
 import { hotProducts } from './hot-product-analysis.js';
 import { isRoutineAudit } from './record-retention-policy.js';
@@ -1754,9 +1755,19 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       return success(ctx, { ...result, product: toProductView(result.product) });
     });
   }
+  if (ctx.path === '/api/v1/products/hot/watches' && ['GET','POST'].includes(ctx.method)) {
+    if (!(store instanceof PostgresStore)) throw new ServiceError(503,'POSTGRES_REQUIRED','商品监控需要 PostgreSQL');
+    const id = ctx.query.accountId;
+    if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)) throw new ServiceError(422,'VALIDATION_FAILED','请选择账号');
+    const pool=store.pool;
+    response.setHeader('Cache-Control','no-store');
+    const read=(body?:Record<string,unknown>)=>watches(pool,[authContext.admin.id,id],config.credentialEncryptionKey,body);
+    if(ctx.method==='GET')return success(ctx,await read());
+    return mutation(runtime,ctx,authContext,id,async()=>success(ctx,await read(ctx.body)));
+  }
   if (ctx.path === '/api/v1/products/hot' && ctx.method === 'GET') {
     response.setHeader('Cache-Control','no-store');
-    return success(ctx, await hotProducts(store, products, runtime.xianyu, authContext.admin.id, ctx.query));
+    return success(ctx, await hotProducts(store, products, runtime.xianyu, authContext.admin.id, ctx.query, store instanceof PostgresStore ? store.pool : undefined));
   }
   const productMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)$/);
   if (ctx.path === '/api/v1/products/sync' && ctx.method === 'POST') {

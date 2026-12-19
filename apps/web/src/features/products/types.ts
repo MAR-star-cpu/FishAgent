@@ -131,7 +131,14 @@ export interface HotProductItemVM extends HotMetrics {
   priceMinor?: number;
   detailSyncedAt?: string;
 }
+export interface HotTrend {
+ days:string[];
+ series:Array<{item:string;title:string;from?:string;to:string;change:number|null;rate:number|null;values:(number|null)[]}>;
+}
+export interface WatchInput {kind:'price'|'market';topic:string;action:'save'|'remove';threshold?:number|null}
+export interface Watches {wechat:boolean;items:Array<{kind:'price'|'market';topic:string;title:string;threshold:number|null;baseline:number|null;checked:string|null;problem:string|null;due:string;prices:{day:string;price:number}[]|null}>}
 export interface HotProductsVM extends HotMetrics {
+  trend?:HotTrend;
   accountId: string;
   generatedAt: string;
   source: 'synced-product-details' | 'market-search';

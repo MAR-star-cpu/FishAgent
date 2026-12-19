@@ -57,3 +57,8 @@
 ## 083 账号通知渠道
 
 执行 `npm run db:migrate` 创建 accounts.notification_settings 和 accounts.notification_jobs。用户与账号组合隔离密文、配置版本、异常计时和投递历史。旧应用忽略新增表。082 在首次加列时禁用历史 Webhook，重复执行不再重置待重试任务。隔离库验证见 apps/api/scripts/notification-postgres.test.ts。回退时停止新版 Worker，回退应用并保留表和加密密钥，重新启用前检查待发送任务。
+## 趋势与监控扩展
+
+084_product_trends.sql 创建 products.hot_samples、products.hot_watches，并扩展 accounts.notification_jobs 的 event、watch_id、hot_day、hot_message。迁移幂等，通知历史与趋势快照在回滚时保留。
+
+采样由热点查询和商品详情持久化触发，HotWatchWorker 每 30 秒领取到期任务，具体任务成功后将下次检查推迟 6 小时。账号状态不是 connected、没有 15 秒心跳或管理权限撤销时不执行。失败记录 problem 并在 6 小时后重试。

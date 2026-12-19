@@ -10,6 +10,7 @@ const events = {
   expired: '授权过期',
   verification: '需要安全验证',
   recovered: '连接恢复',
+  breakout: '爆款提醒', price: '竞品变价',
   reminder: '异常持续',
 };
 const statuses = { queued: '等待发送', accepted: '服务已受理', failed: '发送失败', cancelled: '已取消' };

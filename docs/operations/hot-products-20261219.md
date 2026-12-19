@@ -1,14 +1,21 @@
-# 商品热点分析（部分验证）
+# 热点商品趋势与竞品监控（2026-12-19）
 
-入口为 /products 商品管理的热点分析。HotProductsPanel 调用 GET /api/v1/products/hot，按登录用户和必填 accountId 复用商品目录权限。limit 为 1 至 50，页面取 10。未授权返回 403，参数错误返回 422。无需迁移，回退应用即可停用。
+## 范围
 
-## 数据说明
+在已有「我的店铺 / 闲鱼市场」双榜上增加近 7 天趋势、涨幅榜、竞品价格监控和爆款微信提醒。入口仍是 `/products` 的「热点分析」。
 
-- source=shop 按 categoryCode 筛选，逐页读取所有已发布商品。数据为本地最近保存的详情快照。至少一项互动指标有效才入榜。按想要降序，浏览量破同分。收藏依次取 collectCount、favoriteCount、interactFavoriteCount。已售仅认原始单品 soldCnt，防止卖家总销量混入。
-- source=market 需 keyword，采用关键词品类搜索，每次主动查询请求首屏 30 条。沿用已有 MTOP 客户端的超时和会话处理，无定时抓取。按商品 ID 去重并排除识别到的当前卖家及已发布商品。仅有想要数据的样本参与排名。平台要求验证时返回 409，失败或结构不兼容返回 502，未返回原始卡片或凭证。搜索协议参考 [公开实现](https://github.com/SearchT-zy/xianyu-search)，未经真实闲鱼账号验收。
-- 两榜独立。挂牌价中位数统计有价格的样本，合计仅计算已知值。没有历史增量，不推断成交额。
+## 口径
 
-## 本地验证
+- `products.hot_samples` 保留 7 个北京时间日期。重复日期按 `observed` 保留最后一次有效值，缺失日期显示空白。店铺样本使用商品详情成功持久化时的 `wantCount` 和价格。单品已售只认详情原始 `itemDO.soldCnt`，避免卖家累计销量污染。
+- 涨幅榜比较同一商品的窗口最早和最近有效想要人数。展示新增人数和增长率，起点为 0 时增长率显示 `—`。排序可切换。
+- 竞品监控以商品 ID 为键。价格监控有固定基线，不能因为监控开启前价格变化而漏报。品类监控比较同一关键词返回的商品 ID，首次检查仅建基线。
+- 每个监控 6 小时检查一次。账号必须 connected 且最近 15 秒有心跳。每天同一监控最多一条微信通知。撤销监控会取消尚未发送的对应任务。
 
-Node 24.12 下运行 npm run typecheck、npm run build、npm --workspace apps/web test -- src/features/products src/app（96 项），隔离 PostgreSQL 17 上运行 node --import tsx --test apps/api/scripts/hot-product-analysis.test.ts（3 项）。测试包含越权、缺失值、店铺过滤、重复卡片及结构异常。
-设置 INVITE_TEST_DATABASE_URL 指向可创建测试库的隔离实例，CHROME_PATH 指向浏览器，运行 node --import tsx apps/web/scripts/e2e-hot-products.mjs。Edge 159 CDP 实测 /products、分类切换、市场查询和返回，使用真实 API、持久化测试商品及模拟市场响应。1440×900 和 390×844 截图存于本地 artifacts/hot-products-e2e。采用现有商品页颜色和按钮，窄屏指标换行。正式 Chrome 缺失，完整视觉基线、独立审核、真实市场返回与全量 verify 尚未验证。
+## API
+
+- `GET /api/v1/products/hot` 增加 `trend` 字段，并按 accountId 隔离。
+- `GET/POST /api/v1/products/hot/watches?accountId=<uuid>` 读取或保存监控。POST 使用 `kind=market|price`、`topic`、`action=save|remove`、可选 threshold。微信未启用时拒绝设置提醒阈值。
+
+## 验证
+
+Node 24.12 下类型检查、构建、Web 商品/设置/App 测试 125 项通过。隔离 PostgreSQL 上热点、通知、支付和风险测试共 21 项通过。Edge 159 CDP 真实 API、PostgreSQL、桌面和移动视口通过，包括趋势缺口、涨幅排序、监控添加和停止。市场响应仍为模拟数据，未验证真实闲鱼搜索返回和真实 PushPlus 送达。正式 Chrome、独立视觉基线和全量 verify 未执行。
