@@ -1,3 +1,4 @@
+import { classifyXianyuFailure } from './xianyu-account-health.js';
 import crypto from 'node:crypto';
 import { isXianyuSystemUser } from './xianyu-system-users.js';
 import { WebSocket } from 'ws';
@@ -152,6 +153,7 @@ export class XianyuImClient {
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private reconnectAttempt = 0;
+  private missedHeartbeats = 0;
   private reconnectEnabled = true;
   private connectionGeneration = 0;
   private connectPromise?: Promise<void>;
@@ -361,7 +363,7 @@ export class XianyuImClient {
         }
       }
       this.setStatus('connected');
-      this.reconnectAttempt = 0;
+      this.missedHeartbeats = 0;
       this.connectionGeneration += 1;
       // Registration alone is not fresh liveness evidence. Match a subsequent
       // platform /! acknowledgement before publishing a heartbeat to the owner.
@@ -370,7 +372,6 @@ export class XianyuImClient {
     } catch (error) {
       this.setStatus('failed');
       await this.cleanupSocket();
-      this.scheduleReconnect();
       await this.notifyFailure(error);
       throw error;
     }
@@ -385,10 +386,23 @@ export class XianyuImClient {
       try {
         const mid = createMid();
         await this.sendAndWait(mid, { lwp: '/!', headers: { mid } }, Math.min(this.timeoutMs, this.heartbeatIntervalMs));
+      } catch {
+        if (!this.connected || this.socket !== socket || this.connectionGeneration !== generation) return;
+        if (++this.missedHeartbeats >= 3) {
+          this.setStatus('disconnected');
+          await this.cleanupSocket();
+          this.scheduleReconnect();
+        }
+        return;
+      }
+      if (!this.connected || this.socket !== socket || this.connectionGeneration !== generation) return;
+      this.missedHeartbeats = 0;
+      this.reconnectAttempt = 0;
+      try {
         const receivedAt = new Date().toISOString();
         await this.statusCallbackTail;
         if (this.connected && this.socket === socket && this.connectionGeneration === generation) await this.onHeartbeat?.(receivedAt, generation);
-      } catch { /* Missing acknowledgements never manufacture a fresh heartbeat. */ }
+      } catch { /* A storage failure is not a lost network acknowledgement. */ }
     })().finally(() => { if (this.heartbeatInFlight === task) this.heartbeatInFlight = undefined; });
     this.heartbeatInFlight = task;
     return task;
@@ -460,12 +474,19 @@ export class XianyuImClient {
   }
 
   private scheduleReconnect(): void {
-    if (!this.reconnectEnabled || this.reconnectTimer || this.connectPromise) return;
+    if (!this.reconnectEnabled || this.reconnectTimer || this.connectPromise || this.connected || this.reconnectAttempt >= 6) return;
     const delayMs = Math.min(30_000, 500 * 2 ** Math.min(this.reconnectAttempt, 6));
     this.reconnectAttempt += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
-      void this.connect().catch(() => undefined);
+      void this.connect().catch(error => {
+        const errorCode = eventErrorCode(error);
+        const message = error instanceof Error ? error.message : '';
+        if (classifyXianyuFailure({ errorCode, message }).kind !== 'degraded'
+          || /CREDENTIAL_CHANGED|REVOKED|FORBIDDEN|VERIFICATION_REQUIRED/.test(errorCode)
+          || (error instanceof XianyuImRequestRejected && error.code < 500)) return;
+        this.scheduleReconnect();
+      });
     }, delayMs);
   }
 

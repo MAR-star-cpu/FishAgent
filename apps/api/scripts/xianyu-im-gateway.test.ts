@@ -586,3 +586,58 @@ class SyncStateSocket extends FakeSocket {
     }
   }
 }
+
+test('silent gateway is replaced, retries a transient open failure and requires a new heartbeat', async () => {
+  let opens = 0;
+  const epochs: number[] = [];
+  const silent = new FakeSocket(false);
+  const client = new XianyuImClient({
+    accountId: 'silent', credential: { cookieHeader: 'unb=fixture', accessToken: 'fixture' },
+    heartbeatIntervalMs: 20,
+    webSocketFactory: () => {
+      opens++;
+      if (opens === 2) throw new Error('network offline');
+      const socket = opens === 1 ? silent : new FakeSocket(false);
+      if (opens > 1) {
+        const send = socket.send.bind(socket);
+        socket.send = data => {
+          send(data);
+          const frame = JSON.parse(data);
+          if (frame.lwp === '/!') queueMicrotask(() => socket.emit('message', JSON.stringify({ code: 200, headers: frame.headers })));
+        };
+      }
+      queueMicrotask(() => socket.emit('open'));
+      return socket;
+    },
+    onHeartbeat: (_, epoch) => { epochs.push(epoch); },
+  });
+  try {
+    await client.connect();
+    for (let i = 0; i < 100 && !epochs.length; i++) await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(silent.sent.filter(frame => frame.lwp === '/!').length, 3);
+    assert.equal(silent.readyState, 3);
+    assert.equal(opens, 3);
+    assert.equal(epochs[0], 2);
+    assert.ok(client.connected);
+  } finally { await client.disconnect(); }
+});
+
+test('automatic reconnect stops on a verification challenge', async () => {
+  const socket = new FakeSocket(false);
+  let opens = 0;
+  const client = new XianyuImClient({
+    accountId: 'challenge', credential: { cookieHeader: 'unb=fixture', accessToken: 'fixture' },
+    webSocketFactory: () => {
+      if (++opens > 1) throw new Error('ACCOUNT_VALIDATION_REQUIRED');
+      queueMicrotask(() => socket.emit('open'));
+      return socket;
+    },
+  });
+  try {
+    await client.connect();
+    socket.close();
+    await new Promise(resolve => setTimeout(resolve, 1800));
+    assert.equal(opens, 2);
+    assert.equal(client.connected, false);
+  } finally { await client.disconnect(); }
+});

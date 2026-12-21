@@ -249,6 +249,24 @@ for (const checked of ['valid','network-error','expired'] as const) test(`offlin
     worker.start();await worker.tick();await worker.stop();assert.equal(f.calls(),checked==='expired'?1:0);assert.equal(reconnects,checked==='valid'?1:0);
   } finally {await f.login.close();}
 });
+test('background relogin pauses on an account verification challenge', async () => {
+  const f = await fixture();
+  try {
+    const row = await f.remember();
+    f.account.status = 'verification_required';
+    f.account.transportStatus = 'disconnected';
+    f.account.transportSeenAt = '2020-01-01T00:00:00Z';
+    const worker = new PasswordReloginWorker(f.store, f.auth, f.login,
+      async () => { throw new Error('cookie check must not run during verification'); },
+      async () => { throw new Error('reconnect must not run during verification'); });
+    worker.start(); await worker.tick(); await worker.stop();
+    assert.equal(f.calls(), 0);
+    const saved = await f.repository.get(row.adminId, row.accountId);
+    assert.equal(saved?.enabled, true);
+    assert.equal(saved?.failureCode, 'PASSWORD_SECURITY_VERIFICATION_REQUIRED');
+    assert.ok(saved!.nextAttemptAt > Date.now() + 29 * 60_000);
+  } finally { await f.login.close(); }
+});
 for (const interference of ['expiry', 'manage', 'lease'] as const) test(`commit cannot succeed after ${interference} changes while hydration is pending`, async () => {
   const entered = deferred(), gate = deferred();
   const f = await fixture(undefined, interference === 'expiry' ? 100 : 3000, async () => { entered.resolve(); await gate.promise; });
@@ -348,3 +366,39 @@ test('saved login metadata is manage-scoped, exposes only loginId and refuses a 
   const session=await f.login.retrySaved(f.admin.id,f.account.id,undefined,'saved-phone');assert.equal((await f.finish(session.id)).status,'succeeded');assert.equal(f.input()?.password,'saved-password');
  }finally{await f.login.close();}
 });
+
+for (const situation of ['challenge', 'revoked', 'concurrent', 'network'] as const) {
+  test('offline cookie check respects ' + situation, async () => {
+    const f = await fixture();
+    const entered = deferred(), gate = deferred();
+    let checks = 0, reconnects = 0;
+    const worker = () => new PasswordReloginWorker(f.store, f.auth, f.login, async () => {
+      checks++;
+      entered.resolve();
+      await gate.promise;
+      if (situation === 'challenge') return { success: false, accountInvalid: true, errorCode: 'ACCOUNT_VALIDATION_REQUIRED' };
+      if (situation === 'network') return { success: false, errorCode: 'NETWORK_ERROR' };
+      return { success: true };
+    }, async () => { reconnects++; });
+    const first = worker(), second = worker();
+    try {
+      const row = await f.remember();
+      await f.store.upsertCredential({ adminId: f.admin.id, accountId: f.account.id, platform: 'xianyu', cookieHeader: 'unb=fixture-seller' });
+      Object.assign(f.account, { status: 'disconnected', transportStatus: 'failed', transportSeenAt: '2020-01-01T00:00:00Z' });
+      first.start();
+      await entered.promise;
+      if (situation === 'revoked') await f.store.revokeScope(f.admin.id, f.account.id, 'manage');
+      second.start();
+      await second.tick();
+      const before = Date.now();
+      gate.resolve();
+      await first.tick();
+      assert.equal(checks, 1);
+      assert.equal(reconnects, situation === 'concurrent' ? 1 : 0);
+      assert.equal(f.calls(), 0);
+      const saved = await f.repository.get(row.adminId, row.accountId);
+      if (situation === 'challenge') assert.equal(saved?.failureCode, 'PASSWORD_SECURITY_VERIFICATION_REQUIRED');
+      if (situation === 'network') assert.ok(saved!.nextAttemptAt >= before + 15_000 && saved!.nextAttemptAt <= Date.now() + 15_000);
+    } finally { gate.resolve(); await first.stop(); await second.stop(); await f.login.close(); }
+  });
+}
