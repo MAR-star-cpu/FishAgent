@@ -102,6 +102,14 @@ export class PasswordLoginService {
       // Resolve device persistence before creating a waiting session, while
       // initialization failures still release the account lease below.
       previousDevice = account ? await this.vault.repository.get(adminId, account.id) : undefined;
+      if (automatic && !reactivateSaved) {
+        const latest = await this.accounts.getForLogin(adminId, automatic.accountId);
+        if (!previousDevice?.enabled || previousDevice.version !== automatic.version
+          || previousDevice.nextAttemptAt > Date.now() || latest.riskEpisode || latest.status === 'verification_required'
+          || latest.status === 'disabled' || latest.credentialGeneration !== account?.credentialGeneration) {
+          throw new ServiceError(409, 'PASSWORD_LOGIN_BUSY', '自动登录任务状态已变化');
+        }
+      }
       // Direct persistence deliberately avoids AccountService.createLoginSession restoring scope before authentication.
       login = await this.store.createLoginSession({ adminId, accountId: account?.id, loginMethod: 'password', provisionalAccountRef: account ? undefined : `password_${id}`,
         expiresAt: new Date(Date.now() + (this.options.maxWaitMs ?? 600_000)).toISOString(), qrTokenRef: `password_ref_${id}` });

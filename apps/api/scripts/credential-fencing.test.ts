@@ -168,3 +168,40 @@ for (const interference of ['none', 'new-risk', 'new-login', 'registration-faile
     await service.close(); for (const socket of server.clients) socket.terminate(); await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   }
 });
+
+test('real WS silent socket reconnects and only a matched new heartbeat restores online status', async () => {
+  const f = await fixture();
+  const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await once(server, 'listening');
+  const address = server.address() as { port: number };
+  let connections = 0, acknowledge = false, secondProbes = 0;
+  server.on('connection', socket => {
+    const number = ++connections;
+    socket.on('message', raw => {
+      const frame = JSON.parse(raw.toString());
+      if (frame.lwp === '/!' && number === 2) secondProbes++;
+      if (frame.lwp === '/reg' || (frame.lwp === '/!' && number === 2 && acknowledge)) {
+        socket.send(JSON.stringify({ code: 200, headers: { mid: frame.headers.mid } }));
+      }
+    });
+  });
+  const service = new XianyuImService(f.store, {} as never, {} as never, undefined, undefined, undefined,
+    undefined, undefined, undefined, options => new XianyuImClient({ ...options, heartbeatIntervalMs: 60,
+      webSocketFactory: () => new WebSocket(`ws://127.0.0.1:${address.port}`) as never }));
+  (service as any).scheduleRecentMessageRecovery = () => undefined;
+  const status = async () => (await f.store.getAccount(f.admin.id, f.account.id))?.transportStatus;
+  try {
+    await (service as any).ensureClient(f.admin.id, f.account.id);
+    await until(async () => await status() === 'disconnected');
+    await until(() => secondProbes > 0);
+    assert.notEqual(await status(), 'connected');
+    acknowledge = true;
+    await until(async () => await status() === 'connected');
+    assert.equal(connections, 2);
+    assert.equal((await f.store.getCredential(f.admin.id, f.account.id))?.generation, f.credential.generation);
+  } finally {
+    await service.close();
+    for (const peer of server.clients) peer.terminate();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});

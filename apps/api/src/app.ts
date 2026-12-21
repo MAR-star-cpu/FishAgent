@@ -643,9 +643,11 @@ async function startXianyuListenerBestEffort(runtime: AppRuntime, adminId: strin
       return;
     } catch (error) {
       await markXianyuAccountFailure(runtime.store, adminId, accountId, { errorCode: listenerErrorCode(error), message: error instanceof Error ? error.message : String(error), accountInvalid: false, source: 'im_listener' });
-      const retryInMs = attempt < maxAttempts ? 100 * 2 ** (attempt - 1) : 0;
+      const transient = classifyXianyuFailure({ errorCode: listenerErrorCode(error), message: error instanceof Error ? error.message : '' }).kind === 'degraded';
+      const retryInMs = transient && attempt < maxAttempts ? 100 * 2 ** (attempt - 1) : 0;
       console.warn(JSON.stringify({ component: 'xianyu-im-listener', event: 'start_failed', adminId, accountId, attempt, maxAttempts, retryInMs, errorCode: listenerErrorCode(error) }));
-      if (retryInMs > 0) await delay(retryInMs);
+      if (!retryInMs) return;
+      await delay(retryInMs);
     }
   }
 }
