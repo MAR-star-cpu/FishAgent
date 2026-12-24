@@ -1,4 +1,6 @@
-import type { ConversationVM, MessageVM, RealtimeEvent } from './types';
+import type { ConversationVM, MessageVM, RealtimeEvent, SyncDeletedConversationsResult } from './types';
+
+export type { SyncDeletedConversationsResult } from './types';
 
 interface Envelope<T> { data?: T; }
 
@@ -6,12 +8,16 @@ export interface MessagesApi {
   listConversations(input: { accountId: string; cursor?: string; limit?: number; refreshExternal?: boolean }): Promise<{ items: ConversationVM[]; nextCursor?: string; hasMore: boolean }>;
   listMessages(input: { accountId: string; conversationId: string; cursor?: number; beforeCursor?: string; limit?: number; refreshExternal?: boolean }): Promise<{ items: MessageVM[]; nextCursor?: number; hasMore: boolean; latestCursor: number; hasMoreHistory: boolean; historyCursor?: string }>;
   markConversationRead?(input: { accountId: string; conversationId: string }): Promise<ConversationVM>;
+  /** Soft-delete a conversation on this platform only; the Xianyu side is untouched. */
+  deleteConversation?(input: { accountId: string; conversationId: string }): Promise<ConversationVM>;
+  /** Compare the local index against the remote Xianyu list and soft-delete what is gone. */
+  syncDeletedConversations?(input: { accountId: string }): Promise<SyncDeletedConversationsResult>;
   sendMessage(input: { accountId: string; conversationId: string; text: string; idempotencyKey: string }): Promise<MessageVM>;
   sendImage(input: { accountId: string; conversationId: string; file: File; idempotencyKey: string }): Promise<MessageVM>;
   openRealtime(input: { accountId: string; conversationId: string; cursor: number; onEvent: (event: RealtimeEvent) => void; onOpen?: () => void; onClose?: () => void; onError?: () => void }): { close: () => void };
 }
 
-export function createMessagesApi(input: { get: <T>(path: string) => Promise<T>; post?: <T>(path: string, body?: unknown, init?: RequestInit) => Promise<T>; baseUrl?: string }): MessagesApi {
+export function createMessagesApi(input: { get: <T>(path: string) => Promise<T>; post?: <T>(path: string, body?: unknown, init?: RequestInit) => Promise<T>; delete?: <T>(path: string, init?: RequestInit) => Promise<T>; baseUrl?: string }): MessagesApi {
   return {
     async listConversations(query) {
       const params = new URLSearchParams({ accountId: query.accountId, limit: String(query.limit ?? 50) });
@@ -32,6 +38,18 @@ export function createMessagesApi(input: { get: <T>(path: string) => Promise<T>;
       if (!input.post) throw new Error('messages read api unavailable');
       const payload = await input.post<Envelope<ConversationVM>>(`/api/v1/conversations/${encodeURIComponent(query.conversationId)}/read`, {});
       if (!payload.data) throw new Error('conversation read returned no data');
+      return payload.data;
+    },
+    async deleteConversation(query) {
+      if (!input.delete) throw new Error('messages delete api unavailable');
+      const payload = await input.delete<Envelope<ConversationVM>>(`/api/v1/conversations/${encodeURIComponent(query.conversationId)}`);
+      if (!payload.data) throw new Error('conversation delete returned no data');
+      return payload.data;
+    },
+    async syncDeletedConversations(query) {
+      if (!input.post) throw new Error('messages sync api unavailable');
+      const payload = await input.post<Envelope<SyncDeletedConversationsResult>>('/api/v1/conversations/sync-deleted', { accountId: query.accountId });
+      if (!payload.data) throw new Error('conversation sync returned no data');
       return payload.data;
     },
     async sendMessage(query) {

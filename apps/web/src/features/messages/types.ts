@@ -50,10 +50,18 @@ export interface RealtimeEvent {
   conversationId: string;
   accountId: string;
   cursor: number;
-  type: 'chat.message.created' | 'chat.message.updated' | 'chat.conversation.updated' | 'chat.connection.changed';
+  type: 'chat.message.created' | 'chat.message.updated' | 'chat.message.deleted' | 'chat.conversation.updated' | 'chat.conversation.deleted' | 'chat.connection.changed';
   occurredAt: string;
   traceId: string;
   payload: Record<string, unknown>;
+}
+
+export interface SyncDeletedConversationsResult {
+  accountId: string;
+  checked: number;
+  missing: number;
+  deleted: number;
+  deletedConversationIds: string[];
 }
 
 export interface MessagesError { code: string; message: string; retryable: boolean; }

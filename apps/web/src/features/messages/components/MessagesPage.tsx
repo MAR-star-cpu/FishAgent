@@ -2,10 +2,11 @@ import { AccountContextState } from '../../../app/AccountContextState';
 import { Form } from '../../../shared/ui/Form';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useAccountContext } from '../../../app/account-context';
-import { createMessagesApi, type MessagesApi } from '../api';
+import { createMessagesApi, type MessagesApi, type SyncDeletedConversationsResult } from '../api';
 import { appendImageAttachments, clipboardImageFiles, type PendingImageAttachment } from '../attachments';
 import { canSubmitComposer, insertXianyuEmojiMarker, MESSAGES_COMPOSER_PLACEHOLDER, moveXianyuEmojiCursor, removeXianyuEmojiMarkerAtCursor } from '../composer';
 import { useMessagesController } from '../controller';
+import type { ConversationVM } from '../types';
 import { filterConversations } from '../model';
 import { emojiURL, renderXianyuTextWithCaret, xianyuEmojis } from '../xianyu-emojis';
 import { ConnectionBanner } from './ConnectionBanner';
@@ -27,6 +28,10 @@ export function MessagesPage({ api: providedApi, active = true }: { api?: Messag
   const [pendingImages, setPendingImages] = useState<PendingImageAttachment[]>([]);
   const [attachmentPreviewUrl, setAttachmentPreviewUrl] = useState<string | null>(null);
   const [chatImagePreviewUrl, setChatImagePreviewUrl] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ConversationVM | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [syncingDeleted, setSyncingDeleted] = useState(false);
+  const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const [composerSelection, setComposerSelection] = useState({ start: 0, end: 0 });
   const [composerFocused, setComposerFocused] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -131,6 +136,34 @@ export function MessagesPage({ api: providedApi, active = true }: { api?: Messag
     return () => document.removeEventListener('pointerdown', onPointerDown);
   }, [emojiOpen]);
 
+  const handleDeleteConversation = async () => {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    try {
+      await controller.deleteConversation(deleteTarget.conversationId);
+      setDeleteTarget(null);
+      setNotice({ kind: 'ok', text: '已在平台隐藏该会话记录，不影响闲鱼 App；对方发来新消息时会自动恢复显示。' });
+    } catch (error) {
+      setNotice({ kind: 'error', text: error instanceof Error ? error.message : '删除会话失败，请重试。' });
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleSyncDeleted = async () => {
+    if (syncingDeleted) return;
+    setSyncingDeleted(true);
+    setNotice(null);
+    try {
+      const result: SyncDeletedConversationsResult = await controller.syncDeletedConversations();
+      setNotice({ kind: 'ok', text: `已同步 ${result.checked} 个会话，其中 ${result.missing} 个在闲鱼侧已无记录，隐藏了 ${result.deleted} 个。对方发来新消息时会自动恢复显示。` });
+    } catch (error) {
+      setNotice({ kind: 'error', text: error instanceof Error ? error.message : '同步删除状态失败，未做任何删除，请重试。' });
+    } finally {
+      setSyncingDeleted(false);
+    }
+  };
+
   const handleComposerSubmit = async () => {
     if (controller.state.sendPhase === 'submitting') return;
     const text = draft.trim();
@@ -164,13 +197,15 @@ export function MessagesPage({ api: providedApi, active = true }: { api?: Messag
         <div className="messages-sidebar-tools">
           <SearchField className="messages-search" aria-label="搜索会话" placeholder="搜索用户、商品或消息" value={search} onChange={(event) => setSearch(event.target.value)} onClear={() => setSearch('')} clearable />
           <div className="messages-filter-tabs" aria-label="会话筛选"><button type="button" aria-pressed={!unreadOnly} className={!unreadOnly ? 'active' : ''} onClick={() => setUnreadOnly(false)}>全部会话</button><button type="button" aria-pressed={unreadOnly} className={unreadOnly ? 'active' : ''} onClick={() => setUnreadOnly(true)}>未读{controller.state.conversations.filter((item) => item.unreadCount > 0).length ? ` (${controller.state.conversations.filter((item) => item.unreadCount > 0).length})` : ''}</button></div>
+          <button className="messages-sync-deleted" type="button" onClick={() => void handleSyncDeleted()} disabled={syncingDeleted} title="以闲鱼服务端会话列表为准比对：连续 3 次缺失或超过 24 小时未出现的会话才会在平台隐藏。手机 App 里删除的记录若服务端仍保留，不会在此隐藏。">{syncingDeleted ? '正在同步删除状态…' : '同步删除状态'}</button>
+          {notice && <div className={`messages-sync-result${notice.kind === 'error' ? ' error' : ''}`} role={notice.kind === 'error' ? 'alert' : 'status'}>{notice.text}</div>}
         </div>
         {controller.state.listPhase === 'loading' && <ConversationListSkeleton />}
         {controller.state.listPhase === 'empty' && <ConversationListState>当前账号暂无会话。</ConversationListState>}
         {controller.state.listPhase === 'forbidden' && <ConversationListState error role="alert">无权读取该账号会话。</ConversationListState>}
         {controller.state.listPhase === 'error' && <ConversationListState error role="alert">{controller.state.error?.message}<button className="btn ghost" type="button" onClick={() => void controller.reload()}>重试</button></ConversationListState>}
         {controller.state.listPhase === 'success' && visibleConversations.length === 0 && <ConversationListState><strong>没有匹配的会话</strong><span>试试用户昵称、商品标题或最后一条消息。</span></ConversationListState>}
-        {controller.state.listPhase === 'success' && visibleConversations.length > 0 && <ConversationList conversations={visibleConversations} activeConversationId={controller.state.activeConversationId} onSelect={controller.setActiveConversation} hasMore={Boolean(search.trim() === '' && !unreadOnly && controller.state.hasMore)} loadingMore={controller.state.loadingMore} onLoadMore={() => void controller.loadMoreConversations()} />}
+        {controller.state.listPhase === 'success' && visibleConversations.length > 0 && <ConversationList conversations={visibleConversations} activeConversationId={controller.state.activeConversationId} onSelect={controller.setActiveConversation} onDelete={(conversation) => setDeleteTarget(conversation)} hasMore={Boolean(search.trim() === '' && !unreadOnly && controller.state.hasMore)} loadingMore={controller.state.loadingMore} onLoadMore={() => void controller.loadMoreConversations()} />}
       </aside>
       <main className="messages-main">
         <header className="messages-main-header">
@@ -237,5 +272,15 @@ export function MessagesPage({ api: providedApi, active = true }: { api?: Messag
         </> : controller.state.listPhase === 'loading' ? <TimelineSkeleton /> : <div className="messages-state messages-empty-main"><strong>选择一个会话开始查看</strong><span>左侧可以搜索、筛选并选择全部会话。</span></div>}
       </main>
     </div>
+    {deleteTarget && <div className="messages-delete-confirm" role="dialog" aria-modal="true" aria-label="删除会话确认">
+      <div className="messages-delete-confirm-card">
+        <strong>删除这个会话？</strong>
+        <p>将隐藏与「{deleteTarget.buyerDisplayName?.trim() || deleteTarget.buyerRef}」的会话记录，仅在平台隐藏，不会删除闲鱼 App 里的记录，也不会通知对方。对方发来新消息时会自动恢复显示。</p>
+        <div className="messages-delete-confirm-actions">
+          <button className="btn ghost" type="button" onClick={() => setDeleteTarget(null)} disabled={deleting}>取消</button>
+          <button className="btn" type="button" onClick={() => void handleDeleteConversation()} disabled={deleting}>{deleting ? '正在删除…' : '删除会话'}</button>
+        </div>
+      </div>
+    </div>}
   </section>;
 }

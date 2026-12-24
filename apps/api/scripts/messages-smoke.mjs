@@ -159,6 +159,29 @@ try {
   assert.equal(forbidden.response.status, 403);
   const missing = await request('/api/v1/conversations/00000000-0000-0000-0000-000000000000/messages', { headers: { cookie } });
   assert.equal(missing.response.status, 404);
+
+  console.log('messages smoke: soft delete');
+  // A sync whose remote fetch returns no refs must fail closed: 502 and no
+  // conversation is hidden (the smoke stubs listConversations without refs).
+  const syncNoAccount = await request('/api/v1/conversations/sync-deleted', { method: 'POST', headers: { cookie, 'X-CSRF-Token': csrf }, body: JSON.stringify({}) });
+  assert.equal(syncNoAccount.response.status, 422);
+  const syncFailed = await request('/api/v1/conversations/sync-deleted', { method: 'POST', headers: { cookie, 'X-CSRF-Token': csrf }, body: JSON.stringify({ accountId }) });
+  assert.equal(syncFailed.response.status, 502);
+  const listAfterFailedSync = await request(`/api/v1/conversations?accountId=${accountId}`, { headers: { cookie } });
+  assert.ok(listAfterFailedSync.body.data.items.some((item) => item.conversationId === conversation.id));
+  // Manual soft delete hides the conversation from the list and the timeline,
+  // and a second delete is a 404. The row itself is only soft-deleted.
+  const deleted = await request(`/api/v1/conversations/${secondConversation.id}`, { method: 'DELETE', headers: { cookie, 'X-CSRF-Token': csrf } });
+  assert.equal(deleted.response.status, 200);
+  assert.equal(deleted.body.data.conversationId, secondConversation.id);
+  const listAfterDelete = await request(`/api/v1/conversations?accountId=${accountId}`, { headers: { cookie } });
+  assert.ok(!listAfterDelete.body.data.items.some((item) => item.conversationId === secondConversation.id));
+  assert.ok(listAfterDelete.body.data.items.some((item) => item.conversationId === conversation.id));
+  const deletedTimeline = await request(`/api/v1/conversations/${secondConversation.id}/messages`, { headers: { cookie } });
+  assert.equal(deletedTimeline.response.status, 404);
+  const deletedAgain = await request(`/api/v1/conversations/${secondConversation.id}`, { method: 'DELETE', headers: { cookie, 'X-CSRF-Token': csrf } });
+  assert.equal(deletedAgain.response.status, 404);
+  console.log('messages smoke: soft delete passed');
   console.log('messages smoke passed');
 } finally {
   runtime.server.closeAllConnections?.();

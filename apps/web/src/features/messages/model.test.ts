@@ -73,6 +73,22 @@ describe('messages realtime model', () => {
     expect(twice.cursor).toBe(1);
   });
 
+  it('removes a conversation on chat.conversation.deleted instead of merging it back in', () => {
+    const other = { ...conversation, conversationId: 'c2', buyerRef: 'b2' };
+    const event: RealtimeEvent = { eventId: 'e-del', conversationId: 'c1', accountId: 'a1', cursor: 5, type: 'chat.conversation.deleted', occurredAt: '2026-09-19T00:00:05.000Z', traceId: 't-del', payload: { conversation: { ...conversation, version: 2 } } };
+    const result = applyRealtimeEvent({ conversations: [conversation, other], messages: [message], cursor: 0, seenEventIds: new Set<string>() }, event);
+    expect(result.conversations.map((item) => item.conversationId)).toEqual(['c2']);
+    expect(result.messages).toHaveLength(1);
+    expect(result.cursor).toBe(5);
+  });
+
+  it('removes a single message on chat.message.deleted', () => {
+    const event: RealtimeEvent = { eventId: 'e-msg-del', conversationId: 'c1', accountId: 'a1', cursor: 6, type: 'chat.message.deleted', occurredAt: '2026-09-19T00:00:06.000Z', traceId: 't-msg-del', payload: { message } };
+    const result = applyRealtimeEvent({ conversations: [conversation], messages: [message], cursor: 0, seenEventIds: new Set<string>() }, event);
+    expect(result.messages).toHaveLength(0);
+    expect(result.conversations).toHaveLength(1);
+  });
+
   it('filters by buyer, item, preview and unread state', () => {
     const unread = { ...conversation, conversationId: 'c2', buyerRef: 'buyer-2', buyerDisplayName: '小王', itemTitle: '蓝色外套', lastMessagePreview: '请问还有货吗', unreadCount: 2 };
     expect(filterConversations([conversation, unread], '外套', false)).toEqual([unread]);

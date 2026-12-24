@@ -22,7 +22,8 @@ export type MessageBodyType = 'text' | 'image' | 'system';
 export type MessageStatus = 'created';
 export type MessageReadStatus = 0 | 2;
 export type MessageRedactionState = 'visible' | 'redacted';
-export type ConversationEventType = 'chat.message.created' | 'chat.message.updated' | 'chat.conversation.updated' | 'chat.connection.changed';
+export type ConversationDeletedReason = 'user_deleted' | 'remote_missing' | 'recalled' | 'retention';
+export type ConversationEventType = 'chat.message.created' | 'chat.message.updated' | 'chat.message.deleted' | 'chat.conversation.updated' | 'chat.conversation.deleted' | 'chat.connection.changed';
 export type InboundInboxStatus = 'pending' | 'processing' | 'succeeded' | 'retryable' | 'dead_lettered';
 
 export interface CouponApiConfig {
@@ -673,6 +674,13 @@ export interface ConversationRecord {
   lastMessageAt?: string;
   handlingMode: ConversationHandlingMode;
   version: number;
+  /** Soft-delete marker. Set by deleteConversation / syncDeletedConversations; never hard-deleted. */
+  deletedAt?: string;
+  deletedReason?: ConversationDeletedReason;
+  /** First sync at which the conversation was absent from the remote list. */
+  missingSince?: string;
+  /** Consecutive syncs at which the conversation was absent from the remote list. */
+  missingCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -690,6 +698,9 @@ export interface MessageRecord {
   status: MessageStatus;
   readStatus: MessageReadStatus;
   readAt?: string;
+  /** Soft-delete marker, used by the message-level diff (syncDeletedConversations follow-up). */
+  deletedAt?: string;
+  deletedReason?: ConversationDeletedReason;
   externalMessageRef?: string;
   source?: 'human' | 'ai' | 'system';
   orderRef?: string;
@@ -1623,6 +1634,16 @@ export interface Store {
   listAutoReplyConversations(adminId: string, query: AutoReplyConversationListQuery): Promise<AutoReplyConversationListResult>;
   getConversation(adminId: string, conversationId: string): Promise<ConversationRecord | undefined>;
   markConversationRead(adminId: string, conversationId: string): Promise<ConversationRecord | undefined>;
+  /** Soft-delete a conversation (sets deleted_at/deleted_reason, never hard-deletes) and records a chat.conversation.deleted event. Returns undefined when the conversation is missing, out of scope or already deleted. */
+  softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined>;
+  /** Record one sync in which the conversation was absent from the remote list. Increments missing_count and stamps missing_since on first absence. */
+  markConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined>;
+  /** Clear the remote-missing markers, e.g. when the conversation is seen on the remote list again. */
+  clearConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined>;
+  /** Active (not soft-deleted) conversations of one account that have a remote ref, for the sync diff. Local-only conversations have no remote counterpart and are never reported here. */
+  listConversationExternalRefs(adminId: string, accountId: string): Promise<Array<{ conversationId: string; externalConversationRef: string; missingSince?: string; missingCount: number }>>;
+  /** Soft-delete the messages of a conversation whose external refs are not in the kept set (message-level diff, used by a later timed sync). Returns the number of messages soft-deleted. */
+  softDeleteMessagesNotIn(adminId: string, conversationId: string, externalRefsKept: string[], reason: ConversationDeletedReason): Promise<number>;
   findConversationByExternalRef(adminId: string, accountId: string, externalConversationRef: string): Promise<ConversationRecord | undefined>;
   upsertExternalConversation(input: { adminId: string; accountId: string; externalConversationRef: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; unreadCount?: number; lastMessagePreview?: string; lastMessageAt?: string }): Promise<ConversationRecord>;
   listMessages(adminId: string, conversationId: string, query: MessageListQuery): Promise<MessageListResult>;

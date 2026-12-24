@@ -17,9 +17,22 @@
 .messages-filter-tabs button.active { background: #eff6ff; color: #1d4ed8; font-weight: 700; }
 .messages-conversation-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; }
 .messages-conversation-list { display: flex; flex-direction: column; }
-.messages-conversation-list button { position: relative; border: 0; border-bottom: 1px solid #eef1f5; background: transparent; display: grid; grid-template-columns: 40px minmax(0, 1fr) 64px; gap: 10px; text-align: left; padding: 14px 14px; cursor: pointer; }
-.messages-conversation-list button:hover { background: #f1f5f9; }
-.messages-conversation-list button.active { background: #fff; box-shadow: inset 3px 0 0 #2563eb; }
+.messages-conversation-row { display: flex; align-items: stretch; border-bottom: 1px solid #eef1f5; }
+.messages-conversation-row .messages-conversation-select { flex: 1; min-width: 0; position: relative; border: 0; background: transparent; display: grid; grid-template-columns: 40px minmax(0, 1fr) 64px; gap: 10px; text-align: left; padding: 14px 14px; cursor: pointer; }
+.messages-conversation-row .messages-conversation-select:hover { background: #f1f5f9; }
+.messages-conversation-row .messages-conversation-select.active { background: #fff; box-shadow: inset 3px 0 0 #2563eb; }
+.messages-conversation-delete { display: none; flex: 0 0 auto; align-self: center; width: 28px; height: 28px; margin-right: 8px; border: 0; border-radius: 50%; background: transparent; color: #94a3b8; font-size: 16px; line-height: 1; cursor: pointer; }
+.messages-conversation-row:hover .messages-conversation-delete, .messages-conversation-row:focus-within .messages-conversation-delete { display: grid; place-items: center; }
+.messages-conversation-delete:hover { background: #fef2f2; color: #b91c1c; }
+.messages-sync-deleted { width: 100%; border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px 10px; background: #fff; color: #475569; cursor: pointer; font-size: 12px; }
+.messages-sync-deleted:disabled { cursor: wait; opacity: .65; }
+.messages-sync-result { border-radius: 8px; padding: 8px 10px; background: #f0fdf4; color: #166534; font-size: 12px; line-height: 1.5; }
+.messages-sync-result.error { background: #fef2f2; color: #b91c1c; }
+.messages-delete-confirm { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; background: rgb(15 23 42 / 0.45); }
+.messages-delete-confirm-card { width: min(420px, calc(100vw - 32px)); border-radius: 12px; padding: 20px; background: #fff; box-shadow: 0 12px 32px rgb(15 23 42 / 0.25); display: flex; flex-direction: column; gap: 10px; }
+.messages-delete-confirm-card > strong { color: #0f172a; font-size: 15px; }
+.messages-delete-confirm-card p { margin: 0; color: #475569; font-size: 13px; line-height: 1.6; }
+.messages-delete-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .messages-conversation-avatar { width: 40px; height: 40px; overflow: hidden; border-radius: 50%; background: #dbeafe; color: #1d4ed8; display: grid; place-items: center; font-weight: 700; }
 .messages-conversation-avatar img { width: 100%; height: 100%; object-fit: cover; }
 .messages-conversation-copy, .messages-conversation-meta { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
@@ -210,20 +223,28 @@
   color: var(--link);
 }
 
-.messages-conversation-list button {
+.messages-conversation-list .messages-conversation-select {
   grid-template-columns: 44px minmax(0, 1fr) 64px;
   gap: 10px;
   padding: 14px 14px;
-  border-bottom-color: var(--border);
 }
 
-.messages-conversation-list button:hover,
-.messages-conversation-list button.active {
+.messages-conversation-list .messages-conversation-select:hover,
+.messages-conversation-list .messages-conversation-select.active {
   background: var(--soft-blue-bg);
 }
 
-.messages-conversation-list button.active {
+.messages-conversation-list .messages-conversation-select.active {
   box-shadow: inset 3px 0 0 var(--link);
+}
+
+.messages-conversation-row {
+  border-bottom-color: var(--border);
+}
+
+.messages-conversation-delete:hover {
+  background: var(--soft-red-bg, #fef2f2);
+  color: var(--danger, #b91c1c);
 }
 
 .messages-conversation-avatar {

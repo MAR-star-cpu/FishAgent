@@ -312,7 +312,13 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
     return auditId;
-  }, realtime, (event) => redisRealtime?.publish(event));
+  }, realtime, (event) => redisRealtime?.publish(event), async (adminId, accountId) => {
+    // listConversations refreshes the local index from Xianyu and returns the
+    // remote refs it saw. A failure throws, and syncDeletedConversations then
+    // fails the whole sync without deleting anything.
+    const page = await xianyuIm.listConversations(adminId, accountId, undefined, 50);
+    return page.externalConversationRefs;
+  });
   const autoReplyAgentSettings = new AutoReplyAgentSettingsService(store, resolveAutoReplyAgentDefaults(config), async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), createdAt: new Date().toISOString() });
@@ -1153,6 +1159,18 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       void xianyuIm.listConversations(authContext.admin.id, query.accountId, undefined, query.limit).catch(() => undefined);
     }
     const result = await messages.listConversations(authContext.admin.id, query);
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  if (ctx.path === '/api/v1/conversations/sync-deleted' && ctx.method === 'POST') {
+    const accountId = optionalString(ctx.body.accountId);
+    if (!accountId) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required');
+    const result = await messages.syncDeletedConversations({ adminId: authContext.admin.id, accountId, requestId: ctx.requestId, traceId: ctx.traceId });
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  const conversationDeleteMatch = ctx.path.match(/^\/api\/v1\/conversations\/([^/]+)$/);
+  if (conversationDeleteMatch && ctx.method === 'DELETE') {
+    const conversationId = decodeURIComponent(conversationDeleteMatch[1]);
+    const result = await messages.deleteConversation(authContext.admin.id, conversationId, ctx.requestId, ctx.traceId);
     return { statusCode: 200, body: success(ctx, result).body };
   }
   const conversationReadMatch = ctx.path.match(/^\/api\/v1\/conversations\/([^/]+)\/read$/);

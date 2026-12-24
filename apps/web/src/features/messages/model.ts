@@ -57,10 +57,18 @@ export function filterConversations(conversations: ConversationVM[], search: str
 export function applyRealtimeEvent(state: MergeState, event: RealtimeEvent): MergeState {
   if (state.seenEventIds.has(event.eventId)) return state;
   const seenEventIds = new Set(state.seenEventIds).add(event.eventId);
+  if (event.type === 'chat.conversation.deleted') {
+    // The payload carries the deleted conversation; do not merge it back in.
+    return { conversations: state.conversations.filter((conversation) => conversation.conversationId !== event.conversationId), messages: state.messages, cursor: Math.max(state.cursor, event.cursor), seenEventIds };
+  }
   let conversations = state.conversations;
   let messages = state.messages;
   const message = isMessage(event.payload.message) ? event.payload.message : undefined;
   const conversation = isConversation(event.payload.conversation) ? event.payload.conversation : undefined;
+  if (event.type === 'chat.message.deleted' && message) {
+    messages = messages.filter((item) => item.messageId !== message.messageId);
+    return { conversations, messages, cursor: Math.max(state.cursor, event.cursor), seenEventIds };
+  }
   if (conversation) conversations = mergeConversation(conversations, conversation);
   if (message) messages = mergeTimelineMessages(messages, [message]);
   return { conversations, messages, cursor: Math.max(state.cursor, event.cursor), seenEventIds };

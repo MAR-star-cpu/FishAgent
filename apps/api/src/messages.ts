@@ -1,7 +1,25 @@
-import type { ConversationEventRecord, ConversationListQuery, ConversationRecord, MessageListQuery, MessageRecord, Store } from './domain.js';
+import type { ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationRecord, MessageListQuery, MessageRecord, Store } from './domain.js';
 import { ServiceError } from './services.js';
 import { decodeConversationCursor } from './conversation-cursor.js';
 import { decodeMessageHistoryCursor } from './message-history-cursor.js';
+
+/** Consecutive remote-missing syncs after which a conversation is soft-deleted. */
+export const SYNC_DELETED_MISSING_THRESHOLD = 3;
+/** Remote-missing grace period: a conversation missing longer than this is soft-deleted even before the count threshold. */
+export const SYNC_DELETED_MISSING_GRACE_MS = 24 * 60 * 60 * 1000;
+
+export type RemoteConversationRefsFetcher = (adminId: string, accountId: string) => Promise<string[] | undefined>;
+
+export interface SyncDeletedConversationsResult {
+  accountId: string;
+  /** Local conversations with a remote ref that were compared. */
+  checked: number;
+  /** Conversations absent from the remote list in this sync (including the ones just deleted). */
+  missing: number;
+  /** Conversations soft-deleted by this sync. */
+  deleted: number;
+  deletedConversationIds: string[];
+}
 
 export interface ConversationVM {
   conversationId: string;
@@ -121,6 +139,7 @@ export class MessageService {
     private readonly audit: (input: { actorId: string; action: string; targetRef?: string; requestId: string; traceId: string; payload: unknown; accountId?: string }) => Promise<string>,
     readonly realtime = new MessageRealtimeHub(),
     private readonly publishExternal?: (event: ConversationEventRecord) => Promise<void> | void,
+    private readonly listRemoteConversationRefs?: RemoteConversationRefsFetcher,
   ) {}
 
   async listConversations(adminId: string, query: ConversationListQuery): Promise<{ items: ConversationVM[]; nextCursor?: string; hasMore: boolean }> {
@@ -142,6 +161,71 @@ export class MessageService {
     if (!conversation) throw new ServiceError(404, 'NOT_FOUND', 'conversation not found');
     await this.audit({ actorId: adminId, action: 'conversation.read', targetRef: conversationId, requestId, traceId, payload: { unreadCount: 0 }, accountId: conversation.accountId });
     return this.toConversationView(conversation);
+  }
+
+  /**
+   * Soft-delete a conversation on this platform only. The row and its message
+   * history stay in the database and a later inbound message restores them;
+   * nothing is deleted on the Xianyu side.
+   */
+  async deleteConversation(adminId: string, conversationId: string, requestId: string, traceId: string): Promise<ConversationVM> {
+    const deleted = await this.store.softDeleteConversation(adminId, conversationId, 'user_deleted');
+    if (!deleted) throw new ServiceError(404, 'NOT_FOUND', 'conversation not found');
+    await this.audit({ actorId: adminId, action: 'conversation.deleted', targetRef: conversationId, requestId, traceId, payload: { reason: 'user_deleted' }, accountId: deleted.conversation.accountId });
+    this.realtime.publish(deleted.event);
+    try { void Promise.resolve(this.publishExternal?.(deleted.event)).catch(() => undefined); } catch { /* Redis transport must not fail a committed delete */ }
+    return this.toConversationView(deleted.conversation);
+  }
+
+  /**
+   * Manual "sync deleted state": compare the local conversation index of one
+   * account against the remote Xianyu list and soft-delete what is gone.
+   * Safety rules (a failed or partial remote read must never delete data):
+   * - the remote fetch throws or returns no list -> the whole sync fails and
+   *   nothing is marked or deleted;
+   * - a conversation missing for the first time is only marked
+   *   (missing_since/missing_count), never deleted;
+   * - a conversation is soft-deleted only after SYNC_DELETED_MISSING_THRESHOLD
+   *   consecutive missing syncs, or after SYNC_DELETED_MISSING_GRACE_MS;
+   * - conversations without a remote ref (local-only) are never compared;
+   * - the diff is strictly scoped to the requested accountId.
+   */
+  async syncDeletedConversations(input: { adminId: string; accountId: string; requestId: string; traceId: string }): Promise<SyncDeletedConversationsResult> {
+    if (!(await this.store.hasAccountScope(input.adminId, input.accountId))) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
+    if (!this.listRemoteConversationRefs) throw new ServiceError(503, 'XIANYU_SYNC_UNAVAILABLE', 'conversation sync is not configured for this deployment');
+    let remoteRefs: string[] | undefined;
+    try {
+      remoteRefs = await this.listRemoteConversationRefs(input.adminId, input.accountId);
+    } catch {
+      throw new ServiceError(502, 'XIANYU_SYNC_FAILED', '闲鱼会话同步失败，未做任何删除');
+    }
+    if (remoteRefs === undefined) throw new ServiceError(502, 'XIANYU_SYNC_FAILED', '闲鱼会话同步未返回会话列表，未做任何删除');
+    const remote = new Set(remoteRefs);
+    const local = await this.store.listConversationExternalRefs(input.adminId, input.accountId);
+    const deletedConversationIds: string[] = [];
+    let missing = 0;
+    for (const entry of local) {
+      if (remote.has(entry.externalConversationRef)) {
+        if (entry.missingSince || entry.missingCount > 0) await this.store.clearConversationMissing(input.adminId, entry.conversationId);
+        continue;
+      }
+      const marked = await this.store.markConversationMissing(input.adminId, entry.conversationId);
+      if (!marked) continue;
+      missing += 1;
+      const missingCount = marked.missingCount ?? 0;
+      const missingSinceMs = marked.missingSince ? Date.parse(marked.missingSince) : Date.now();
+      const overGrace = Date.now() - missingSinceMs >= SYNC_DELETED_MISSING_GRACE_MS;
+      if (missingCount < SYNC_DELETED_MISSING_THRESHOLD && !overGrace) continue;
+      const deleted = await this.store.softDeleteConversation(input.adminId, entry.conversationId, 'remote_missing');
+      if (!deleted) continue;
+      await this.audit({ actorId: input.adminId, action: 'conversation.deleted', targetRef: entry.conversationId, requestId: input.requestId, traceId: input.traceId, payload: { reason: 'remote_missing' as ConversationDeletedReason, missingCount, missingSince: marked.missingSince }, accountId: deleted.conversation.accountId });
+      this.realtime.publish(deleted.event);
+      try { void Promise.resolve(this.publishExternal?.(deleted.event)).catch(() => undefined); } catch { /* Redis transport must not fail a committed sync */ }
+      deletedConversationIds.push(entry.conversationId);
+    }
+    const result: SyncDeletedConversationsResult = { accountId: input.accountId, checked: local.length, missing, deleted: deletedConversationIds.length, deletedConversationIds };
+    await this.audit({ actorId: input.adminId, action: 'conversation.sync-deleted', targetRef: input.accountId, requestId: input.requestId, traceId: input.traceId, payload: result, accountId: input.accountId });
+    return result;
   }
 
   async listMessages(adminId: string, conversationId: string, query: MessageListQuery): Promise<{ items: MessageVM[]; nextCursor?: number; hasMore: boolean; latestCursor: number; hasMoreHistory: boolean; historyCursor?: string }> {
