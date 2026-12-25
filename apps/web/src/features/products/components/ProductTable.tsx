@@ -1,8 +1,9 @@
+import { useState } from 'react';
 import type { ProductVM } from '../types';
 import { Switch } from '../../../shared/ui/Switch';
 import { PlaceholderCell } from '../../../shared/ui/PlaceholderCell';
 
-export function ProductTable({ products, page, totalPages, total, sortBy, sortOrder, onSortChange, onPageChange, onOpen, onOpenXianyuDetail, onOpenKnowledgeBase, selectedIds = [], onToggleSelected, onToggleAll, onOpenAutomation, automationSummary, onToggleAutoReply, autoReplyPendingId }: {
+export function ProductTable({ products, page, totalPages, total, sortBy, sortOrder, onSortChange, onPageChange, onOpen, onOpenXianyuDetail, onOpenKnowledgeBase, selectedIds = [], onToggleSelected, onToggleAll, onOpenAutomation, automationSummary, onToggleAutoReply, autoReplyPendingId, onArchive, onDelete, onRestore, actionPendingId, recycleBin }: {
   products: ProductVM[];
   page: number;
   totalPages: number;
@@ -21,9 +22,38 @@ export function ProductTable({ products, page, totalPages, total, sortBy, sortOr
   automationSummary?: (product: ProductVM) => { label: string; detail: string; tone: 'ok' | 'warn' | 'muted' };
   onToggleAutoReply?: (product: ProductVM, enabled: boolean) => void;
   autoReplyPendingId?: string;
+  /** Stage 4 (D-08): row actions. Archive/restore move through status; delete is a local soft delete. */
+  onArchive?: (product: ProductVM) => void;
+  onDelete?: (product: ProductVM) => void;
+  onRestore?: (product: ProductVM) => void;
+  actionPendingId?: string;
+  /** Stage 4 (D-08): recycle-bin mode — rows only offer restore. */
+  recycleBin?: boolean;
 }) {
+  const [armed, setArmed] = useState<{ productId: string; action: 'archive' | 'delete' } | null>(null);
   const automationEnabled = Boolean(onToggleSelected && onOpenAutomation);
   const pageItems = getPageItems(page, totalPages);
+  const pending = (product: ProductVM) => actionPendingId === product.id;
+  const manageActions = (product: ProductVM) => {
+    const isArmed = armed?.productId === product.id;
+    if (recycleBin) {
+      return <button className="btn ghost btn-small" type="button" disabled={pending(product) || !onRestore} data-testid={`product-restore-deleted-${product.id}`} onClick={() => onRestore?.(product)}>恢复</button>;
+    }
+    if (isArmed) {
+      const action = armed.action;
+      return <span className="products-row-confirm" role="group" aria-label={action === 'archive' ? '确认归档' : '确认删除'}>
+        <span>{action === 'archive' ? '归档后从列表隐藏，可恢复。确认？' : '删除仅移入回收站，不动闲鱼商品，可恢复。确认？'}</span>
+        <button className="btn danger btn-small" type="button" disabled={pending(product)} data-testid={`product-${action}-confirm-${product.id}`} onClick={() => { setArmed(null); if (action === 'archive') onArchive?.(product); else onDelete?.(product); }}>{pending(product) ? '处理中…' : '确认'}</button>
+        <button className="btn ghost btn-small" type="button" onClick={() => setArmed(null)}>返回</button>
+      </span>;
+    }
+    return <>
+      {product.status === 'archived'
+        ? <button className="btn ghost btn-small" type="button" disabled={pending(product)} data-testid={`product-restore-${product.id}`} onClick={() => onRestore?.(product)}>恢复</button>
+        : <button className="btn ghost btn-small" type="button" disabled={pending(product) || !onArchive} data-testid={`product-archive-${product.id}`} onClick={() => setArmed({ productId: product.id, action: 'archive' })}>归档</button>}
+      <button className="btn ghost btn-small" type="button" disabled={pending(product) || !onDelete} data-testid={`product-delete-${product.id}`} onClick={() => setArmed({ productId: product.id, action: 'delete' })}>删除</button>
+    </>;
+  };
   const sortButton = (key: 'createdAt' | 'updatedAt', label: string) => {
     const active = sortBy === key;
     const nextOrder = active && sortOrder === 'desc' ? 'asc' : 'desc';
@@ -33,7 +63,7 @@ export function ProductTable({ products, page, totalPages, total, sortBy, sortOr
     <div className="products-table-scroll">
       <div className={`products-table${automationEnabled ? ' products-table-automation' : ''}`} role="table" aria-label="商品列表">
         <div className="products-row products-head" role="row">{automationEnabled && <span className="products-check-cell"><input type="checkbox" aria-label="选择全部商品" checked={products.length > 0 && products.every((product) => selectedIds.includes(product.id))} onChange={(event) => onToggleAll?.(event.target.checked)} /></span>}<span>商品标题</span><span>价格</span><span>关联卡券</span>{automationEnabled && <span>自动化</span>}<span>自动回复</span><span>知识库</span><span>{sortButton('createdAt', '创建时间')}</span>{!automationEnabled && <span>{sortButton('updatedAt', '闲鱼更新时间')}</span>}<span>操作</span></div>
-        {products.map((product) => <div className="products-row" role="row" key={product.id}>{automationEnabled && <span className="products-check-cell"><input type="checkbox" aria-label={`选择${product.title}`} checked={selectedIds.includes(product.id)} onChange={() => onToggleSelected?.(product.id)} /></span>}<div className="products-title"><button className="products-title-link" type="button" onClick={() => onOpen(product.id)}><strong>{product.title}</strong></button><small>{product.externalProductRef ?? product.id}</small></div><span>{product.priceMinor === undefined ? <PlaceholderCell className="products-placeholder">—</PlaceholderCell> : formatPrice(product.priceMinor)}</span><span className="products-coupons">{product.couponBatches?.length ? product.couponBatches.map((coupon) => coupon.label || coupon.id).join('、') : <PlaceholderCell className="products-placeholder">未关联卡券</PlaceholderCell>}</span>{automationEnabled && (() => { const summary = automationSummary?.(product) ?? { label: '读取中...', detail: '正在读取规则', tone: 'muted' as const }; return <span className="products-automation-status"><em className={`products-status products-status-${summary.tone}`}>{summary.label}</em><small>{summary.detail || '\u00a0'}</small></span>; })()}<span className="products-auto-reply"><Switch aria-label={`${product.title}的自动回复`} checked={product.autoReplyEnabled !== false} aria-busy={autoReplyPendingId === product.id} disabled={autoReplyPendingId === product.id} onCheckedChange={(enabled) => onToggleAutoReply?.(product, enabled)} /></span><span className="products-knowledge-base" title={product.knowledgeBase || undefined}>{product.knowledgeBase || <PlaceholderCell className="products-placeholder">—</PlaceholderCell>}</span><time className="products-meta">{formatDate(product.createdAt)}</time>{automationEnabled ? <span className="products-row-actions"><button className="btn ghost btn-small" type="button" data-testid={`product-detail-${product.id}`} onClick={() => onOpenXianyuDetail(product.id)}>详情</button><button className="btn ghost btn-small" type="button" data-testid={`product-knowledge-base-${product.id}`} onClick={() => onOpenKnowledgeBase(product.id)}>知识库</button><button className="btn primary btn-small" type="button" data-testid={`product-automation-${product.id}`} onClick={() => onOpenAutomation?.(product.id)}>自动化</button></span> : <><time className="products-meta">{product.xianyuUpdatedAt ? formatDate(product.xianyuUpdatedAt) : '未获取'}</time><span className="products-row-actions"><button className="btn ghost btn-small" type="button" data-testid={`product-detail-${product.id}`} onClick={() => onOpenXianyuDetail(product.id)}>详情</button><button className="btn ghost btn-small" type="button" data-testid={`product-knowledge-base-${product.id}`} onClick={() => onOpenKnowledgeBase(product.id)}>知识库</button></span></>}</div>)}
+        {products.map((product) => <div className="products-row" role="row" key={product.id}>{automationEnabled && <span className="products-check-cell"><input type="checkbox" aria-label={`选择${product.title}`} checked={selectedIds.includes(product.id)} onChange={() => onToggleSelected?.(product.id)} /></span>}<div className="products-title"><button className="products-title-link" type="button" onClick={() => onOpen(product.id)}><strong>{product.title}</strong></button><small>{product.externalProductRef ?? product.id}</small></div><span>{product.priceMinor === undefined ? <PlaceholderCell className="products-placeholder">—</PlaceholderCell> : formatPrice(product.priceMinor)}</span><span className="products-coupons">{product.couponBatches?.length ? product.couponBatches.map((coupon) => coupon.label || coupon.id).join('、') : <PlaceholderCell className="products-placeholder">未关联卡券</PlaceholderCell>}</span>{automationEnabled && (() => { const summary = automationSummary?.(product) ?? { label: '读取中...', detail: '正在读取规则', tone: 'muted' as const }; return <span className="products-automation-status"><em className={`products-status products-status-${summary.tone}`}>{summary.label}</em><small>{summary.detail || '\u00a0'}</small></span>; })()}<span className="products-auto-reply"><Switch aria-label={`${product.title}的自动回复`} checked={product.autoReplyEnabled !== false} aria-busy={autoReplyPendingId === product.id} disabled={autoReplyPendingId === product.id} onCheckedChange={(enabled) => onToggleAutoReply?.(product, enabled)} /></span><span className="products-knowledge-base" title={product.knowledgeBase || undefined}>{product.knowledgeBase || <PlaceholderCell className="products-placeholder">—</PlaceholderCell>}</span><time className="products-meta">{formatDate(product.createdAt)}</time>{automationEnabled ? <span className="products-row-actions">{recycleBin ? manageActions(product) : <><button className="btn ghost btn-small" type="button" data-testid={`product-detail-${product.id}`} onClick={() => onOpenXianyuDetail(product.id)}>详情</button><button className="btn ghost btn-small" type="button" data-testid={`product-knowledge-base-${product.id}`} onClick={() => onOpenKnowledgeBase(product.id)}>知识库</button><button className="btn primary btn-small" type="button" data-testid={`product-automation-${product.id}`} onClick={() => onOpenAutomation?.(product.id)}>自动化</button>{manageActions(product)}</>}</span> : <><time className="products-meta">{product.xianyuUpdatedAt ? formatDate(product.xianyuUpdatedAt) : '未获取'}</time><span className="products-row-actions">{recycleBin ? manageActions(product) : <><button className="btn ghost btn-small" type="button" data-testid={`product-detail-${product.id}`} onClick={() => onOpenXianyuDetail(product.id)}>详情</button><button className="btn ghost btn-small" type="button" data-testid={`product-knowledge-base-${product.id}`} onClick={() => onOpenKnowledgeBase(product.id)}>知识库</button>{manageActions(product)}</>}</span></>}</div>)}
       </div>
     </div>
     <nav className="products-pagination" aria-label="商品列表分页" data-testid="products-pagination">

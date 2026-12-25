@@ -31,6 +31,56 @@ describe('product publish form contract', () => {
     ]));
   });
 
+  it('stage4 D-10: shows a required manual-category block when the official preview has no category', () => {
+    const baseValues = { accountId: 'account-1', title: '耳机', description: '全新', categoryCode: 'digital.audio', priceMinor: '', priceYuan: '200', originalPriceYuan: '', postageMode: 'fixed' as const, postageYuan: '', location: '', attachments: [] };
+    const nullCategoryPreview = { category: null, categoryRequired: true, specs: [], imageUrls: [], replay: { source: 'reference-project' as const, steps: [] } };
+    const html = renderToStaticMarkup(createElement(ProductPublishForm, {
+      values: baseValues,
+      errors: {},
+      officialPreview: nullCategoryPreview,
+      previewState: 'success',
+      onSpecOverrideChange: vi.fn(),
+      onChange: vi.fn(),
+      onAttachmentsChange: vi.fn(),
+      onOptimize: vi.fn(),
+    }));
+    expect(html).toContain('manual-category-block');
+    expect(html).toContain('手动选择分类');
+    expect(html).toContain('分类 ID');
+    expect(html).toContain('分类名称');
+    expect(html).toContain('渠道分类 ID');
+    // With a recommended category the block must not appear.
+    const withCategoryPreview = { ...nullCategoryPreview, category: { catId: '50023914', catName: '电子资料', channelCatId: '202036301' }, categoryRequired: false };
+    const htmlWithCategory = renderToStaticMarkup(createElement(ProductPublishForm, {
+      values: baseValues,
+      errors: {},
+      officialPreview: withCategoryPreview,
+      previewState: 'success',
+      onSpecOverrideChange: vi.fn(),
+      onChange: vi.fn(),
+      onAttachmentsChange: vi.fn(),
+      onOptimize: vi.fn(),
+    }));
+    expect(htmlWithCategory).not.toContain('manual-category-block');
+  });
+
+  it('stage4 D-10: shows the filled manual category and the category error when publish is blocked', () => {
+    const html = renderToStaticMarkup(createElement(ProductPublishForm, {
+      values: { accountId: 'account-1', title: '耳机', description: '全新', categoryCode: 'digital.audio', priceMinor: '', priceYuan: '200', originalPriceYuan: '', postageMode: 'fixed' as const, postageYuan: '', location: '', attachments: [], specOverrides: [{ propertyId: '-10000', propertyName: '分类', text: '电子资料', catId: '50023914', catName: '电子资料', channelCatId: '202036301' }] },
+      errors: { categoryCode: '闲鱼未能识别商品分类，请在上方手动填写分类 ID 和分类名称后再发布。' },
+      officialPreview: { category: null, categoryRequired: true, specs: [], imageUrls: [], replay: { source: 'reference-project' as const, steps: [] } },
+      previewState: 'success',
+      onSpecOverrideChange: vi.fn(),
+      onChange: vi.fn(),
+      onAttachmentsChange: vi.fn(),
+      onOptimize: vi.fn(),
+    }));
+    expect(html).toContain('manual-category-block');
+    expect(html).toContain('50023914');
+    expect(html).toContain('电子资料');
+    expect(html).toContain('请在上方手动填写分类 ID 和分类名称后再发布');
+  });
+
   it('adapts shipping and address UI to the official publish flow', () => {
     const html = renderToStaticMarkup(createElement(ProductPublishForm, {
       values: { accountId: 'account-1', title: '耳机', description: '全新', categoryCode: 'digital.audio', priceMinor: '', priceYuan: '200', originalPriceYuan: '', postageMode: 'fixed', postageYuan: '', location: '', attachments: [] },

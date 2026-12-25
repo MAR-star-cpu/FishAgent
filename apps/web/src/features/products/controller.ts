@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createMockProductsApi, type ProductsApi } from './api';
-import type { ProductDetailState, ProductDraftInput, ProductDraftPatch, ProductFilters, ProductMutationError, ProductsLoadError, ProductsQueryState, ProductVM, XianyuDetailState } from './types';
+import type { ProductDetailState, ProductDraftInput, ProductDraftPatch, ProductFilters, ProductMutationError, ProductsLoadError, ProductsQueryState, ProductSkuInput, ProductSkuPatch, ProductSkuVM, ProductVM, XianyuDetailState } from './types';
 import type { ProductPublishFormValues } from './product-publish';
 import type { ProductPublishPreviewVM } from './api';
 import { yuanToMinor } from './product-publish';
@@ -46,6 +46,8 @@ export function toProductsMutationError(error: unknown): ProductMutationError {
   if (status === 502 || code === 'XIANYU_SYNC_FAILED') return { code: 'SYNC_FAILED', message: '闲鱼商品同步失败，请稍后重试。', retryable: true };
   if (status === 403) return { code: 'FORBIDDEN', message: '当前管理员没有写入商品的权限。', retryable: false };
   if (status === 409 || code === 'PRODUCT_VERSION_CONFLICT') return { code: 'VERSION_CONFLICT', message: '商品已被其他操作更新，请保留本地草稿后重新加载。', retryable: false };
+  if (status === 422 && code === 'CATEGORY_REQUIRED') return { code: 'VALIDATION_FAILED', message: '闲鱼未能识别商品分类，请先手动选择分类后再发布。', retryable: false };
+  if (status === 422 && code === 'INVALID_PRODUCT_STATUS_TRANSITION') return { code: 'VALIDATION_FAILED', message: '商品状态不能这样改：归档后才能恢复，恢复会回到归档前的状态。', retryable: false };
   if (status === 422) return { code: 'VALIDATION_FAILED', message: '商品字段校验失败，请检查输入。', retryable: false };
   if (error instanceof TypeError) return { code: 'NETWORK_ERROR', message: '商品服务暂时不可用，请检查连接后重试。', retryable: true };
   return { code: 'UNKNOWN', message: error instanceof Error ? error.message : '商品保存失败，请重试。', retryable: true };
@@ -68,6 +70,17 @@ export interface ProductsController {
   closeXianyuDetail: () => void;
   createDraft: (input: ProductDraftInput) => Promise<ProductVM | null>;
   updateDraft: (productId: string, patch: ProductDraftPatch, configVersion: number) => Promise<ProductVM | null>;
+  /** Stage 4 (D-08): archive / restore / soft-delete / recycle bin. */
+  archiveProduct: (product: ProductVM) => Promise<ProductVM | null>;
+  restoreArchivedProduct: (product: ProductVM) => Promise<ProductVM | null>;
+  deleteProduct: (product: ProductVM) => Promise<boolean>;
+  restoreDeletedProduct: (productId: string) => Promise<ProductVM | null>;
+  deleted: ProductsQueryState;
+  loadDeleted: () => Promise<void>;
+  /** Stage 4 (D-09): SKU management for the open product detail. */
+  createSku: (product: ProductVM, input: ProductSkuInput) => Promise<ProductSkuVM | null>;
+  updateSku: (product: ProductVM, skuId: string, patch: ProductSkuPatch) => Promise<ProductSkuVM | null>;
+  archiveSku: (product: ProductVM, skuId: string) => Promise<ProductSkuVM | null>;
   updateKnowledgeBase: (product: ProductVM, knowledgeBase: string) => Promise<ProductVM | null>;
   setAutoReplyEnabled: (product: ProductVM, autoReplyEnabled: boolean) => Promise<ProductVM | null>;
   generateKnowledgeBaseFromConversations: (product: ProductVM) => Promise<import('./api').ProductKnowledgeBaseActionVM | null>;
@@ -92,6 +105,8 @@ export function useProductsController(options: { api?: ProductsApi; initialFilte
   const [xianyuDetail, setXianyuDetail] = useState<XianyuDetailState>({ phase: 'idle', data: null, error: null });
   const [mutation, setMutation] = useState<ProductsMutationState>({ phase: 'idle', error: null });
   const [syncError, setSyncError] = useState<ProductMutationError | null>(null);
+  const [deleted, setDeleted] = useState<ProductsQueryState>({ phase: 'idle', data: null, error: null });
+  const deletedRequestId = useRef(0);
   const requestId = useRef(0);
   const detailRequestId = useRef(0);
   const xianyuDetailRequestId = useRef(0);
@@ -314,5 +329,121 @@ export function useProductsController(options: { api?: ProductsApi; initialFilte
   }, [productsApi, reload]);
   const clearMutation = useCallback(() => setMutation({ phase: 'idle', error: null }), []);
 
-  return { filters, setFilters, setKeyword, reload, openProduct, closeProduct, openXianyuDetail, syncXianyuDetail, closeXianyuDetail, createDraft, updateDraft, updateKnowledgeBase, setAutoReplyEnabled, generateKnowledgeBaseFromConversations, optimizeKnowledgeBase, publishProduct, previewProduct, optimizeDescription, syncFromXianyu, syncError, clearMutation, state, detail, xianyuDetail, mutation };
+  const loadDeleted = useCallback(async () => {
+    const currentRequest = ++deletedRequestId.current;
+    setDeleted((previous) => ({ ...previous, phase: 'loading', error: null }));
+    try {
+      const data = await productsApi.listDeletedProducts({ accountId: filters.accountId, page: 1, pageSize: 20 });
+      if (currentRequest !== deletedRequestId.current) return;
+      setDeleted({ phase: data.items.length === 0 ? 'empty' : 'success', data, error: null });
+    } catch (error) {
+      if (currentRequest !== deletedRequestId.current) return;
+      const normalized = toProductsLoadError(error);
+      setDeleted({ phase: normalized.code === 'FORBIDDEN' ? 'forbidden' : 'error', data: null, error: normalized });
+    }
+  }, [productsApi, filters.accountId]);
+
+  const archiveProduct = useCallback(async (product: ProductVM) => {
+    setMutation({ phase: 'saving', error: null });
+    try {
+      const updated = await productsApi.archiveProduct(product.id, { configVersion: product.configVersion });
+      setMutation({ phase: 'success', error: null });
+      await reload();
+      setDetail((previous) => previous.data?.id === updated.id ? { ...previous, data: updated } : previous);
+      return updated;
+    } catch (error) {
+      setMutation({ phase: 'error', error: toProductsMutationError(error) });
+      return null;
+    }
+  }, [productsApi, reload]);
+
+  const restoreArchivedProduct = useCallback(async (product: ProductVM) => {
+    setMutation({ phase: 'saving', error: null });
+    try {
+      const updated = await productsApi.restoreArchivedProduct(product.id, { configVersion: product.configVersion });
+      setMutation({ phase: 'success', error: null });
+      await reload();
+      setDetail((previous) => previous.data?.id === updated.id ? { ...previous, data: updated } : previous);
+      return updated;
+    } catch (error) {
+      setMutation({ phase: 'error', error: toProductsMutationError(error) });
+      return null;
+    }
+  }, [productsApi, reload]);
+
+  const deleteProduct = useCallback(async (product: ProductVM) => {
+    setMutation({ phase: 'saving', error: null });
+    try {
+      await productsApi.deleteProduct(product.id);
+      setMutation({ phase: 'success', error: null });
+      await reload();
+      setDetail((previous) => previous.data?.id === product.id ? { phase: 'idle', data: null, error: null } : previous);
+      return true;
+    } catch (error) {
+      setMutation({ phase: 'error', error: toProductsMutationError(error) });
+      return false;
+    }
+  }, [productsApi, reload]);
+
+  const restoreDeletedProduct = useCallback(async (productId: string) => {
+    setMutation({ phase: 'saving', error: null });
+    try {
+      const restored = await productsApi.restoreDeletedProduct(productId);
+      setMutation({ phase: 'success', error: null });
+      await loadDeleted();
+      await reload();
+      return restored;
+    } catch (error) {
+      setMutation({ phase: 'error', error: toProductsMutationError(error) });
+      return null;
+    }
+  }, [productsApi, loadDeleted, reload]);
+
+  const refreshDetailSkus = useCallback(async (productId: string) => {
+    try {
+      const data = await productsApi.getDetail(productId);
+      setDetail((previous) => previous.data?.id === productId ? { ...previous, data } : previous);
+    } catch { /* SKU list stays as-is; the detail reload surfaces the error on next open */ }
+  }, [productsApi]);
+
+  const createSku = useCallback(async (product: ProductVM, input: ProductSkuInput) => {
+    setMutation({ phase: 'saving', error: null });
+    try {
+      const sku = await productsApi.createSku(product.id, input);
+      setMutation({ phase: 'success', error: null });
+      await refreshDetailSkus(product.id);
+      return sku;
+    } catch (error) {
+      setMutation({ phase: 'error', error: toProductsMutationError(error) });
+      return null;
+    }
+  }, [productsApi, refreshDetailSkus]);
+
+  const updateSku = useCallback(async (product: ProductVM, skuId: string, patch: ProductSkuPatch) => {
+    setMutation({ phase: 'saving', error: null });
+    try {
+      const sku = await productsApi.updateSku(product.id, skuId, patch);
+      setMutation({ phase: 'success', error: null });
+      await refreshDetailSkus(product.id);
+      return sku;
+    } catch (error) {
+      setMutation({ phase: 'error', error: toProductsMutationError(error) });
+      return null;
+    }
+  }, [productsApi, refreshDetailSkus]);
+
+  const archiveSku = useCallback(async (product: ProductVM, skuId: string) => {
+    setMutation({ phase: 'saving', error: null });
+    try {
+      const sku = await productsApi.archiveSku(product.id, skuId);
+      setMutation({ phase: 'success', error: null });
+      await refreshDetailSkus(product.id);
+      return sku;
+    } catch (error) {
+      setMutation({ phase: 'error', error: toProductsMutationError(error) });
+      return null;
+    }
+  }, [productsApi, refreshDetailSkus]);
+
+  return { filters, setFilters, setKeyword, reload, openProduct, closeProduct, openXianyuDetail, syncXianyuDetail, closeXianyuDetail, createDraft, updateDraft, archiveProduct, restoreArchivedProduct, deleteProduct, restoreDeletedProduct, deleted, loadDeleted, createSku, updateSku, archiveSku, updateKnowledgeBase, setAutoReplyEnabled, generateKnowledgeBaseFromConversations, optimizeKnowledgeBase, publishProduct, previewProduct, optimizeDescription, syncFromXianyu, syncError, clearMutation, state, detail, xianyuDetail, mutation };
 }

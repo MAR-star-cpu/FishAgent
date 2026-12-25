@@ -40,6 +40,11 @@ export function ProductDrawer({ mode, accountId, product, error, saving, onClose
         setValues((previous) => {
           const selectedByProperty = new Map((previous.specOverrides ?? []).map((item) => [item.propertyId, item]));
           const nextOverrides = preview.specs.map((spec) => selectedByProperty.get(spec.propertyId) ?? (spec.selected ? { ...spec.selected, propertyId: spec.propertyId, propertyName: spec.propertyName } : undefined)).filter((item): item is NonNullable<typeof item> => Boolean(item));
+          // Stage 4 (D-10): keep a manual '-10000' category override — the
+          // preview has no '-10000' spec when the category is null, so a
+          // plain rebuild would silently drop the user's manual pick.
+          const manualCategory = selectedByProperty.get('-10000');
+          if (manualCategory && !nextOverrides.some((item) => item.propertyId === '-10000')) nextOverrides.push(manualCategory);
           return { ...previous, specOverrides: nextOverrides };
         });
         setPreviewState('success');
@@ -75,6 +80,12 @@ export function ProductDrawer({ mode, accountId, product, error, saving, onClose
     if (!values.title.trim()) nextErrors.title = '商品标题不能为空。';
     if (values.description.length > 2000) nextErrors.description = '商品描述不能超过 2000 个字符。';
     if (requirePublish && values.attachments.filter((attachment) => Boolean(attachment.file)).length < 1) nextErrors.description = '发布到闲鱼前至少上传 1 张商品图片。';
+    // Stage 4 (D-10): when the official preview returned no category, a
+    // complete manual category (ID + name) is required before publishing.
+    if (requirePublish && officialPreview && officialPreview.category === null) {
+      const manualCategory = values.specOverrides?.find((item) => item.propertyId === '-10000');
+      if (!manualCategory?.catId?.trim() || !manualCategory?.catName?.trim()) nextErrors.categoryCode = '闲鱼未能识别商品分类，请在上方手动填写分类 ID 和分类名称后再发布。';
+    }
     if (!values.priceYuan.trim() || !/^\d+(?:\.\d{1,2})?$/.test(values.priceYuan.trim())) nextErrors.priceYuan = '请填写有效售价。';
     if (values.postageMode === 'fixed' && (!values.postageYuan.trim() || !/^\d+(?:\.\d{1,2})?$/.test(values.postageYuan.trim()))) nextErrors.postageYuan = '选择一口价时必须填写合法邮费。';
     setErrors(nextErrors);

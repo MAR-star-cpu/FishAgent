@@ -83,22 +83,70 @@ test('does not publish with a local UI category when recommendation fails', asyn
   assert.equal(publishCalled, false);
 });
 
-test('sends a complete electronic-materials fallback category when recommendation returns no category', async () => {
+test('stage4 D-10: refuses to publish when recommendation returns no category', async () => {
+  let publishCalled = false;
+  const xianyu = {
+    async uploadChatImage() { return { success: true, accountInvalid: false, cookieHeader: 'redacted', url: 'https://img.example/1.jpg' }; },
+    async callApi(_adminId: string, _accountId: string, api: string, _version: string, data: Record<string, unknown>) {
+      if (api === 'mtop.taobao.idle.kgraph.property.recommend') return ok({ data: {} });
+      publishCalled = true;
+      return ok({ data: { itemId: 'should-not-publish' } });
+    },
+  } as unknown as XianyuMtopClient;
+  const products = { async create(input: Record<string, unknown>) { return { id: 'local-product-1', accountId: 'account-1', externalProductRef: 'no-category', title: String(input.title), description: String(input.description), categoryCode: String(input.categoryCode), attributesJson: input.attributesJson as Record<string, unknown>, configVersion: 1, priceMinor: 19900, status: 'published', createdAt: '2026-09-24T00:00:00.000Z', updatedAt: '2026-09-24T00:00:00.000Z' }; } };
+  const service = new ProductPublishService(xianyu, products as never, async () => undefined, async () => 'audit-1');
+
+  await assert.rejects(
+    () => service.publish({
+      adminId: 'admin-1', accountId: 'account-1', title: '电子资料', description: '数字商品', categoryCode: 'digital',
+      priceMinor: 19900, postageMode: 'none', images: [{ filename: 'one.png', contentType: 'image/png', data: Buffer.from('image') }],
+      requestId: 'request-1', traceId: 'trace-1',
+    }),
+    (error: unknown) => {
+      assert.equal((error as { code?: string }).code, 'CATEGORY_REQUIRED');
+      assert.equal((error as { statusCode?: number }).statusCode, 422);
+      return true;
+    },
+  );
+  assert.equal(publishCalled, false);
+});
+
+test('stage4 D-10: preview returns a null category with categoryRequired when recommendation is empty', async () => {
+  const xianyu = {
+    async uploadChatImage() { return { success: true, accountInvalid: false, cookieHeader: 'redacted', url: 'https://img.example/1.jpg' }; },
+    async callApi(_adminId: string, _accountId: string, api: string) {
+      if (api === 'mtop.taobao.idle.kgraph.property.recommend') return ok({ data: {} });
+      return ok({ data: {} });
+    },
+  } as unknown as XianyuMtopClient;
+  const service = new ProductPublishService(xianyu, {} as never, async () => undefined, async () => 'audit-1');
+  const preview = await service.preview({
+    adminId: 'admin-1', accountId: 'account-1', title: '电子资料', description: '数字商品',
+    images: [{ filename: 'one.png', contentType: 'image/png', data: Buffer.from('image') }],
+    requestId: 'request-1', traceId: 'trace-1',
+  });
+  assert.equal(preview.category, null);
+  assert.equal(preview.categoryRequired, true);
+  assert.equal(preview.specs.some((spec) => spec.propertyId === '-10000'), false);
+});
+
+test('stage4 D-10: publishes with a manual -10000 category override when recommendation is empty', async () => {
   let publishData: Record<string, unknown> | undefined;
   const xianyu = {
     async uploadChatImage() { return { success: true, accountInvalid: false, cookieHeader: 'redacted', url: 'https://img.example/1.jpg' }; },
     async callApi(_adminId: string, _accountId: string, api: string, _version: string, data: Record<string, unknown>) {
       if (api === 'mtop.taobao.idle.kgraph.property.recommend') return ok({ data: {} });
       publishData = data;
-      return ok({ data: { itemId: 'fallback-item' } });
+      return ok({ data: { itemId: 'manual-category-item' } });
     },
   } as unknown as XianyuMtopClient;
-  const products = { async create(input: Record<string, unknown>) { return { id: 'local-product-1', accountId: 'account-1', externalProductRef: 'fallback-item', title: String(input.title), description: String(input.description), categoryCode: String(input.categoryCode), attributesJson: input.attributesJson as Record<string, unknown>, configVersion: 1, priceMinor: 19900, status: 'published', createdAt: '2026-09-24T00:00:00.000Z', updatedAt: '2026-09-24T00:00:00.000Z' }; } };
+  const products = { async create(input: Record<string, unknown>) { return { id: 'local-product-1', accountId: 'account-1', externalProductRef: 'manual-category-item', title: String(input.title), description: String(input.description), categoryCode: String(input.categoryCode), attributesJson: input.attributesJson as Record<string, unknown>, configVersion: 1, priceMinor: 19900, status: 'published', createdAt: '2026-09-24T00:00:00.000Z', updatedAt: '2026-09-24T00:00:00.000Z' }; } };
   const service = new ProductPublishService(xianyu, products as never, async () => undefined, async () => 'audit-1');
 
   await service.publish({
     adminId: 'admin-1', accountId: 'account-1', title: '电子资料', description: '数字商品', categoryCode: 'digital',
     priceMinor: 19900, postageMode: 'none', images: [{ filename: 'one.png', contentType: 'image/png', data: Buffer.from('image') }],
+    specOverrides: [{ propertyId: '-10000', propertyName: '分类', text: '电子资料', catId: '50023914', catName: '电子资料', channelCatId: '202036301' }],
     requestId: 'request-1', traceId: 'trace-1',
   });
 
