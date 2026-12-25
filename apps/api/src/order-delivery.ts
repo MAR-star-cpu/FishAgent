@@ -19,6 +19,11 @@ export interface DeliveryResult {
   idempotent: boolean;
 }
 
+/** One delivery attempt as shown in the order detail "交付记录" tab. `couponItem` is the code consumed by this attempt, if any — content itself is never returned. */
+export interface DeliveryRecordView extends DeliveryRecord {
+  couponItem?: { itemId: string; batchId: string; batchLabel?: string; consumedAt?: string; consumedByOrderNo?: string };
+}
+
 export interface OrderDeliveryServiceDeps {
   store: Store;
   orders: OrderService;
@@ -127,6 +132,22 @@ export class OrderDeliveryService {
       throw new ServiceError(409, 'DELIVERY_EXTERNAL_STATE_UNKNOWN', '外部发货结果仍未知，需要人工核对');
     }
     return this.deliver({ ...input, deliveryType: latest.deliveryType, trackingRef: latest.trackingRef, idempotencyKey: input.idempotencyKey });
+  }
+
+  /** Stage 3 D-07: list every delivery attempt for an order (newest first), each with the coupon item it consumed, if any. */
+  async listDeliveries(input: { adminId: string; accountId: string; orderNo: string }): Promise<{ orderNo: string; accountId: string; records: DeliveryRecordView[] }> {
+    const order = await this.deps.orders.get({ adminId: input.adminId, orderNo: input.orderNo, accountId: input.accountId });
+    const records = await this.deps.store.listDeliveryRecords(input.adminId, { accountId: input.accountId, orderNo: order.orderNo });
+    const views: DeliveryRecordView[] = [];
+    for (const record of records) {
+      let couponItem: DeliveryRecordView['couponItem'];
+      if (record.couponItemId) {
+        const found = await this.deps.store.getCouponContent(input.adminId, record.couponItemId);
+        if (found) couponItem = { itemId: found.item.id, batchId: found.batch.id, batchLabel: found.batch.label, consumedAt: found.item.consumedAt, consumedByOrderNo: found.item.consumedByOrderNo };
+      }
+      views.push({ ...record, couponItem });
+    }
+    return { orderNo: order.orderNo, accountId: order.accountId, records: views };
   }
 
   async cancel(input: { adminId: string; accountId: string; orderNo: string; requestId: string; traceId: string }): Promise<DeliveryRecord> {

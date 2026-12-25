@@ -125,4 +125,48 @@ describe('orders api', () => {
     const page = await api.list({ accountId: 'A', page: 1, pageSize: 20 });
     expect(page.items.map((item) => item.skuSpec)).toEqual(['规格:120 点', '颜色:红色', undefined]);
   });
+
+  it('calls the record-based deliver/retry/cancel routes with idempotency keys (stage 3 D-07)', async () => {
+    const calls: Array<{ path: string; body: unknown; init?: RequestInit }> = [];
+    const api = createOrdersApi({
+      get: async <T>(path: string) => {
+        calls.push({ path, body: undefined });
+        return { orderNo: 'O-1', accountId: 'A', records: [{ id: 'd-1', order_no: 'O-1', delivery_type: 'coupon_only', status: 'failed', attempt: 1, failure_code: 'XIANYU_IM_NOT_READY', failure_message: '未找到可交付配置', created_at: '2026-09-20T09:00:00Z', updated_at: '2026-09-20T09:00:00Z' }] } as T;
+      },
+      post: async <T>(path: string, body?: unknown, init?: RequestInit) => {
+        calls.push({ path, body, init });
+        if (path.endsWith('/cancel')) return { id: 'd-1', order_no: 'O-1', delivery_type: 'coupon_only', status: 'cancelled', attempt: 1, failure_code: 'CANCELLED_BY_ADMIN', created_at: '2026-09-20T09:00:00Z', updated_at: '2026-09-20T09:30:00Z' } as T;
+        return { record: { id: 'd-1', order_no: 'O-1', delivery_type: 'coupon_only', status: 'succeeded', attempt: 1, created_at: '2026-09-20T09:00:00Z', updated_at: '2026-09-20T09:30:00Z' } } as T;
+      },
+    });
+    const delivered = await api.deliver?.('O-1', 'A');
+    expect(calls[0]?.path).toBe('/api/v1/orders/O-1/deliver');
+    expect((calls[0]?.init?.headers as Record<string, string>)['Idempotency-Key']).toMatch(/^order-deliver-A-O-1-/);
+    expect(delivered?.record.status).toBe('succeeded');
+    const retried = await api.retryDelivery?.('O-1', 'A');
+    expect(calls[1]?.path).toBe('/api/v1/orders/O-1/retry');
+    expect((calls[1]?.init?.headers as Record<string, string>)['Idempotency-Key']).toMatch(/^order-retry-delivery-A-O-1-/);
+    expect(retried?.record.status).toBe('succeeded');
+    const cancelled = await api.cancelDelivery?.('O-1', 'A');
+    expect(calls[2]?.path).toBe('/api/v1/orders/O-1/cancel');
+    expect(cancelled?.status).toBe('cancelled');
+    const deliveries = await api.listDeliveries?.('O-1', 'A');
+    expect(calls[3]?.path).toBe('/api/v1/orders/O-1/deliveries?accountId=A');
+    expect(deliveries?.records[0]).toMatchObject({ status: 'failed', failureCode: 'XIANYU_IM_NOT_READY', failureMessage: '未找到可交付配置' });
+  });
+
+  it('returns mock deliveries and local-only cancel for the failed fixture order', async () => {
+    const api = createMockOrdersApi();
+    const deliveries = await api.listDeliveries?.('XY202609170061', 'B');
+    expect(deliveries?.records).toHaveLength(1);
+    expect(deliveries?.records[0]).toMatchObject({ status: 'failed', attempt: 1, failureCode: 'XIANYU_IM_NOT_READY' });
+    const empty = await api.listDeliveries?.('XY202609180012', 'A');
+    expect(empty?.records).toEqual([]);
+    const cancelled = await api.cancelDelivery?.('XY202609170061', 'B');
+    expect(cancelled?.status).toBe('cancelled');
+    expect(cancelled?.failureCode).toBe('CANCELLED_BY_ADMIN');
+    const delivered = await api.deliver?.('XY202609170061', 'B');
+    expect(delivered?.record.status).toBe('succeeded');
+    expect(delivered?.order?.deliveryStatus).toBe('delivered');
+  });
 });

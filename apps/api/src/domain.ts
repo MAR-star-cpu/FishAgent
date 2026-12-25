@@ -53,7 +53,7 @@ export type MessageStatus = 'created';
 export type MessageReadStatus = 0 | 2;
 export type MessageRedactionState = 'visible' | 'redacted';
 export type ConversationDeletedReason = 'user_deleted' | 'remote_missing' | 'recalled' | 'retention';
-export type ConversationEventType = 'chat.message.created' | 'chat.message.updated' | 'chat.message.deleted' | 'chat.conversation.updated' | 'chat.conversation.deleted' | 'chat.connection.changed';
+export type ConversationEventType = 'chat.message.created' | 'chat.message.updated' | 'chat.message.deleted' | 'chat.conversation.updated' | 'chat.conversation.deleted' | 'chat.conversation.restored' | 'chat.connection.changed';
 export type InboundInboxStatus = 'pending' | 'processing' | 'succeeded' | 'retryable' | 'dead_lettered';
 
 export interface CouponApiConfig {
@@ -520,6 +520,10 @@ export interface CouponItemRecord {
   status: CouponItemStatus;
   reservedUntil?: string;
   consumedAt?: string;
+  /** Reservation that consumed this item (commit=consume ledger, stage 3 D-06). */
+  consumedByReservationId?: string;
+  /** Order the consumed item was delivered for (from the delivery send guard, or the execution key). */
+  consumedByOrderNo?: string;
   createdAt: string;
 }
 
@@ -543,6 +547,8 @@ export interface CouponBatchRecord {
   totalCount: number;
   status: CouponBatchStatus;
   version: number;
+  /** Stage 3 D-06: true only for batches explicitly marked reusable (shared link / shared passphrase). Commit returns their items to `available`; every other batch consumes its items on commit. Defaults to false (one-time). */
+  reusable?: boolean;
   createdAt: string;
   updatedAt: string;
   availableCount?: number;
@@ -1674,9 +1680,10 @@ export interface Store {
     accountId: string;
     label?: string;
     purpose: string;
+    reusable?: boolean;
     metadata?: CouponBatchMetadata;
   }): Promise<CouponBatchRecord>;
-  updateCouponBatch(input: { adminId: string; batchId: string; patch: { label?: string; purpose?: string; status?: CouponBatchStatus; metadata?: CouponBatchMetadata } }): Promise<CouponBatchRecord | undefined>;
+  updateCouponBatch(input: { adminId: string; batchId: string; patch: { label?: string; purpose?: string; status?: CouponBatchStatus; reusable?: boolean; metadata?: CouponBatchMetadata } }): Promise<CouponBatchRecord | undefined>;
   importCouponItems(input: { adminId: string; batchId: string; contents: string[] }): Promise<{ batch: CouponBatchRecord; items: CouponItemRecord[]; rejected: Array<{ index: number; code: string; message: string }> }>;
   bindCouponBatch(input: { adminId: string; batchId: string; productId: string }): Promise<CouponBindingRecord>;
   unbindCouponBatch(input: { adminId: string; batchId: string; productId: string }): Promise<CouponBindingRecord | undefined>;
@@ -1695,6 +1702,10 @@ export interface Store {
   markConversationRead(adminId: string, conversationId: string): Promise<ConversationRecord | undefined>;
   /** Soft-delete a conversation (sets deleted_at/deleted_reason, never hard-deletes) and records a chat.conversation.deleted event. Returns undefined when the conversation is missing, out of scope or already deleted. */
   softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined>;
+  /** List soft-deleted conversations (the recycle bin), newest deleted first. Same paging shape as listConversations. */
+  listDeletedConversations(adminId: string, query: ConversationListQuery): Promise<ConversationListResult>;
+  /** Manually restore a soft-deleted conversation (stage 3 D-18) and record a chat.conversation.restored event. Returns undefined when the conversation is missing, out of scope or not deleted. New inbound messages still restore it automatically, as before. */
+  restoreDeletedConversation(adminId: string, conversationId: string): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined>;
   /** Record one sync in which the conversation was absent from the remote list. Increments missing_count and stamps missing_since on first absence. */
   markConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined>;
   /** Clear the remote-missing markers, e.g. when the conversation is seen on the remote list again. */

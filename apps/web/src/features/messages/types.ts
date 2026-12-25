@@ -25,6 +25,7 @@ export interface ConversationVM {
   lastMessageAt?: string;
   handlingMode: 'ai' | 'human';
   version: number;
+  deletedAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -57,7 +58,7 @@ export interface RealtimeEvent {
   conversationId: string;
   accountId: string;
   cursor: number;
-  type: 'chat.message.created' | 'chat.message.updated' | 'chat.message.deleted' | 'chat.conversation.updated' | 'chat.conversation.deleted' | 'chat.connection.changed';
+  type: 'chat.message.created' | 'chat.message.updated' | 'chat.message.deleted' | 'chat.conversation.updated' | 'chat.conversation.deleted' | 'chat.conversation.restored' | 'chat.connection.changed';
   occurredAt: string;
   traceId: string;
   payload: Record<string, unknown>;

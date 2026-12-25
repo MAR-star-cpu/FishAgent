@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createMockOrdersApi, type OrdersApi } from './api';
-import type { OrderAutoDeliveryRetryResult, OrderDetailState, OrderFilters, OrdersLoadError, OrderQueryState } from './types';
+import type { DeliveryRecordVM, OrderAutoDeliveryRetryResult, OrderDeliveriesVM, OrderDeliveryResult, OrderDetailState, OrderFilters, OrdersLoadError, OrderQueryState } from './types';
 
 const defaultApi = createMockOrdersApi();
 
@@ -24,6 +24,22 @@ export function toOrdersRetryDeliveryError(error: unknown): OrdersLoadError {
   if (mapped.code === 'NOT_FOUND') return mapped;
   if (mapped.code === 'NETWORK_ERROR') return { ...mapped, message: '重试发货请求失败，请检查连接后重试。' };
   return { ...mapped, message: error instanceof Error && error.message.trim() ? error.message.trim() : '重试发货失败，请稍后重试。' };
+}
+
+export function toOrdersDeliveryError(error: unknown, action: 'deliver' | 'retry' | 'cancel'): OrdersLoadError {
+  const mapped = toOrdersLoadError(error);
+  const verb = action === 'deliver' ? '发货' : action === 'retry' ? '重试发货' : '取消发货';
+  if (mapped.code === 'FORBIDDEN') return { ...mapped, message: `当前管理员没有操作该订单${verb}的权限。` };
+  if (mapped.code === 'NOT_FOUND') return mapped;
+  if (mapped.code === 'NETWORK_ERROR') return { ...mapped, message: `${verb}请求失败，请检查连接后重试。` };
+  return { ...mapped, message: error instanceof Error && error.message.trim() ? error.message.trim() : `${verb}失败，请稍后重试。` };
+}
+
+export interface OrderDeliveriesState {
+  phase: 'idle' | 'loading' | 'success' | 'error';
+  orderNo?: string;
+  records: DeliveryRecordVM[];
+  error: OrdersLoadError | null;
 }
 
 export interface OrdersActionNotice {
@@ -74,6 +90,87 @@ export async function executeOrderRetryAutoDelivery(input: {
   }
 }
 
+export interface OrderDeliveryActionInput {
+  orderNo: string;
+  accountId?: string;
+  filtersAccountId?: string;
+  busySet: Set<string>;
+  setBusy: (orderNo: string, active: boolean) => void;
+  setNotice: (tone: OrdersActionNotice['tone'], message: string) => void;
+  reload: () => Promise<void>;
+  reloadDeliveries: (orderNo: string) => Promise<void>;
+  getCurrentDetailOrderNo: () => string | undefined;
+  openOrder: (orderNo: string) => Promise<void>;
+}
+
+function resolveDeliveryAccountId(input: Pick<OrderDeliveryActionInput, 'accountId' | 'filtersAccountId'>): string | undefined {
+  return input.accountId ?? (input.filtersAccountId !== '__no_active_account__' ? input.filtersAccountId : undefined);
+}
+
+export async function executeOrderDeliveryAction<T>(input: OrderDeliveryActionInput & {
+  kind: 'deliver' | 'retry' | 'cancel';
+  action: (orderNo: string, accountId?: string) => Promise<T>;
+  successMessage: string;
+}): Promise<T | null> {
+  if (input.busySet.has(input.orderNo)) return null;
+  input.busySet.add(input.orderNo);
+  input.setBusy(input.orderNo, true);
+  try {
+    const result = await input.action(input.orderNo, resolveDeliveryAccountId(input));
+    input.setNotice('success', input.successMessage);
+    await input.reload();
+    await input.reloadDeliveries(input.orderNo);
+    if (input.getCurrentDetailOrderNo() === input.orderNo) void input.openOrder(input.orderNo);
+    return result;
+  } catch (error) {
+    const mapped = toOrdersDeliveryError(error, input.kind);
+    input.setNotice('error', mapped.message);
+    return null;
+  } finally {
+    input.busySet.delete(input.orderNo);
+    input.setBusy(input.orderNo, false);
+  }
+}
+
+/**
+ * Record-based retry (stage 3 D-07, POST /orders/:orderNo/retry). The
+ * latest delivery record decides: only a `failed` latest attempt may be
+ * retried directly. An `unknown` latest attempt means the remote outcome
+ * is unconfirmed — never retry blindly; the operator reconciles in the
+ * Xianyu app first (the backend enforces the same rule with 409).
+ */
+export async function executeOrderRetryDelivery(input: OrderDeliveryActionInput & {
+  api: Pick<OrdersApi, 'retryDelivery' | 'listDeliveries'>;
+}): Promise<OrderDeliveryResult | null> {
+  if (!input.api.retryDelivery || input.busySet.has(input.orderNo)) return null;
+  const targetAccountId = resolveDeliveryAccountId(input);
+  let latest: DeliveryRecordVM | undefined;
+  if (input.api.listDeliveries) {
+    try {
+      const deliveries = await input.api.listDeliveries(input.orderNo, targetAccountId);
+      latest = deliveries.records[0];
+    } catch {
+      // Fall through: the retry call itself surfaces the failure.
+    }
+  }
+  if (latest) {
+    if (latest.status === 'unknown') {
+      input.setNotice('error', '最新一次发货结果未知，请先在闲鱼 App 核对发货状态，确认后再重试。');
+      return null;
+    }
+    if (latest.status !== 'failed') {
+      input.setNotice('error', latest.status === 'succeeded' ? '最新一次发货已成功，无需重试。' : '当前没有可重试的失败发货记录。');
+      return null;
+    }
+  }
+  return executeOrderDeliveryAction({
+    ...input,
+    kind: 'retry',
+    action: (orderNo, accountId) => input.api.retryDelivery!(orderNo, accountId),
+    successMessage: '重试发货成功',
+  });
+}
+
 export interface OrdersController {
   filters: OrderFilters;
   setFilters: (filters: OrderFilters | ((previous: OrderFilters) => OrderFilters)) => void;
@@ -83,7 +180,13 @@ export interface OrdersController {
   syncing: boolean;
   syncError: OrdersLoadError | null;
   retryingOrderNos: Record<string, boolean>;
-  retryAutoDelivery: (orderNo: string, accountId?: string) => Promise<OrderAutoDeliveryRetryResult | null>;
+  deliveringOrderNos: Record<string, boolean>;
+  cancellingOrderNos: Record<string, boolean>;
+  deliverOrder: (orderNo: string, accountId?: string) => Promise<OrderDeliveryResult | null>;
+  retryDelivery: (orderNo: string, accountId?: string) => Promise<OrderDeliveryResult | null>;
+  cancelDelivery: (orderNo: string, accountId?: string) => Promise<DeliveryRecordVM | null>;
+  deliveries: OrderDeliveriesState;
+  loadDeliveries: (orderNo: string) => Promise<void>;
   actionNotice: OrdersActionNotice | null;
   clearActionNotice: () => void;
   openOrder: (orderNo: string) => Promise<void>;
@@ -100,12 +203,17 @@ export function useOrdersController(options: { api?: OrdersApi; initialFilters?:
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<OrdersLoadError | null>(null);
   const [retryingOrderNos, setRetryingOrderNos] = useState<Record<string, boolean>>({});
+  const [deliveringOrderNos, setDeliveringOrderNos] = useState<Record<string, boolean>>({});
+  const [cancellingOrderNos, setCancellingOrderNos] = useState<Record<string, boolean>>({});
+  const [deliveries, setDeliveries] = useState<OrderDeliveriesState>({ phase: 'idle', records: [], error: null });
   const [actionNotice, setActionNotice] = useState<OrdersActionNotice | null>(null);
   const requestId = useRef(0);
   const detailRequestId = useRef(0);
   const detailOrderNoRef = useRef<string | undefined>(undefined);
   const noticeId = useRef(0);
   const retryingSet = useRef<Set<string>>(new Set());
+  const deliveringSet = useRef<Set<string>>(new Set());
+  const cancellingSet = useRef<Set<string>>(new Set());
   const filtersKey = useMemo(() => JSON.stringify(filters), [filters]);
 
   const reload = useCallback(async () => {
@@ -145,6 +253,18 @@ export function useOrdersController(options: { api?: OrdersApi; initialFilters?:
       setSyncing(false);
     }
   }, [api, filters.accountId, reload]);
+  const loadDeliveries = useCallback(async (orderNo: string) => {
+    if (!api.listDeliveries) { setDeliveries({ phase: 'success', orderNo, records: [], error: null }); return; }
+    setDeliveries({ phase: 'loading', orderNo, records: [], error: null });
+    try {
+      const targetAccountId = filters.accountId !== '__no_active_account__' ? filters.accountId : undefined;
+      const result: OrderDeliveriesVM = await api.listDeliveries(orderNo, targetAccountId);
+      setDeliveries({ phase: 'success', orderNo, records: result.records, error: null });
+    } catch (error) {
+      const mapped = toOrdersLoadError(error);
+      setDeliveries({ phase: 'error', orderNo, records: [], error: mapped });
+    }
+  }, [api, filters.accountId]);
   const openOrder = useCallback(async (orderNo: string) => {
     const current = ++detailRequestId.current;
     detailOrderNoRef.current = orderNo;
@@ -153,35 +273,67 @@ export function useOrdersController(options: { api?: OrdersApi; initialFilters?:
       const data = await api.getDetail(orderNo, filters.accountId);
       if (current !== detailRequestId.current) return;
       setDetail({ phase: 'success', orderNo, data, error: null });
+      void loadDeliveries(orderNo);
     } catch (error) {
       if (current !== detailRequestId.current) return;
       const mapped = toOrdersLoadError(error);
       setDetail({ phase: mapped.code === 'FORBIDDEN' ? 'forbidden' : 'error', orderNo, data: null, error: mapped });
     }
-  }, [api, filters.accountId]);
-  const closeOrder = useCallback(() => { detailRequestId.current += 1; detailOrderNoRef.current = undefined; setDetail({ phase: 'idle', data: null, error: null }); }, []);
+  }, [api, filters.accountId, loadDeliveries]);
+  const closeOrder = useCallback(() => { detailRequestId.current += 1; detailOrderNoRef.current = undefined; setDetail({ phase: 'idle', data: null, error: null }); setDeliveries({ phase: 'idle', records: [], error: null }); }, []);
   const clearActionNotice = useCallback(() => { setActionNotice(null); }, []);
-  const retryAutoDelivery = useCallback((orderNo: string, accountId?: string): Promise<OrderAutoDeliveryRetryResult | null> => executeOrderRetryAutoDelivery({
-    orderNo,
-    accountId,
+  const setBusyMap = (setter: (updater: (previous: Record<string, boolean>) => Record<string, boolean>) => void) => (orderNo: string, active: boolean) => {
+    setter((previous) => {
+      if (active) return { ...previous, [orderNo]: true };
+      if (!previous[orderNo]) return previous;
+      const next = { ...previous };
+      delete next[orderNo];
+      return next;
+    });
+  };
+  const deliveryActionBase = {
     filtersAccountId: filters.accountId,
-    api,
-    retryingSet: retryingSet.current,
-    setRetrying: (targetOrderNo, active) => {
-      setRetryingOrderNos((previous) => {
-        if (active) return { ...previous, [targetOrderNo]: true };
-        if (!previous[targetOrderNo]) return previous;
-        const next = { ...previous };
-        delete next[targetOrderNo];
-        return next;
-      });
-    },
-    setNotice: (tone, message) => setActionNotice({ id: ++noticeId.current, tone, message }),
+    setNotice: (tone: OrdersActionNotice['tone'], message: string) => setActionNotice({ id: ++noticeId.current, tone, message }),
     reload,
+    reloadDeliveries: loadDeliveries,
     getCurrentDetailOrderNo: () => detailOrderNoRef.current,
     openOrder,
-  }), [api, filters.accountId, openOrder, reload]);
+  };
+  const deliverOrder = useCallback((orderNo: string, accountId?: string): Promise<OrderDeliveryResult | null> => {
+    if (!api.deliver) { setActionNotice({ id: ++noticeId.current, tone: 'error', message: '当前版本不支持手动发货。' }); return Promise.resolve(null); }
+    return executeOrderDeliveryAction({
+      ...deliveryActionBase,
+      orderNo,
+      accountId,
+      busySet: deliveringSet.current,
+      setBusy: setBusyMap(setDeliveringOrderNos),
+      kind: 'deliver',
+      action: (targetOrderNo, targetAccountId) => api.deliver!(targetOrderNo, targetAccountId),
+      successMessage: '发货成功',
+    });
+  }, [api, filters.accountId, loadDeliveries, openOrder, reload]);
+  const retryDelivery = useCallback((orderNo: string, accountId?: string): Promise<OrderDeliveryResult | null> => executeOrderRetryDelivery({
+    ...deliveryActionBase,
+    orderNo,
+    accountId,
+    api,
+    busySet: retryingSet.current,
+    setBusy: setBusyMap(setRetryingOrderNos),
+  }), [api, filters.accountId, loadDeliveries, openOrder, reload]);
+  const cancelDelivery = useCallback((orderNo: string, accountId?: string): Promise<DeliveryRecordVM | null> => {
+    if (!api.cancelDelivery) { setActionNotice({ id: ++noticeId.current, tone: 'error', message: '当前版本不支持取消发货。' }); return Promise.resolve(null); }
+    return executeOrderDeliveryAction({
+      ...deliveryActionBase,
+      orderNo,
+      accountId,
+      busySet: cancellingSet.current,
+      setBusy: setBusyMap(setCancellingOrderNos),
+      kind: 'cancel',
+      action: (targetOrderNo, targetAccountId) => api.cancelDelivery!(targetOrderNo, targetAccountId),
+      successMessage: '已取消本地发货记录，闲鱼订单状态不受影响',
+    });
+  }, [api, filters.accountId, loadDeliveries, openOrder, reload]);
   const setKeyword = useCallback((keyword: string) => setFilters((previous) => ({ ...previous, keyword, page: 1 })), []);
 
-  return { filters, setFilters, setKeyword, reload, refreshFromXianyu, syncing, syncError, retryingOrderNos, retryAutoDelivery, actionNotice, clearActionNotice, openOrder, closeOrder, state, detail };
+  return { filters, setFilters, setKeyword, reload, refreshFromXianyu, syncing, syncError, retryingOrderNos, deliveringOrderNos, cancellingOrderNos, deliverOrder, retryDelivery, cancelDelivery, deliveries, loadDeliveries, actionNotice, clearActionNotice, openOrder, closeOrder, state, detail };
 }

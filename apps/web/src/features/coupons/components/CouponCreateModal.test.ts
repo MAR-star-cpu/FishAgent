@@ -11,7 +11,7 @@ function renderCoupon(props: ComponentProps<typeof CouponCreateModal>) { return 
 const baseForm: CouponCreateFormState = {
   accountId: 'account-001', label: '', purpose: 'text', textContent: '', dataContent: '',
   apiUrl: '', apiMethod: 'GET', apiTimeout: 60, apiHeaders: '', apiParams: '', apiResponseField: '', imageUrls: [], delaySeconds: 0, useNoLogisticsForm: false,
-  description: '', feePayer: '', minPrice: '', dockVisibility: 'public', multiSpec: false, specName: '', specValue: '',
+  description: '', feePayer: '', minPrice: '', dockVisibility: 'public', multiSpec: false, specName: '', specValue: '', reusable: false,
 };
 
 function batch(purpose: CouponBatchVM['purpose'], metadata: CouponBatchVM['metadata'] = {}): CouponBatchVM {
@@ -79,6 +79,11 @@ describe('CouponCreateModal', () => {
     expect(payload.metadata).toMatchObject({ textContent: '兑换内容', useNoLogisticsForm: true, description: '{DELIVERY_CONTENT}', delaySeconds: 0, multiSpec: false, imageUrls: ['data:image/png;base64,abc'] });
     expect(payload.metadata).not.toHaveProperty('price');
     expect(payload.metadata).not.toHaveProperty('dockable');
+  });
+
+  it('passes reusable through the payload, defaulting to one-time (stage 3 D-06)', () => {
+    expect(buildCouponPayload({ ...baseForm, label: '一次性卡券', textContent: '内容' })).toMatchObject({ reusable: false });
+    expect(buildCouponPayload({ ...baseForm, label: '通用链接', textContent: '内容', reusable: true })).toMatchObject({ reusable: true });
   });
 
   it('validates reference-specific content and JSON rules', () => {

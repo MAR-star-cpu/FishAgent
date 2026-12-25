@@ -84,3 +84,43 @@ export interface OrderAutoDeliveryRetryResult {
   order?: OrderVM;
 }
 
+export type DeliveryRecordStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'unknown' | 'cancelled';
+
+/** The coupon item a delivery attempt consumed, if any. Content itself is never returned. */
+export interface DeliveryRecordCouponItemVM {
+  itemId: string;
+  batchId: string;
+  batchLabel?: string;
+  consumedAt?: string;
+  consumedByOrderNo?: string;
+}
+
+export interface DeliveryRecordVM {
+  id: string;
+  orderNo: string;
+  deliveryType: OrderVM['deliveryType'];
+  status: DeliveryRecordStatus;
+  attempt: number;
+  trackingRef?: string;
+  deliveredAt?: string;
+  failureCode?: string;
+  failureMessage?: string;
+  externalOutcome?: 'known_success' | 'known_failure' | 'unknown';
+  externalRef?: string;
+  createdAt: string;
+  updatedAt: string;
+  couponItem?: DeliveryRecordCouponItemVM;
+}
+
+export interface OrderDeliveriesVM {
+  orderNo: string;
+  accountId: string;
+  records: DeliveryRecordVM[];
+}
+
+export interface OrderDeliveryResult {
+  record: DeliveryRecordVM;
+  order?: OrderVM;
+  idempotent: boolean;
+}
+

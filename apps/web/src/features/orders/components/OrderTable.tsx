@@ -2,7 +2,7 @@ import type { OrderVM } from '../types';
 import { getOrderDisplayStatus, orderDisplayStatusLabel, orderDisplayStatusTone } from '../order-status';
 import { formatOrderDate } from './order-date';
 
-export function OrderTable({ orders, page, totalPages, total, onPageChange, onOpen, retryingOrderNos, onRetryDelivery }: { orders: OrderVM[]; page: number; totalPages: number; total: number; onPageChange: (page: number) => void; onOpen: (orderNo: string) => void; retryingOrderNos?: Record<string, boolean>; onRetryDelivery?: (order: OrderVM) => void }) {
+export function OrderTable({ orders, page, totalPages, total, onPageChange, onOpen, retryingOrderNos, deliveringOrderNos, cancellingOrderNos, onRetryDelivery, onDeliver, onCancelDelivery }: { orders: OrderVM[]; page: number; totalPages: number; total: number; onPageChange: (page: number) => void; onOpen: (orderNo: string) => void; retryingOrderNos?: Record<string, boolean>; deliveringOrderNos?: Record<string, boolean>; cancellingOrderNos?: Record<string, boolean>; onRetryDelivery?: (order: OrderVM) => void; onDeliver?: (order: OrderVM) => void; onCancelDelivery?: (order: OrderVM) => void }) {
   const allPages = getPageItems(page, totalPages);
   return <div className="orders-table-region">
     <div className="orders-table-scroll">
@@ -18,6 +18,25 @@ export function OrderTable({ orders, page, totalPages, total, onPageChange, onOp
           const status = getOrderDisplayStatus(order);
           const showRetryDelivery = status === 'failed' && Boolean(onRetryDelivery);
           const isRetrying = Boolean(retryingOrderNos?.[order.orderNo]);
+          const isDelivering = Boolean(deliveringOrderNos?.[order.orderNo]);
+          const isCancelling = Boolean(cancellingOrderNos?.[order.orderNo]);
+          // Stage 3 D-07: deliver is a backend-gated action (preview blocks
+          // delivered/cancelled orders); the row disables it with the reason
+          // instead of letting the click fail silently.
+          const deliverDisabledReason = order.deliveryStatus === 'delivered'
+            ? '订单已发货'
+            : order.deliveryStatus === 'cancelled'
+              ? '订单发货已取消'
+              : order.deliveryStatus === 'reserving'
+                ? '发货进行中，请稍候'
+                : order.deliveryStatus === 'partially_delivered'
+                  ? '订单已部分发货，请在详情页确认后再发货'
+                  : undefined;
+          const cancelDisabledReason = ['pending', 'reserving', 'failed'].includes(order.deliveryStatus)
+            ? undefined
+            : order.deliveryStatus === 'delivered'
+              ? '订单已发货，不可取消本地发货记录'
+              : '当前发货状态不可取消';
           return <div className="orders-row" role="row" key={order.orderNo} data-order-no={order.orderNo}>
           <button className="orders-order-link" type="button" onClick={() => onOpen(order.orderNo)}><strong>{order.orderNo}</strong><small>{order.deliveryType === 'coupon_only' ? '卡券交付' : order.deliveryType === 'no_logistics' ? '免物流' : order.deliveryType === 'mixed' ? '混合交付' : '人工发货'}</small></button>
           <div className="orders-buyer"><span className="orders-avatar">{buyerAvatarUrl ? <img src={buyerAvatarUrl} alt="" onError={(event) => { event.currentTarget.style.display = 'none'; }} /> : null}</span><span title={`买家姓名：${buyerName}`} aria-label={`买家昵称，悬浮查看买家姓名：${buyerName}`}><strong>{buyerNickname}</strong></span></div>
@@ -26,7 +45,9 @@ export function OrderTable({ orders, page, totalPages, total, onPageChange, onOp
           <time className="orders-time" dateTime={order.createdAt}>{formatOrderDate(order.createdAt)}</time>
           <StatusPill tone={orderDisplayStatusTone(status)}>{orderDisplayStatusLabel(status)}</StatusPill>
           <span className="orders-row-actions">
-            {showRetryDelivery && <button className="btn primary btn-small orders-retry-btn" type="button" disabled={isRetrying} data-testid={`order-retry-delivery-${order.orderNo}`} onClick={() => onRetryDelivery?.(order)}>{isRetrying ? '发货中...' : '重试发货'}</button>}
+            {onDeliver && <button className="btn primary btn-small orders-deliver-btn" type="button" disabled={isDelivering || Boolean(deliverDisabledReason)} title={deliverDisabledReason ?? '手动发货'} data-testid={`order-deliver-${order.orderNo}`} onClick={() => onDeliver?.(order)}>{isDelivering ? '发货中...' : '发货'}</button>}
+            {showRetryDelivery && <button className="btn primary btn-small orders-retry-btn" type="button" disabled={isRetrying} title="仅当最新一次发货失败时可重试；结果未知时需先在闲鱼 App 核对" data-testid={`order-retry-delivery-${order.orderNo}`} onClick={() => onRetryDelivery?.(order)}>{isRetrying ? '发货中...' : '重试发货'}</button>}
+            {onCancelDelivery && <button className="btn ghost btn-small orders-cancel-btn" type="button" disabled={isCancelling || Boolean(cancelDisabledReason)} title={cancelDisabledReason ?? '仅取消本地发货记录，不影响闲鱼订单状态'} data-testid={`order-cancel-delivery-${order.orderNo}`} onClick={() => onCancelDelivery?.(order)}>{isCancelling ? '取消中...' : '取消发货'}</button>}
             <button className="btn ghost btn-small" type="button" onClick={() => onOpen(order.orderNo)}>查看详情</button>
           </span>
         </div>;

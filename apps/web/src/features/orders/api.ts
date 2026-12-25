@@ -1,12 +1,17 @@
 import type { ApiError } from '../../api/http';
 import type { AccountVM } from '../accounts/types';
-import type { AfterSalesStatus, DeliveryStatus, OrderAutoDeliveryRetryOutcome, OrderAutoDeliveryRetryResult, OrderFilters, OrderStatus, OrderVM, OrdersPageVM, PaymentStatus } from './types';
+import type { AfterSalesStatus, DeliveryRecordVM, DeliveryStatus, OrderAutoDeliveryRetryOutcome, OrderAutoDeliveryRetryResult, OrderDeliveriesVM, OrderDeliveryResult, OrderFilters, OrderStatus, OrderVM, OrdersPageVM, PaymentStatus } from './types';
 
 export interface OrdersApi {
   list(filters: OrderFilters): Promise<OrdersPageVM>;
   getDetail(orderNo: string, accountId?: string): Promise<OrderVM>;
   refresh(accountId?: string): Promise<void>;
   retryAutoDelivery?(orderNo: string, accountId?: string): Promise<OrderAutoDeliveryRetryResult>;
+  /** Stage 3 D-07: manual deliver / record-based retry / local-only cancel + delivery history. */
+  deliver?(orderNo: string, accountId?: string): Promise<OrderDeliveryResult>;
+  retryDelivery?(orderNo: string, accountId?: string): Promise<OrderDeliveryResult>;
+  cancelDelivery?(orderNo: string, accountId?: string): Promise<DeliveryRecordVM>;
+  listDeliveries?(orderNo: string, accountId?: string): Promise<OrderDeliveriesVM>;
 }
 
 interface OrdersEnvelope {
@@ -101,6 +106,43 @@ function mapOrder(raw: unknown, fallbackAccountId?: string): OrderVM {
   };
 }
 
+function mapDeliveryRecord(raw: unknown): DeliveryRecordVM {
+  const item = asObject(raw);
+  const couponRaw = asObject(item.couponItem ?? item.coupon_item);
+  const couponItemId = item.couponItemId ?? item.coupon_item_id ?? couponRaw.itemId ?? couponRaw.item_id;
+  const couponItem = couponItemId
+    ? {
+      itemId: String(couponItemId),
+      batchId: String(couponRaw.batchId ?? couponRaw.batch_id ?? ''),
+      batchLabel: typeof (couponRaw.batchLabel ?? couponRaw.batch_label) === 'string' ? String(couponRaw.batchLabel ?? couponRaw.batch_label) : undefined,
+      consumedAt: typeof (couponRaw.consumedAt ?? couponRaw.consumed_at) === 'string' ? String(couponRaw.consumedAt ?? couponRaw.consumed_at) : undefined,
+      consumedByOrderNo: typeof (couponRaw.consumedByOrderNo ?? couponRaw.consumed_by_order_no) === 'string' ? String(couponRaw.consumedByOrderNo ?? couponRaw.consumed_by_order_no) : undefined,
+    }
+    : undefined;
+  return {
+    id: String(item.id ?? ''),
+    orderNo: String(item.orderNo ?? item.order_no ?? ''),
+    deliveryType: asStatus(item.deliveryType ?? item.delivery_type, ['manual', 'no_logistics', 'coupon_only', 'mixed'] as const, 'manual'),
+    status: asStatus(item.status, ['pending', 'running', 'succeeded', 'failed', 'unknown', 'cancelled'] as const, 'pending'),
+    attempt: Number(item.attempt ?? 1),
+    trackingRef: typeof (item.trackingRef ?? item.tracking_ref) === 'string' ? String(item.trackingRef ?? item.tracking_ref) : undefined,
+    deliveredAt: typeof (item.deliveredAt ?? item.delivered_at) === 'string' ? String(item.deliveredAt ?? item.delivered_at) : undefined,
+    failureCode: typeof (item.failureCode ?? item.failure_code) === 'string' ? String(item.failureCode ?? item.failure_code) : undefined,
+    failureMessage: typeof (item.failureMessage ?? item.failure_message) === 'string' ? String(item.failureMessage ?? item.failure_message) : undefined,
+    externalOutcome: typeof (item.externalOutcome ?? item.external_outcome) === 'string' ? asStatus(item.externalOutcome ?? item.external_outcome, ['known_success', 'known_failure', 'unknown'] as const, 'unknown') : undefined,
+    externalRef: typeof (item.externalRef ?? item.external_ref) === 'string' ? String(item.externalRef ?? item.external_ref) : undefined,
+    createdAt: String(item.createdAt ?? item.created_at ?? ''),
+    updatedAt: String(item.updatedAt ?? item.updated_at ?? ''),
+    couponItem,
+  };
+}
+
+function deliveryNonce(): string {
+  return typeof globalThis.crypto?.randomUUID === 'function'
+    ? globalThis.crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function queryParams(filters: OrderFilters): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries({
@@ -153,6 +195,39 @@ export function createOrdersApi(options: { get: <T>(path: string) => Promise<T>;
         executionKey: typeof (data.executionKey ?? data.execution_key) === 'string' ? String(data.executionKey ?? data.execution_key) : undefined,
         order: data.order ? mapOrder(data.order, accountId) : undefined,
       };
+    },
+    async deliver(orderNo, accountId) {
+      const payload = await options.post<unknown>(
+        `/api/v1/orders/${encodeURIComponent(orderNo)}/deliver`,
+        accountId ? { accountId } : {},
+        { headers: { 'Idempotency-Key': `order-deliver-${accountId ?? 'active'}-${orderNo}-${deliveryNonce()}` } },
+      );
+      const data = asObject(asObject(payload).data ?? payload);
+      return { record: mapDeliveryRecord(data.record), order: data.order ? mapOrder(data.order, accountId) : undefined, idempotent: Boolean(data.idempotent) };
+    },
+    async retryDelivery(orderNo, accountId) {
+      const payload = await options.post<unknown>(
+        `/api/v1/orders/${encodeURIComponent(orderNo)}/retry`,
+        accountId ? { accountId } : {},
+        { headers: { 'Idempotency-Key': `order-retry-delivery-${accountId ?? 'active'}-${orderNo}-${deliveryNonce()}` } },
+      );
+      const data = asObject(asObject(payload).data ?? payload);
+      return { record: mapDeliveryRecord(data.record), order: data.order ? mapOrder(data.order, accountId) : undefined, idempotent: Boolean(data.idempotent) };
+    },
+    async cancelDelivery(orderNo, accountId) {
+      const payload = await options.post<unknown>(
+        `/api/v1/orders/${encodeURIComponent(orderNo)}/cancel`,
+        accountId ? { accountId } : {},
+      );
+      const data = asObject(asObject(payload).data ?? payload);
+      return mapDeliveryRecord(data);
+    },
+    async listDeliveries(orderNo, accountId) {
+      const params = accountId ? `?accountId=${encodeURIComponent(accountId)}` : '';
+      const payload = await options.get<unknown>(`/api/v1/orders/${encodeURIComponent(orderNo)}/deliveries${params}`);
+      const data = asObject(asObject(payload).data ?? payload);
+      const records = Array.isArray(data.records) ? data.records.map((record) => mapDeliveryRecord(record)) : [];
+      return { orderNo: String(data.orderNo ?? data.order_no ?? orderNo), accountId: String(data.accountId ?? data.account_id ?? accountId ?? ''), records };
     },
   };
 }
@@ -214,6 +289,44 @@ export function createMockOrdersApi(): OrdersApi {
         message: '重试发货成功',
         order: { ...cloneOrder(order), orderStatus: order.orderStatus === 'failed' ? 'open' : order.orderStatus, deliveryStatus: 'delivered', deliveryFailReason: undefined },
       };
+    },
+    async deliver(orderNo) {
+      const order = mockOrders.find((item) => item.orderNo === orderNo);
+      if (!order) throw Object.assign(new Error('订单不存在'), { status: 404 });
+      const now = new Date().toISOString();
+      return {
+        record: { id: `delivery-${orderNo}-1`, orderNo, deliveryType: order.deliveryType, status: 'succeeded', attempt: 1, deliveredAt: now, externalOutcome: 'known_success', createdAt: now, updatedAt: now },
+        order: { ...cloneOrder(order), deliveryStatus: 'delivered', deliveryFailReason: undefined },
+        idempotent: false,
+      };
+    },
+    async retryDelivery(orderNo) {
+      const order = mockOrders.find((item) => item.orderNo === orderNo);
+      if (!order) throw Object.assign(new Error('订单不存在'), { status: 404 });
+      const now = new Date().toISOString();
+      return {
+        record: { id: `delivery-${orderNo}-2`, orderNo, deliveryType: order.deliveryType, status: 'succeeded', attempt: 2, deliveredAt: now, externalOutcome: 'known_success', createdAt: now, updatedAt: now },
+        order: { ...cloneOrder(order), orderStatus: order.orderStatus === 'failed' ? 'open' : order.orderStatus, deliveryStatus: 'delivered', deliveryFailReason: undefined },
+        idempotent: false,
+      };
+    },
+    async cancelDelivery(orderNo) {
+      const order = mockOrders.find((item) => item.orderNo === orderNo);
+      if (!order) throw Object.assign(new Error('订单不存在'), { status: 404 });
+      const now = new Date().toISOString();
+      return { id: `delivery-${orderNo}-1`, orderNo, deliveryType: order.deliveryType, status: 'cancelled', attempt: 1, failureCode: 'CANCELLED_BY_ADMIN', failureMessage: '管理员取消交付', externalOutcome: 'known_failure', createdAt: now, updatedAt: now };
+    },
+    async listDeliveries(orderNo, accountId) {
+      const order = mockOrders.find((item) => item.orderNo === orderNo);
+      if (!order) throw Object.assign(new Error('订单不存在'), { status: 404 });
+      const now = new Date().toISOString();
+      if (order.deliveryStatus === 'failed') {
+        return { orderNo, accountId: accountId ?? order.accountId, records: [{ id: `delivery-${orderNo}-1`, orderNo, deliveryType: order.deliveryType, status: 'failed', attempt: 1, failureCode: 'XIANYU_IM_NOT_READY', failureMessage: '未找到可交付配置，等待人工处理', externalOutcome: 'known_failure', createdAt: now, updatedAt: now }] };
+      }
+      if (order.deliveryStatus === 'delivered') {
+        return { orderNo, accountId: accountId ?? order.accountId, records: [{ id: `delivery-${orderNo}-1`, orderNo, deliveryType: order.deliveryType, status: 'succeeded', attempt: 1, deliveredAt: order.updatedAt ?? now, externalOutcome: 'known_success', createdAt: now, updatedAt: now }] };
+      }
+      return { orderNo, accountId: accountId ?? order.accountId, records: [] };
     },
   };
 }

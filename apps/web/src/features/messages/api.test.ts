@@ -121,4 +121,20 @@ describe('messages API media contract', () => {
     expect(new Headers(capturedHeaders).get('Idempotency-Key')).toBe('image-1');
     expect(new Headers(capturedHeaders).has('Content-Type')).toBe(false);
   });
+
+  it('lists deleted conversations and restores one through the recycle bin routes (stage 3 D-18)', async () => {
+    const deleted = { conversationId: 'c-9', accountId: 'a-1', buyerRef: 'b-9', buyerDisplayName: '买家九', unreadCount: 0, handlingMode: 'human', version: 2, deletedAt: '2026-09-20T08:00:00.000Z', createdAt: '2026-09-19T08:00:00.000Z', updatedAt: '2026-09-20T08:00:00.000Z' };
+    let capturedGet = '';
+    let capturedPost = '';
+    const api = createMessagesApi({
+      get: async <T>(path: string) => { capturedGet = path; return { data: { items: [deleted], hasMore: false } } as unknown as T; },
+      post: async <T>(path: string) => { capturedPost = path; return { data: { ...deleted, deletedAt: undefined } } as unknown as T; },
+    });
+    const list = await api.listDeletedConversations?.({ accountId: 'a-1' });
+    expect(capturedGet).toBe('/api/v1/conversations/deleted?accountId=a-1&limit=50');
+    expect(list?.items[0]).toMatchObject({ conversationId: 'c-9', deletedAt: '2026-09-20T08:00:00.000Z' });
+    const restored = await api.restoreConversation?.({ accountId: 'a-1', conversationId: 'c-9' });
+    expect(capturedPost).toBe('/api/v1/conversations/c-9/restore');
+    expect(restored?.conversationId).toBe('c-9');
+  });
 });

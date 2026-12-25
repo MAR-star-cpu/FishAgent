@@ -1342,10 +1342,20 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const result = await messages.syncDeletedConversations({ adminId: authContext.admin.id, accountId, requestId: ctx.requestId, traceId: ctx.traceId });
     return { statusCode: 200, body: success(ctx, result).body };
   }
+  if (ctx.path === '/api/v1/conversations/deleted' && ctx.method === 'GET') {
+    const result = await messages.listDeletedConversations(authContext.admin.id, parseConversationListQuery(ctx.query));
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
   const conversationDeleteMatch = ctx.path.match(/^\/api\/v1\/conversations\/([^/]+)$/);
   if (conversationDeleteMatch && ctx.method === 'DELETE') {
     const conversationId = decodeURIComponent(conversationDeleteMatch[1]);
     const result = await messages.deleteConversation(authContext.admin.id, conversationId, ctx.requestId, ctx.traceId);
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  const conversationRestoreMatch = ctx.path.match(/^\/api\/v1\/conversations\/([^/]+)\/restore$/);
+  if (conversationRestoreMatch && ctx.method === 'POST') {
+    const conversationId = decodeURIComponent(conversationRestoreMatch[1]);
+    const result = await messages.restoreConversation(authContext.admin.id, conversationId, ctx.requestId, ctx.traceId);
     return { statusCode: 200, body: success(ctx, result).body };
   }
   const conversationReadMatch = ctx.path.match(/^\/api\/v1\/conversations\/([^/]+)\/read$/);
@@ -1810,6 +1820,12 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const accountId = optionalString(ctx.body.accountId);
     return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await orders.refresh({ adminId: authContext.admin.id, accountId, pageSize: ctx.body.pageSize, maxPages: ctx.body.maxPages, requestId: ctx.requestId, traceId: ctx.traceId })));
   }
+  const orderDeliveriesMatch = ctx.path.match(/^\/api\/v1\/orders\/([^/]+)\/deliveries$/);
+  if (orderDeliveriesMatch && ctx.method === 'GET') {
+    const accountId = optionalString(ctx.query.accountId);
+    if (!accountId) return failure(ctx, 422, 'VALIDATION_FAILED', 'accountId is required for order deliveries');
+    return { statusCode: 200, body: success(ctx, await runtime.orderDelivery.listDeliveries({ adminId: authContext.admin.id, accountId, orderNo: decodeURIComponent(orderDeliveriesMatch[1]) })).body };
+  }
   const orderActionMatch = ctx.path.match(/^\/api\/v1\/orders\/([^/]+)\/(delivery-preview|deliver|cancel|retry|retry-auto-delivery)$/);
   if (orderActionMatch) {
     const orderNo = decodeURIComponent(orderActionMatch[1]);
@@ -1848,7 +1864,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   if (ctx.path === '/api/v1/coupons/batches' && ctx.method === 'POST') {
     const accountId = String(ctx.body.accountId ?? '');
     const result = await mutation(runtime, ctx, authContext, accountId || undefined, async () => {
-      const batch = await coupons.create({ adminId: authContext.admin.id, accountId, label: optionalString(ctx.body.label), purpose: String(ctx.body.purpose ?? ''), metadata: readCouponMetadata(ctx.body.metadata), requestId: ctx.requestId, traceId: ctx.traceId });
+      const batch = await coupons.create({ adminId: authContext.admin.id, accountId, label: optionalString(ctx.body.label), purpose: String(ctx.body.purpose ?? ''), reusable: typeof ctx.body.reusable === 'boolean' ? ctx.body.reusable : undefined, metadata: readCouponMetadata(ctx.body.metadata), requestId: ctx.requestId, traceId: ctx.traceId });
       return success(ctx, batch, 201);
     });
     return result;
@@ -1859,7 +1875,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const action = couponBatchMatch[2];
     if (!action && ctx.method === 'GET') return { statusCode: 200, body: success(ctx, await coupons.get(authContext.admin.id, batchId)).body };
     if (!action && (ctx.method === 'PATCH' || ctx.method === 'PUT')) {
-      return mutation(runtime, ctx, authContext, batchId, async () => success(ctx, await coupons.update({ adminId: authContext.admin.id, batchId, patch: { label: optionalString(ctx.body.label), purpose: optionalString(ctx.body.purpose), status: optionalString(ctx.body.status) as never, metadata: readCouponMetadata(ctx.body.metadata) }, requestId: ctx.requestId, traceId: ctx.traceId })));
+      return mutation(runtime, ctx, authContext, batchId, async () => success(ctx, await coupons.update({ adminId: authContext.admin.id, batchId, patch: { label: optionalString(ctx.body.label), purpose: optionalString(ctx.body.purpose), status: optionalString(ctx.body.status) as never, reusable: typeof ctx.body.reusable === 'boolean' ? ctx.body.reusable : undefined, metadata: readCouponMetadata(ctx.body.metadata) }, requestId: ctx.requestId, traceId: ctx.traceId })));
     }
     if (!action && ctx.method === 'DELETE') {
       return mutation(runtime, ctx, authContext, batchId, async () => success(ctx, await coupons.delete({ adminId: authContext.admin.id, batchId, requestId: ctx.requestId, traceId: ctx.traceId })));

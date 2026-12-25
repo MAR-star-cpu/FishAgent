@@ -41,3 +41,15 @@ export function cloneCouponReservation(record: CouponReservationRecord): CouponR
 export function cloneCouponReservationItem(item: CouponReservationItemRecord): CouponReservationItemRecord {
   return { ...item };
 }
+
+/**
+ * Best-effort order number for a coupon execution key. Production keys are
+ * `{prefix}:{accountId}:{orderNo}` (account ids are UUIDs, so they never
+ * contain `:`); anything else returns undefined instead of guessing.
+ */
+export function orderNoFromCouponExecutionKey(executionKey: string): string | undefined {
+  const parts = executionKey.split(':');
+  if (parts.length < 3) return undefined;
+  const orderNo = parts[parts.length - 1]?.trim();
+  return orderNo ? orderNo : undefined;
+}

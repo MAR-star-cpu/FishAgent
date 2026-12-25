@@ -91,4 +91,49 @@ describe('OrderTable', () => {
     expect(html).toContain('disabled=""');
     expect(html).toContain('>发货中...</button>');
   });
+
+  it('gates deliver and cancel by delivery status and disables them with a reason (stage 3 D-07)', () => {
+    const html = renderToStaticMarkup(createElement(OrderTable, {
+      orders: [
+        { ...order, orderNo: 'O-PENDING', orderStatus: 'open', deliveryStatus: 'pending', deliveryType: 'coupon_only', deliveryFailReason: undefined },
+        { ...order, orderNo: 'O-DELIVERED', orderStatus: 'completed', deliveryStatus: 'delivered', deliveryType: 'coupon_only' },
+        { ...order, orderNo: 'O-FAILED', orderStatus: 'failed', deliveryStatus: 'failed', deliveryType: 'coupon_only', deliveryFailReason: 'XIANYU_IM_NOT_READY' },
+      ],
+      page: 1,
+      totalPages: 1,
+      total: 3,
+      onPageChange: vi.fn(),
+      onOpen: vi.fn(),
+      onDeliver: vi.fn(),
+      onRetryDelivery: vi.fn(),
+      onCancelDelivery: vi.fn(),
+    }));
+    expect(html).toContain('data-testid="order-deliver-O-PENDING"');
+    expect(html).toContain('data-testid="order-cancel-delivery-O-PENDING"');
+    expect(html).not.toContain('data-testid="order-retry-delivery-O-PENDING"');
+    expect(html).toContain('data-testid="order-retry-delivery-O-FAILED"');
+    expect(html).toContain('data-testid="order-cancel-delivery-O-FAILED"');
+    expect(html).toContain('title="订单已发货"');
+    expect(html).toContain('title="订单已发货，不可取消本地发货记录"');
+    expect(html).toContain('title="仅取消本地发货记录，不影响闲鱼订单状态"');
+    // 2 disabled row buttons (deliver + cancel on the delivered order) + 2 disabled pagination buttons on the single page.
+    expect((html.match(/disabled=""/g) ?? []).length).toBe(4);
+  });
+
+  it('shows delivering text while a deliver is in flight', () => {
+    const html = renderToStaticMarkup(createElement(OrderTable, {
+      orders: [{ ...order, orderNo: 'O-PENDING', orderStatus: 'open', deliveryStatus: 'pending', deliveryType: 'coupon_only', deliveryFailReason: undefined }],
+      page: 1,
+      totalPages: 1,
+      total: 1,
+      onPageChange: vi.fn(),
+      onOpen: vi.fn(),
+      onDeliver: vi.fn(),
+      onCancelDelivery: vi.fn(),
+      deliveringOrderNos: { 'O-PENDING': true },
+    }));
+    expect(html).toContain('data-testid="order-deliver-O-PENDING"');
+    expect(html).toContain('>发货中...</button>');
+    expect(html).toContain('>取消发货</button>');
+  });
 });

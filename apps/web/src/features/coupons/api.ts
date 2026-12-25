@@ -61,6 +61,23 @@ function toBatchVM(payload: CouponPayload): CouponBatchVM {
     status: binding.status === 'inactive' ? 'unbound' : (binding.status as CouponBindingVM['status'] | undefined) ?? 'active',
     expiresAt: binding.expiresAt,
   }));
+  const items = payload.items?.map((item) => ({
+    id: String(item.id),
+    batchId: item.batchId || batchId,
+    maskedLabel: item.maskedLabel,
+    status: item.status,
+    reservedUntil: item.reservedUntil,
+    consumedAt: item.consumedAt,
+    consumedByOrderNo: item.consumedByOrderNo,
+    consumedByReservationId: item.consumedByReservationId,
+  }));
+  const counts = items
+    ? {
+      availableCount: items.filter((item) => item.status === 'available').length,
+      reservedCount: items.filter((item) => item.status === 'reserved').length,
+      consumedCount: items.filter((item) => item.status === 'consumed').length,
+    }
+    : { availableCount: payload.availableCount, reservedCount: payload.reservedCount, consumedCount: payload.consumedCount };
   return {
     batchId,
     accountId: String(payload.accountId ?? ''),
@@ -70,10 +87,12 @@ function toBatchVM(payload: CouponPayload): CouponBatchVM {
     version: Number(payload.version ?? 1),
     updatedAt: payload.updatedAt ?? new Date(0).toISOString(),
     bindings,
-    items: payload.items?.map((item) => ({ ...item, batchId: item.batchId || batchId })),
+    items,
     createdAt: payload.createdAt,
     metadata: payload.metadata,
     contentPreview: payload.contentPreview,
+    reusable: Boolean(payload.reusable),
+    ...counts,
   };
 }
 
@@ -197,7 +216,7 @@ export function createMockCouponsApi(seed: CouponBatchVM[] = [
       const now = new Date().toISOString();
       const batchId = nextBatchId();
       const items = (input.items ?? []).filter(Boolean).map((body, index) => ({ id: `coupon-${Date.now()}-${index}`, batchId, maskedLabel: body.length > 6 ? `${body.slice(0, 3)}••••${body.slice(-2)}` : '••••••', status: 'available' as const }));
-      const batch: CouponBatchVM = { batchId, accountId: input.accountId, label: input.label, purpose: input.purpose, status: 'active', version: 1, updatedAt: now, createdAt: now, bindings: [], items, metadata: input.metadata, contentPreview: { text: input.metadata?.textContent?.slice(0, 140), apiUrl: input.metadata?.apiConfig?.url, imageUrls: input.metadata?.imageUrls ?? [] } };
+      const batch: CouponBatchVM = { batchId, accountId: input.accountId, label: input.label, purpose: input.purpose, status: 'active', version: 1, updatedAt: now, createdAt: now, bindings: [], items, metadata: input.metadata, reusable: Boolean(input.reusable), contentPreview: { text: input.metadata?.textContent?.slice(0, 140), apiUrl: input.metadata?.apiConfig?.url, imageUrls: input.metadata?.imageUrls ?? [] } };
       batches = [batch, ...batches];
       return batch;
     },

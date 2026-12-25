@@ -15,7 +15,7 @@ import { decodeConversationCursor, encodeConversationCursor, isAfterConversation
 import { decodeMessageHistoryCursor } from './message-history-cursor.js';
 import type { AgentSessionRecord, RunEventRecord, RunRecord, RunStatus, StepRecord, StepStatus, WorkspaceConfirmationRecord, WorkspaceMessageRecord, WorkspaceMessageType } from './domain.js';
 import type { PaymentEventJob } from './domain.js';
-import { cloneCouponReservation, normalizeCouponReservationInput, normalizeLeaseSeconds, reservationFingerprint } from './coupon-reservation.js';
+import { cloneCouponReservation, normalizeCouponReservationInput, normalizeLeaseSeconds, orderNoFromCouponExecutionKey, reservationFingerprint } from './coupon-reservation.js';
 import { validatePersistedAutoReplyRepairPolicyBundle } from './auto-reply-repair-config.js';
 import { readAutoReplyProductDescription, readAutoReplyProductMetrics } from './auto-reply-product-metrics.js';
 import { normalizeProductCatalogSearchText, normalizeProductSearchTerms, normalizeProductSearchText, productSearchScore, splitProductSearchTerms, type AutoReplyProductSearchMode } from './auto-reply-product-search.js';
@@ -1035,7 +1035,9 @@ export class MemoryStore implements Store {
     if (!batch || !(await this.hasAccountScope(adminId, batch.accountId))) return undefined;
     const items = [...this.couponItems.values()].filter((item) => item.batchId === batch.id).map((item) => ({ ...item }));
     const bindings = [...this.couponBindings.values()].filter((binding) => binding.batchId === batch.id).map((binding) => ({ ...binding }));
-    return { ...batch, items, bindings, assets: this.activeCouponAssets(batch.id) };
+    // Counts are always derived from item status, so a consumed item is
+    // reflected here as well as in the list path (stage 3 D-06).
+    return { ...batch, items, bindings, assets: this.activeCouponAssets(batch.id), availableCount: items.filter((item) => item.status === 'available').length, reservedCount: items.filter((item) => item.status === 'reserved').length, consumedCount: items.filter((item) => item.status === 'consumed').length };
   }
   async getCouponAsset(adminId: string, batchId: string, assetId: string): Promise<CouponAssetRecord | undefined> {
     const batch = this.findCouponBatch(batchId);
@@ -1060,20 +1062,21 @@ export class MemoryStore implements Store {
     batch.updatedAt = now;
     return this.activeCouponAssets(batch.id);
   }
-  async createCouponBatch(input: { adminId: string; accountId: string; label?: string; purpose: string; metadata?: CouponBatchMetadata }): Promise<CouponBatchRecord> {
+  async createCouponBatch(input: { adminId: string; accountId: string; label?: string; purpose: string; reusable?: boolean; metadata?: CouponBatchMetadata }): Promise<CouponBatchRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const now = new Date().toISOString();
-    const batch: CouponBatchRecord = { id: createId(), sequenceId: this.nextCouponBatchSequence(), accountId: input.accountId, label: input.label, purpose: input.purpose, metadata: input.metadata ?? {}, totalCount: 0, status: 'active', version: 1, createdAt: now, updatedAt: now };
+    const batch: CouponBatchRecord = { id: createId(), sequenceId: this.nextCouponBatchSequence(), accountId: input.accountId, label: input.label, purpose: input.purpose, reusable: input.reusable === true, metadata: input.metadata ?? {}, totalCount: 0, status: 'active', version: 1, createdAt: now, updatedAt: now };
     this.couponBatches.set(batch.id, batch);
     return { ...batch };
   }
-  async updateCouponBatch(input: { adminId: string; batchId: string; patch: { label?: string; purpose?: string; status?: CouponBatchStatus; metadata?: CouponBatchMetadata } }): Promise<CouponBatchRecord | undefined> {
+  async updateCouponBatch(input: { adminId: string; batchId: string; patch: { label?: string; purpose?: string; status?: CouponBatchStatus; reusable?: boolean; metadata?: CouponBatchMetadata } }): Promise<CouponBatchRecord | undefined> {
     const batch = this.findCouponBatch(input.batchId);
     if (!batch || !(await this.hasAccountScope(input.adminId, batch.accountId))) return undefined;
     if (batch.status === 'voided') throw new Error('COUPON_BATCH_VOIDED');
     if (input.patch.label !== undefined) batch.label = input.patch.label;
     if (input.patch.purpose !== undefined) batch.purpose = input.patch.purpose;
     if (input.patch.status !== undefined) batch.status = input.patch.status;
+    if (input.patch.reusable !== undefined) batch.reusable = input.patch.reusable;
     if (input.patch.metadata !== undefined) batch.metadata = input.patch.metadata;
     batch.version += 1;
     batch.updatedAt = new Date().toISOString();
@@ -1249,10 +1252,36 @@ export class MemoryStore implements Store {
         await this.expireCouponReservations();
         throw new Error('COUPON_RESERVATION_EXPIRED');
       }
+      // Stage 3 D-06 send-proof guard (delivery purpose only; gift sends
+      // enforce the acknowledgement before commit is called): an active
+      // send guard plus a succeeded send step is the receipt that the
+      // code actually went out. Without it the commit is refused and the
+      // caller routes the reservation to manual review.
+      let consumedOrderNo: string | undefined;
+      if (reservation.purpose === 'delivery') {
+        const guardEntry = [...this.deliveryGuards.entries()].find(([, guard]) => guard.executionKey === input.executionKey && guard.status === 'active');
+        const sent = [...this.deliverySteps.values()].some((step) => step.executionKey === input.executionKey && step.status === 'succeeded');
+        if (!guardEntry || !sent) throw new Error('COUPON_COMMIT_WITHOUT_SEND_PROOF');
+        consumedOrderNo = guardEntry[0].slice(guardEntry[0].indexOf(':') + 1) || undefined;
+      }
+      consumedOrderNo ??= orderNoFromCouponExecutionKey(input.executionKey);
       const selected = reservation.items.map((item) => this.couponItems.get(item.itemId));
       if (selected.some((item) => !item || item.status !== 'reserved')) throw new Error('COUPON_RESERVATION_INCONSISTENT');
       const nowIso = new Date().toISOString();
-      for (const item of selected as CouponItemRecord[]) { item.status = 'available'; item.reservedUntil = undefined; item.consumedAt = undefined; }
+      // Stage 3 D-06 commit=consume: items of a batch explicitly marked
+      // reusable return to `available`; every other item becomes
+      // `consumed` with its ledger fields stamped, so it can never be
+      // reserved again.
+      for (const item of selected as CouponItemRecord[]) {
+        const batch = this.couponBatches.get(item.batchId);
+        if (batch?.reusable === true) {
+          item.status = 'available'; item.reservedUntil = undefined; item.consumedAt = undefined;
+          item.consumedByReservationId = undefined; item.consumedByOrderNo = undefined;
+        } else {
+          item.status = 'consumed'; item.reservedUntil = undefined; item.consumedAt = nowIso;
+          item.consumedByReservationId = reservation.reservationId; item.consumedByOrderNo = consumedOrderNo;
+        }
+      }
       reservation.status = 'committed';
       reservation.updatedAt = nowIso;
       reservation.finalizedAt = nowIso;
@@ -1364,6 +1393,31 @@ export class MemoryStore implements Store {
     conversation.missingCount = 0;
     conversation.version += 1;
     const event = this.appendConversationEvent(conversation, 'chat.conversation.deleted', `soft-delete:${conversation.id}`);
+    return { conversation: { ...conversation }, event };
+  }
+
+  async listDeletedConversations(adminId: string, query: ConversationListQuery): Promise<ConversationListResult> {
+    const scoped = new Set((await this.listScopes(adminId)).map((scope) => scope.accountId));
+    if (query.accountId && !scoped.has(query.accountId)) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+    const limit = Math.min(100, Math.max(1, query.limit ?? 50));
+    const cursor = query.cursor ? decodeConversationCursor(query.cursor) : undefined;
+    const filtered = [...this.conversations.values()]
+      .filter((item) => Boolean(item.deletedAt) && scoped.has(item.accountId) && (!query.accountId || item.accountId === query.accountId))
+      .sort((left, right) => conversationSortKey(right).localeCompare(conversationSortKey(left)) || right.id.localeCompare(left.id));
+    const start = cursor ? filtered.findIndex((item) => (conversationSortKey(item) < cursor.updatedAt || (conversationSortKey(item) === cursor.updatedAt && item.id < cursor.id))) : 0;
+    if (start === -1) return { items: [], nextCursor: undefined, hasMore: false };
+    const page = filtered.slice(start, start + limit + 1);
+    const hasMore = page.length > limit;
+    const items = page.slice(0, limit).map((item) => ({ ...item }));
+    const last = items[items.length - 1];
+    return { items, nextCursor: hasMore && last ? encodeConversationCursor({ updatedAt: last.lastMessageAt ?? last.updatedAt, id: last.id }) : undefined, hasMore };
+  }
+
+  async restoreDeletedConversation(adminId: string, conversationId: string): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined> {
+    const conversation = this.conversations.get(conversationId);
+    if (!conversation || !conversation.deletedAt || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
+    this.restoreConversation(conversation);
+    const event = this.appendConversationEvent(conversation, 'chat.conversation.restored', `manual-restore:${conversation.id}`);
     return { conversation: { ...conversation }, event };
   }
 

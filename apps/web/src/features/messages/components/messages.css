@@ -907,3 +907,13 @@ body .app-viewport .messages-role-badge.unknown {
     animation: none;
   }
 }
+.messages-recycle-bin{display:flex;flex-direction:column;gap:10px;padding:12px 0}
+.messages-recycle-bin-head{display:flex;align-items:center;gap:10px;padding:0 4px}
+.messages-recycle-bin-head strong{font-size:14px}
+.messages-recycle-bin-head span{color:var(--sub);font-size:12px}
+.messages-recycle-list{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.messages-recycle-item{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--border);border-radius:9px}
+.messages-recycle-item-info{display:grid;gap:2px;min-width:0}
+.messages-recycle-item-info strong{font-size:13px}
+.messages-recycle-item-info span{color:var(--sub);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.messages-recycle-item-info small{color:var(--sub);font-size:11px}

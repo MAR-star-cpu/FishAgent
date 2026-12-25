@@ -15,7 +15,7 @@ import { createId, digestJson } from './security.js';
 import { decodeConversationCursor, encodeConversationCursor } from './conversation-cursor.js';
 import { decodeMessageHistoryCursor } from './message-history-cursor.js';
 import { normalizeAutoReplyProductMetric } from './auto-reply-product-metrics.js';
-import { cloneCouponReservation, normalizeCouponReservationInput, normalizeLeaseSeconds, reservationFingerprint } from './coupon-reservation.js';
+import { cloneCouponReservation, normalizeCouponReservationInput, normalizeLeaseSeconds, orderNoFromCouponExecutionKey, reservationFingerprint } from './coupon-reservation.js';
 import { validatePersistedAutoReplyRepairPolicyBundle } from './auto-reply-repair-config.js';
 import { normalizeProductSearchTerms, normalizeProductSearchText, normalizeProductCatalogSearchText, splitProductSearchTerms, type AutoReplyProductSearchMode } from './auto-reply-product-search.js';
 import { splitDataContent } from './coupon-delivery.js';
@@ -1387,6 +1387,11 @@ export class PostgresStore implements Store {
     batch.items = items.rows.map((row) => this.toCouponItem(row));
     batch.bindings = bindings.rows.map((row) => this.toCouponBinding(row));
     batch.assets = assets.rows.map((row) => this.toCouponAsset(row));
+    // Counts are always derived from item status, so a consumed item is
+    // reflected here as well as in the list path (stage 3 D-06).
+    batch.availableCount = batch.items.filter((item) => item.status === 'available').length;
+    batch.reservedCount = batch.items.filter((item) => item.status === 'reserved').length;
+    batch.consumedCount = batch.items.filter((item) => item.status === 'consumed').length;
     return batch;
   }
   async getCouponAsset(adminId: string, batchId: string, assetId: string): Promise<CouponAssetRecord | undefined> {
@@ -1412,7 +1417,7 @@ export class PostgresStore implements Store {
       return rows.rows.map((row) => this.toCouponAsset(row));
     } catch (error) { await client.query('rollback'); throw error; } finally { client.release(); }
   }
-  async createCouponBatch(input: { adminId: string; accountId: string; label?: string; purpose: string; metadata?: CouponBatchMetadata }): Promise<CouponBatchRecord> {
+  async createCouponBatch(input: { adminId: string; accountId: string; label?: string; purpose: string; reusable?: boolean; metadata?: CouponBatchMetadata }): Promise<CouponBatchRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const client = await this.pool.connect();
     try {
@@ -1422,17 +1427,17 @@ export class PostgresStore implements Store {
         from generate_series(1, coalesce((select max(sequence_id) from coupons.coupon_batches where status <> 'voided'), 0) + 1) candidate
         where not exists (select 1 from coupons.coupon_batches b where b.sequence_id=candidate and b.status <> 'voided')`);
       const sequenceId = String(sequenceResult.rows[0]?.sequence_id ?? '1');
-      const result = await client.query('insert into coupons.coupon_batches (id,sequence_id,account_id,label,purpose,total_count,status,version,metadata_json) values ($1,$2,$3,$4,$5,$6,\'active\',1,$7::jsonb) returning *', [createId(), sequenceId, input.accountId, input.label ?? null, input.purpose, 0, JSON.stringify(input.metadata ?? {})]);
+      const result = await client.query('insert into coupons.coupon_batches (id,sequence_id,account_id,label,purpose,reusable,total_count,status,version,metadata_json) values ($1,$2,$3,$4,$5,$6,$7,\'active\',1,$8::jsonb) returning *', [createId(), sequenceId, input.accountId, input.label ?? null, input.purpose, input.reusable === true, 0, JSON.stringify(input.metadata ?? {})]);
       await client.query('commit');
       return this.toCouponBatch(result.rows[0]);
     } catch (error) { await client.query('rollback'); throw error; } finally { client.release(); }
   }
-  async updateCouponBatch(input: { adminId: string; batchId: string; patch: { label?: string; purpose?: string; status?: CouponBatchStatus; metadata?: CouponBatchMetadata } }): Promise<CouponBatchRecord | undefined> {
+  async updateCouponBatch(input: { adminId: string; batchId: string; patch: { label?: string; purpose?: string; status?: CouponBatchStatus; reusable?: boolean; metadata?: CouponBatchMetadata } }): Promise<CouponBatchRecord | undefined> {
     const current = await this.getCouponBatch(input.adminId, input.batchId);
     if (!current) return undefined;
     if (current.status === 'voided') throw new Error('COUPON_BATCH_VOIDED');
     const nextMetadata = input.patch.metadata ?? current.metadata ?? {};
-    const result = await this.pool.query('update coupons.coupon_batches set label=$2,purpose=$3,status=$4,metadata_json=$5::jsonb,version=version+1,updated_at=now() where id=$1 returning *', [current.id, input.patch.label ?? current.label ?? null, input.patch.purpose ?? current.purpose, input.patch.status ?? current.status, JSON.stringify(nextMetadata)]);
+    const result = await this.pool.query('update coupons.coupon_batches set label=$2,purpose=$3,status=$4,reusable=$6,metadata_json=$5::jsonb,version=version+1,updated_at=now() where id=$1 returning *', [current.id, input.patch.label ?? current.label ?? null, input.patch.purpose ?? current.purpose, input.patch.status ?? current.status, JSON.stringify(nextMetadata), input.patch.reusable ?? current.reusable ?? false]);
     return result.rows[0] ? this.toCouponBatch(result.rows[0]) : current;
   }
   async importCouponItems(input: { adminId: string; batchId: string; contents: string[] }): Promise<{ batch: CouponBatchRecord; items: CouponItemRecord[]; rejected: Array<{ index: number; code: string; message: string }> }> {
@@ -1645,11 +1650,41 @@ export class PostgresStore implements Store {
       if (row.status !== 'reserved') throw new Error('COUPON_RESERVATION_NOT_ACTIVE');
       const guarded = await client.query('select 1 from orders.delivery_send_guards where execution_key=$1 limit 1', [input.executionKey]);
       if (!guarded.rows[0] && new Date(String(row.lease_until)).getTime() <= Date.now()) { await this.expireCouponReservations(client); throw new Error('COUPON_RESERVATION_EXPIRED'); }
+      // Stage 3 D-06 send-proof guard: a delivery reservation may only be
+      // committed once a send has succeeded. The guard row is created when
+      // the send starts, but a delivery_send_steps row flips to
+      // `succeeded` only when the IM send returned an acknowledgement, so
+      // the succeeded step is the receipt. Without it the commit is
+      // refused (COUPON_COMMIT_WITHOUT_SEND_PROOF) and the caller routes
+      // the reservation to manual review instead of consuming the code.
+      // Gift reservations have no send guard by design: their send path
+      // enforces the acknowledgement before commit is called.
+      let consumedOrderNo: string | undefined;
+      if (row.purpose === 'delivery') {
+        const proof = await client.query(`select g.order_no from orders.delivery_send_guards g
+          where g.execution_key=$1 and g.status='active'
+            and exists (select 1 from orders.delivery_send_steps s where s.execution_key=$1 and s.status='succeeded') limit 1`, [input.executionKey]);
+        if (!proof.rows[0]) throw new Error('COUPON_COMMIT_WITHOUT_SEND_PROOF');
+        consumedOrderNo = String(proof.rows[0].order_no);
+      }
+      consumedOrderNo ??= orderNoFromCouponExecutionKey(input.executionKey);
       const expectedItems = await client.query('select count(*)::int as count from coupons.coupon_reservation_items where reservation_id=$1', [input.reservationId]);
       const expectedItemCount = Number(expectedItems.rows[0]?.count ?? 0);
-      const reusable = await client.query(`update coupons.coupon_items i set status='available',reserved_until=null,consumed_at=null
-        where i.status='reserved' and i.id in (select ri.item_id from coupons.coupon_reservation_items ri where ri.reservation_id=$1) returning i.id`, [input.reservationId]);
-      if (expectedItemCount <= 0 || (reusable.rowCount ?? 0) !== expectedItemCount) throw new Error('COUPON_RESERVATION_INCONSISTENT');
+      // Stage 3 D-06 commit=consume: one atomic UPDATE decides the fate of
+      // every reserved item (no read-then-write race). Items of a batch
+      // explicitly marked reusable return to `available`; every other item
+      // becomes `consumed` with its ledger fields stamped, so it can never
+      // be reserved again.
+      const settled = await client.query(`update coupons.coupon_items i
+        set status=case when b.reusable then 'available' else 'consumed' end,
+          reserved_until=null,
+          consumed_at=case when b.reusable then null else now() end,
+          consumed_by_reservation_id=case when b.reusable then null else $2::uuid end,
+          consumed_by_order_no=case when b.reusable then null else $3 end
+        from coupons.coupon_batches b
+        where b.id=i.batch_id and i.status='reserved'
+          and i.id in (select ri.item_id from coupons.coupon_reservation_items ri where ri.reservation_id=$1) returning i.id`, [input.reservationId, input.reservationId, consumedOrderNo ?? null]);
+      if (expectedItemCount <= 0 || (settled.rowCount ?? 0) !== expectedItemCount) throw new Error('COUPON_RESERVATION_INCONSISTENT');
       await client.query("update coupons.coupon_reservations set status='committed',reason=null,finalized_at=now(),updated_at=now() where id=$1", [input.reservationId]);
       const committed = await client.query('select * from coupons.coupon_reservations where id=$1', [input.reservationId]);
       const record = await this.loadCouponReservation(client, committed.rows[0]);
@@ -1764,6 +1799,41 @@ export class PostgresStore implements Store {
       const updated = await client.query("update messages.conversations set deleted_at=now(),deleted_reason=$2,missing_since=null,missing_count=0,version=version+1,updated_at=now() where id=$1 returning *", [conversationId, reason]);
       const conversation = this.toConversation(updated.rows[0]);
       const event = await this.appendConversationEvent(client, conversation, 'chat.conversation.deleted', `soft-delete:${conversation.id}`);
+      await client.query('commit');
+      return { conversation, event };
+    } catch (error) { await client.query('rollback'); throw error; } finally { client.release(); }
+  }
+
+  async listDeletedConversations(adminId: string, query: ConversationListQuery): Promise<ConversationListResult> {
+    const params: unknown[] = [adminId];
+    const conditions = ["c.deleted_at is not null", "exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))"];
+    if (query.accountId) { params.push(query.accountId); conditions.push(`c.account_id=$${params.length}`); }
+    const cursor = query.cursor ? decodeConversationCursor(query.cursor) : undefined;
+    if (cursor) {
+      const updatedAtIndex = params.length + 1;
+      params.push(cursor.updatedAt);
+      const idIndex = params.length + 1;
+      params.push(cursor.id);
+      conditions.push(`(date_trunc('milliseconds', coalesce(c.last_message_at, c.updated_at)) < $${updatedAtIndex} or (date_trunc('milliseconds', coalesce(c.last_message_at, c.updated_at)) = $${updatedAtIndex} and c.id < $${idIndex}))`);
+    }
+    const limit = Math.min(100, Math.max(1, query.limit ?? 50));
+    const limitIndex = params.length + 1;
+    const result = await this.pool.query(`select c.* from messages.conversations c where ${conditions.join(' and ')} order by date_trunc('milliseconds', coalesce(c.last_message_at, c.updated_at)) desc, c.id desc limit $${limitIndex}`, [...params, limit + 1]);
+    const hasMore = result.rows.length > limit;
+    const items = result.rows.slice(0, limit).map((row) => this.toConversation(row));
+    const last = items[items.length - 1];
+    return { items, nextCursor: hasMore && last ? encodeConversationCursor({ updatedAt: last.lastMessageAt ?? last.updatedAt, id: last.id }) : undefined, hasMore };
+  }
+
+  async restoreDeletedConversation(adminId: string, conversationId: string): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const found = await client.query("select c.* from messages.conversations c where c.id=$1 and c.deleted_at is not null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) for update", [conversationId, adminId]);
+      if (!found.rows[0]) { await client.query('rollback'); return undefined; }
+      const updated = await client.query("update messages.conversations set deleted_at=null,deleted_reason=null,missing_since=null,missing_count=0,version=version+1,updated_at=now() where id=$1 returning *", [conversationId]);
+      const conversation = this.toConversation(updated.rows[0]);
+      const event = await this.appendConversationEvent(client, conversation, 'chat.conversation.restored', `manual-restore:${conversation.id}`);
       await client.query('commit');
       return { conversation, event };
     } catch (error) { await client.query('rollback'); throw error; } finally { client.release(); }
@@ -2965,10 +3035,10 @@ export class PostgresStore implements Store {
     const totalCount = Number(row.computed_total_count ?? row.total_count ?? 0);
     const metadata = row.metadata_json && typeof row.metadata_json === 'object' && !Array.isArray(row.metadata_json) ? row.metadata_json as CouponBatchMetadata : {};
     const assets = Array.isArray(row.coupon_assets) ? row.coupon_assets.map((asset) => this.toCouponAsset(asset as Row)) : undefined;
-    return { id: String(row.id), sequenceId: row.sequence_id === null || row.sequence_id === undefined ? undefined : String(row.sequence_id), accountId: String(row.account_id), label: row.label ? String(row.label) : undefined, purpose: String(row.purpose), metadata, assets, totalCount, availableCount: row.computed_available_count === undefined ? undefined : Number(row.computed_available_count), reservedCount: row.computed_reserved_count === undefined ? undefined : Number(row.computed_reserved_count), consumedCount: row.computed_consumed_count === undefined ? undefined : Number(row.computed_consumed_count), status: row.status as CouponBatchRecord['status'], version: Number(row.version ?? 1), createdAt: new Date(String(row.created_at)).toISOString(), updatedAt: new Date(String(row.updated_at)).toISOString() };
+    return { id: String(row.id), sequenceId: row.sequence_id === null || row.sequence_id === undefined ? undefined : String(row.sequence_id), accountId: String(row.account_id), label: row.label ? String(row.label) : undefined, purpose: String(row.purpose), metadata, assets, totalCount, reusable: Boolean(row.reusable), availableCount: row.computed_available_count === undefined ? undefined : Number(row.computed_available_count), reservedCount: row.computed_reserved_count === undefined ? undefined : Number(row.computed_reserved_count), consumedCount: row.computed_consumed_count === undefined ? undefined : Number(row.computed_consumed_count), status: row.status as CouponBatchRecord['status'], version: Number(row.version ?? 1), createdAt: new Date(String(row.created_at)).toISOString(), updatedAt: new Date(String(row.updated_at)).toISOString() };
   }
   private toCouponAsset(row: Row): CouponAssetRecord { return { id: String(row.id), batchId: String(row.batch_id ?? row.coupon_batch_id), storageKey: String(row.storage_key), mimeType: String(row.mime_type), checksum: row.checksum ? String(row.checksum) : undefined, caption: row.caption ? String(row.caption) : undefined, status: row.status as CouponAssetRecord['status'], createdAt: dateIso(row.created_at), updatedAt: dateIso(row.updated_at) }; }
-  private toCouponItem(row: Row): CouponItemRecord { return { id: String(row.id), batchId: String(row.batch_id), content: decryptCouponValue(row.content_ciphertext), status: row.status as CouponItemRecord['status'], reservedUntil: iso(row.reserved_until), consumedAt: iso(row.consumed_at), createdAt: new Date(String(row.created_at)).toISOString() }; }
+  private toCouponItem(row: Row): CouponItemRecord { return { id: String(row.id), batchId: String(row.batch_id), content: decryptCouponValue(row.content_ciphertext), status: row.status as CouponItemRecord['status'], reservedUntil: iso(row.reserved_until), consumedAt: iso(row.consumed_at), consumedByReservationId: row.consumed_by_reservation_id ? String(row.consumed_by_reservation_id) : undefined, consumedByOrderNo: row.consumed_by_order_no ? String(row.consumed_by_order_no) : undefined, createdAt: new Date(String(row.created_at)).toISOString() }; }
   private toCouponBinding(row: Row): CouponBindingRecord { return { id: String(row.id), batchId: String(row.coupon_batch_id), productId: String(row.product_id), priority: Number(row.priority ?? 0), status: row.status as CouponBindingRecord['status'], expiresAt: iso(row.expires_at), createdAt: new Date(String(row.created_at)).toISOString(), updatedAt: new Date(String(row.updated_at)).toISOString() }; }
   private toCouponReservation(row: Row, itemRows: Row[]): CouponReservationRecord {
     const batchIds = Array.isArray(row.batch_ids) ? row.batch_ids.map(String) : typeof row.batch_ids === 'string' ? (() => { try { return (JSON.parse(row.batch_ids) as unknown[]).map(String); } catch { return []; } })() : [];

@@ -38,6 +38,7 @@ describe('CouponBatchTable', () => {
       onEdit: vi.fn(),
       onCopy: vi.fn(),
       onBind: vi.fn(),
+      onViewItems: vi.fn(),
       onToggle: vi.fn(),
       onDelete: vi.fn(),
     }));
@@ -67,6 +68,7 @@ describe('CouponBatchTable', () => {
       onEdit: vi.fn(),
       onCopy: vi.fn(),
       onBind: vi.fn(),
+      onViewItems: vi.fn(),
       onToggle: vi.fn(),
       onDelete: vi.fn(),
     }));
@@ -105,6 +107,7 @@ describe('CouponBatchTable', () => {
       onEdit: vi.fn(),
       onCopy: vi.fn(),
       onBind: vi.fn(),
+      onViewItems: vi.fn(),
       onToggle: vi.fn(),
       onDelete: vi.fn(),
     }));
@@ -130,6 +133,7 @@ describe('CouponBatchTable', () => {
       onEdit: vi.fn(),
       onCopy: vi.fn(),
       onBind: vi.fn(),
+      onViewItems: vi.fn(),
       onToggle: vi.fn(),
       onDelete: vi.fn(),
     }));
@@ -169,6 +173,7 @@ describe('CouponBatchTable', () => {
       onEdit: vi.fn(),
       onCopy: vi.fn(),
       onBind: vi.fn(),
+      onViewItems: vi.fn(),
       onToggle: vi.fn(),
       onDelete: vi.fn(),
     }));
