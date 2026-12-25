@@ -73,9 +73,11 @@ export function createHttpClient(options: HttpClientOptions = {}) {
       : await response.text();
 
     if (!response.ok) {
-      const message = typeof payload === 'object' && payload && 'message' in payload
-        ? String((payload as { message?: unknown }).message ?? '请求失败')
-        : `请求失败（${response.status}）`;
+      const message = response.status === 429
+        ? `操作太频繁，${retryAfterSeconds(response, payload)} 秒后重试`
+        : typeof payload === 'object' && payload && 'message' in payload
+          ? String((payload as { message?: unknown }).message ?? '请求失败')
+          : `请求失败（${response.status}）`;
       const error = new ApiError(message, response.status, payload);
       if (response.status === 401 && !path.startsWith('/api/v1/auth/') && isRecord(payload) && isRecord(payload.error) && payload.error.code === 'UNAUTHENTICATED' && requestGeneration !== undefined) {
         options.sessionBoundary?.expire(requestGeneration);
@@ -133,6 +135,16 @@ export function createHttpClient(options: HttpClientOptions = {}) {
     }),
     delete: <T>(path: string, init: RequestInit = {}) => request<T>(path, { ...init, method: 'DELETE' }),
   };
+}
+
+function retryAfterSeconds(response: Response, payload: unknown): number {
+  if (isRecord(payload) && isRecord(payload.error) && isRecord(payload.error.details)) {
+    const fromPayload = Number(payload.error.details.retryAfterSeconds);
+    if (Number.isFinite(fromPayload) && fromPayload > 0) return Math.ceil(fromPayload);
+  }
+  const fromHeader = Number(response.headers.get('Retry-After'));
+  if (Number.isFinite(fromHeader) && fromHeader > 0) return Math.ceil(fromHeader);
+  return 60;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

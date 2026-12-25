@@ -18,6 +18,7 @@ import {
 import { XIANYU_USER_AGENT, xianyuSecChUa, xianyuSecChUaPlatform, xianyuSessionUserAgent } from './xianyu-browser-identity.js';
 import { createVerificationReadRequest, resolveVerificationReadRequest, type XianyuReadRequest } from './xianyu-verification-request.js';
 import { inspectXianyuVerification } from './xianyu-verification-response.js';
+import { delay, isMtopRateLimited, MTOP_MUTATION_APIS, MTOP_RATE_LIMIT_BACKOFF_MS, MTOP_RATE_LIMIT_MAX_RETRIES, MtopRateLimitCircuit } from './mtop-rate-limit.js';
 
 const APP_KEY = '34839810';
 export const XIANYU_IM_APP_KEY = '444e9908a51d1cb236a27862abc769c9';
@@ -108,6 +109,10 @@ export interface XianyuMtopClientOptions {
   saveCookie: (adminId: string, accountId: string, cookieHeader: string, metadata?: Record<string, string>, expected?: MtopCredential) => Promise<void | MtopCredential>;
   onFailure?: (input: { adminId: string; accountId: string; api: string; errorCode?: string; message?: string; accountInvalid: boolean; recoveryRequest?: VerificationRecoveryRequest; credential?: MtopCredential }) => Promise<void> | void;
   onSuccess?: (input: { adminId: string; accountId: string; api: string; startedAt: string }) => Promise<void> | void;
+  /** Shared per-account write circuit (D-05). Defaults to a client-local circuit. */
+  rateLimitCircuit?: MtopRateLimitCircuit;
+  /** Injected sleep for backoff (tests pass a no-op recorder). */
+  sleepMs?: (ms: number) => Promise<void>;
 }
 
 export class XianyuMtopClient {
@@ -116,6 +121,8 @@ export class XianyuMtopClient {
   private readonly saveCookie: XianyuMtopClientOptions['saveCookie'];
   private readonly onFailure?: XianyuMtopClientOptions['onFailure'];
   private readonly onSuccess?: XianyuMtopClientOptions['onSuccess'];
+  private readonly rateLimitCircuit: MtopRateLimitCircuit;
+  private readonly sleepMs: (ms: number) => Promise<void>;
 
   constructor(options: XianyuMtopClientOptions) {
     this.timeoutMs = options.timeoutMs ?? 30_000;
@@ -123,6 +130,8 @@ export class XianyuMtopClient {
     this.saveCookie = options.saveCookie;
     this.onFailure = options.onFailure;
     this.onSuccess = options.onSuccess;
+    this.rateLimitCircuit = options.rateLimitCircuit ?? new MtopRateLimitCircuit();
+    this.sleepMs = options.sleepMs ?? delay;
   }
 
   /** Buffer Set-Cookie deltas until the caller atomically commits this generation. */
@@ -130,7 +139,7 @@ export class XianyuMtopClient {
     client: XianyuMtopClient; getCredential: () => MtopCredential;
   } {
     let snapshot: MtopCredential = { ...credential, metadata: { ...credential.metadata } };
-    const client = new XianyuMtopClient({ timeoutMs: this.timeoutMs,
+    const client = new XianyuMtopClient({ timeoutMs: this.timeoutMs, rateLimitCircuit: this.rateLimitCircuit, sleepMs: this.sleepMs,
       loadCredential: async (admin, account) => admin === adminId && account === accountId ? snapshot : undefined,
       saveCookie: async (_admin, _account, cookieHeader, metadata) => { snapshot = { ...snapshot, cookieHeader, metadata }; },
       onFailure: input => this.onFailure?.(bindMtopCredential({ ...input }, credential)), onSuccess: this.onSuccess });
@@ -347,7 +356,7 @@ export class XianyuMtopClient {
   /** Recovery supplies its own episode/source fence; ordinary hooks must not
    * clear a newer signal or recursively enqueue another recovery here. */
   async recheckItemDetail(adminId: string, accountId: string, itemId: string): Promise<XianyuItemDetailResult> {
-    return new XianyuMtopClient({ timeoutMs: this.timeoutMs, loadCredential: this.loadCredential, saveCookie: this.saveCookie })
+    return new XianyuMtopClient({ timeoutMs: this.timeoutMs, rateLimitCircuit: this.rateLimitCircuit, sleepMs: this.sleepMs, loadCredential: this.loadCredential, saveCookie: this.saveCookie })
       .fetchItemDetail(adminId, accountId, itemId);
   }
 
@@ -355,7 +364,7 @@ export class XianyuMtopClient {
   async recheckReadRequest(adminId: string, accountId: string, request: XianyuReadRequest): Promise<MtopResult> {
     const checked = resolveVerificationReadRequest(request.api, request);
     if (!checked) throw new Error('XIANYU_VERIFICATION_REQUEST_INVALID');
-    return new XianyuMtopClient({ timeoutMs: this.timeoutMs, loadCredential: this.loadCredential, saveCookie: this.saveCookie })
+    return new XianyuMtopClient({ timeoutMs: this.timeoutMs, rateLimitCircuit: this.rateLimitCircuit, sleepMs: this.sleepMs, loadCredential: this.loadCredential, saveCookie: this.saveCookie })
       .call(adminId, accountId, checked.api, checked.version, checked.data, checked.extraParams, { referer: checked.referer });
   }
 
@@ -525,6 +534,15 @@ export class XianyuMtopClient {
       await this.reportFailure({ adminId, accountId, api, recoveryRequest, credential, ...result });
       return bindMtopCredential(result, credential);
     }
+    // D-05: a tripped write circuit pauses mutations for this account.
+    // Reads are unaffected, and no network call is made while paused.
+    if (MTOP_MUTATION_APIS.has(api)) {
+      const pausedUntil = this.rateLimitCircuit.writePausedUntil(adminId, accountId);
+      if (pausedUntil > 0) {
+        console.warn(JSON.stringify({ component: 'xianyu-mtop', event: 'write_paused', adminId, accountId, api, pausedUntil: new Date(pausedUntil).toISOString() }));
+        return bindMtopCredential({ success: false, accountInvalid: false, errorCode: 'MTOP_WRITE_PAUSED', message: `xianyu write paused for this account until ${new Date(pausedUntil).toISOString()} after repeated rate limiting`, cookieHeader }, credential);
+      }
+    }
     // A manually refreshed raw Cookie is authoritative. Once it diverges from
     // the persisted browser snapshot, discard the stale snapshot for the whole
     // request so a response Set-Cookie cannot rehydrate old validation tokens.
@@ -538,7 +556,24 @@ export class XianyuMtopClient {
     }
     const dataValue = JSON.stringify(data);
     let lastError = 'MTOP_REQUEST_FAILED';
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    let rateLimitRetries = 0;
+    let tokenRetries = 0;
+    // D-05: records one rate-limit event, opens the write circuit at the
+    // threshold, and sleeps the next backoff step when a retry remains.
+    const noteRateLimit = async (): Promise<boolean> => {
+      const { circuitOpened, pausedUntil } = this.rateLimitCircuit.recordRateLimit(adminId, accountId);
+      console.warn(JSON.stringify({ component: 'xianyu-mtop', event: 'rate_limited', adminId, accountId, api, attempt: rateLimitRetries + 1, circuitOpened, pausedUntil: pausedUntil ? new Date(pausedUntil).toISOString() : undefined }));
+      if (circuitOpened) {
+        await this.reportFailure({ adminId, accountId, api, recoveryRequest, credential, errorCode: 'MTOP_RATE_LIMIT_CIRCUIT_OPEN', message: `xianyu write paused for this account until ${new Date(pausedUntil).toISOString()} after repeated rate limiting`, accountInvalid: false });
+      }
+      if (rateLimitRetries >= MTOP_RATE_LIMIT_MAX_RETRIES) return false;
+      await this.sleepMs(MTOP_RATE_LIMIT_BACKOFF_MS[rateLimitRetries]);
+      rateLimitRetries += 1;
+      return true;
+    };
+    // The loop bound covers both token-expiry retries (max 2) and
+    // rate-limit retries (max 3); each kind is counted separately.
+    for (let attempt = 0; attempt < 3 + MTOP_RATE_LIMIT_MAX_RETRIES; attempt += 1) {
       const isSellerRequest = isSellerApi(api);
       const isSellerOrders = api === SOLD_ORDERS_API;
       const documentUrl = requestOptions.referer ?? (isSellerRequest ? SELLER_ORDER_MANAGE_REFERER : 'https://www.goofish.com/im');
@@ -611,6 +646,12 @@ export class XianyuMtopClient {
         let payload: Record<string, unknown>;
         try { payload = JSON.parse(raw) as Record<string, unknown>; }
         catch {
+          if (isMtopRateLimited({ status: response.status, raw })) {
+            if (await noteRateLimit()) continue;
+            const result = { success: false, accountInvalid: false, errorCode: 'MTOP_RATE_LIMITED', message: 'xianyu rate limited', cookieHeader };
+            await this.reportFailure({ adminId, accountId, api, recoveryRequest, credential, ...result });
+            return bindMtopCredential(result, credential);
+          }
           const validation = inspectXianyuVerification({ url: response.url }, raw).required;
           const sessionExpired = response.status === 401 || isSessionExpiredText(raw);
           const result = { success: false, accountInvalid: validation || sessionExpired,
@@ -633,8 +674,14 @@ export class XianyuMtopClient {
         }
         if (isTokenExpired(retMessage)) {
           lastError = retMessage;
-          if (setCookies.length > 0) continue;
+          if (setCookies.length > 0 && tokenRetries < 2) { tokenRetries += 1; continue; }
           const result = { success: false, accountInvalid: true, errorCode: 'MTOP_TOKEN_EXPIRED', message: retMessage || 'mtop token expired', response: payload, cookieHeader };
+          await this.reportFailure({ adminId, accountId, api, recoveryRequest, credential, ...result });
+          return bindMtopCredential(result, credential);
+        }
+        if (isMtopRateLimited({ status: response.status, retMessage })) {
+          if (await noteRateLimit()) continue;
+          const result = { success: false, accountInvalid: false, errorCode: 'MTOP_RATE_LIMITED', message: retMessage || 'xianyu rate limited', response: payload, cookieHeader };
           await this.reportFailure({ adminId, accountId, api, recoveryRequest, credential, ...result });
           return bindMtopCredential(result, credential);
         }

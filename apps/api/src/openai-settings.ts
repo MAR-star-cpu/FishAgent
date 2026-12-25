@@ -1,5 +1,5 @@
 import { InvitedUserModelPolicy } from './invited-user-model-policy.js';
-import { decryptCredentialValue } from './credential-crypto.js';
+import { decryptCredentialValueWithLegacyFallback } from './credential-crypto.js';
 import type { CredentialRefRecord, ModelProviderRoutingMode, ModelProviderRoutingRecord, Store } from './domain.js';
 import { ServiceError } from './services.js';
 import type { ApiKeyCredentialService } from './credential-store.js';
@@ -79,6 +79,7 @@ export class OpenAISettingsService {
     private readonly audit: Audit,
     private readonly fetchImpl: typeof fetch = fetch,
     private readonly wireApi: ModelWireApi = DEFAULT_PI_WIRE_API,
+    private readonly legacyFallbackEnabled = true,
   ) { this.endpointPolicy = new InvitedUserModelPolicy(store); }
 
   private readonly endpointPolicy: InvitedUserModelPolicy;
@@ -180,7 +181,7 @@ export class OpenAISettingsService {
       if (!secret) continue;
       const view = toView(ref, this.wireApi);
       const restrictedEndpoints = await this.endpointPolicy.restricted(adminId, view);
-      rows.push({ ...view, restrictedEndpoints, apiKey: decryptCredentialValue(secret.secretCiphertext, this.encryptionKey) });
+      rows.push({ ...view, restrictedEndpoints, apiKey: decryptCredentialValueWithLegacyFallback(secret.secretCiphertext, this.encryptionKey, this.legacyFallbackEnabled) });
     }
     return rows.sort((left, right) => (left.role === 'primary' ? -1 : right.role === 'primary' ? 1 : 0));
   }
@@ -244,7 +245,7 @@ export class OpenAISettingsService {
     if (!secret) return undefined;
     const view = toView(ref, this.wireApi);
     const restrictedEndpoints = await this.endpointPolicy.restricted(adminId, view);
-    return { ...view, restrictedEndpoints, apiKey: decryptCredentialValue(secret.secretCiphertext, this.encryptionKey) };
+    return { ...view, restrictedEndpoints, apiKey: decryptCredentialValueWithLegacyFallback(secret.secretCiphertext, this.encryptionKey, this.legacyFallbackEnabled) };
   }
 
   private async resolveSecret(adminId: string, accountId: string, configId: string | undefined, provided: string | undefined): Promise<string> {
@@ -252,7 +253,7 @@ export class OpenAISettingsService {
     if (!configId) throw new ServiceError(422, 'VALIDATION_FAILED', 'apiKey is required');
     const secret = await this.store.getCredentialRefSecret(adminId, configId);
     if (!secret || secret.ref.accountId !== accountId || secret.ref.status === 'revoked') throw new ServiceError(404, 'NOT_FOUND', '模型配置不存在');
-    return decryptCredentialValue(secret.secretCiphertext, this.encryptionKey);
+    return decryptCredentialValueWithLegacyFallback(secret.secretCiphertext, this.encryptionKey, this.legacyFallbackEnabled);
   }
 
   private async fetchModels(input: { baseUrl: string; apiKey: string; timeoutMs: number; restrictedEndpoints?: boolean }): Promise<ProviderModel[]> {

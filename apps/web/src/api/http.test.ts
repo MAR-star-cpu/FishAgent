@@ -62,6 +62,19 @@ describe('http client CSRF recovery', () => {
 });
 
 
+describe('rate limit (429) messaging', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it('renders the Retry-After countdown instead of the generic failure text', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(
+      JSON.stringify({ success: false, message: 'too many requests', error: { code: 'RATE_LIMITED', details: { retryAfterSeconds: 45 } } }),
+      { status: 429, headers: { 'content-type': 'application/json', 'Retry-After': '45' } },
+    ));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = createHttpClient({ baseUrl: 'https://api.example.test' });
+    await expect(client.get('/api/v1/accounts')).rejects.toMatchObject({ status: 429, message: '操作太频繁，45 秒后重试' });
+  });
+});
+
 describe('session access rejection', () => {
   afterEach(() => vi.unstubAllGlobals());
   it('expires business auth failures and ignores login or upstream failures', async () => {

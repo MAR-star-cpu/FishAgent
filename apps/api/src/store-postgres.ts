@@ -2332,6 +2332,23 @@ export class PostgresStore implements Store {
       throw error;
     } finally { client.release(); }
   }
+  async updateCredentialRefCiphertext(input: { adminId: string; credentialId: string; expectedVersion: number; secretCiphertext: string }): Promise<CredentialRefRecord | undefined> {
+    const current = await this.getCredentialRef(input.adminId, input.credentialId);
+    if (!current) return undefined;
+    if (current.version !== input.expectedVersion) throw new Error('CREDENTIAL_VERSION_CONFLICT');
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const ref = await client.query(`update accounts.credential_refs set version=version+1,updated_at=now() where id=$1 and version=$2 returning *`, [input.credentialId, input.expectedVersion]);
+      if (!ref.rows[0]) throw new Error('CREDENTIAL_VERSION_CONFLICT');
+      await client.query(`update accounts.credential_values set ciphertext=$2,key_version=key_version+1,updated_at=now() where credential_ref_id=$1`, [input.credentialId, Buffer.from(input.secretCiphertext, 'utf8')]);
+      await client.query('commit');
+      return this.getCredentialRef(input.adminId, input.credentialId);
+    } catch (error) {
+      await client.query('rollback');
+      throw error;
+    } finally { client.release(); }
+  }
   async updateCredentialRefStatus(input: { adminId: string; credentialId: string; expectedVersion: number; status: CredentialRefStatus }): Promise<CredentialRefRecord | undefined> {
     const current = await this.getCredentialRef(input.adminId, input.credentialId);
     if (!current) return undefined;

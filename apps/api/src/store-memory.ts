@@ -1984,6 +1984,15 @@ export class MemoryStore implements Store {
     this.credentialRefSecrets.set(row.id, input.secretCiphertext);
     return { ...row, metadata: { ...row.metadata }, canReveal: false };
   }
+  async updateCredentialRefCiphertext(input: { adminId: string; credentialId: string; expectedVersion: number; secretCiphertext: string }): Promise<CredentialRefRecord | undefined> {
+    const row = this.credentialRefs.get(input.credentialId);
+    if (!row || !(await this.hasAccountScope(input.adminId, row.accountId))) return undefined;
+    if (row.version !== input.expectedVersion) throw new Error('CREDENTIAL_VERSION_CONFLICT');
+    row.version += 1;
+    row.updatedAt = new Date().toISOString();
+    this.credentialRefSecrets.set(row.id, input.secretCiphertext);
+    return { ...row, metadata: { ...row.metadata }, canReveal: false };
+  }
   async updateCredentialRefStatus(input: { adminId: string; credentialId: string; expectedVersion: number; status: CredentialRefStatus }): Promise<CredentialRefRecord | undefined> {
     const row = this.credentialRefs.get(input.credentialId);
     if (!row || !(await this.hasAccountScope(input.adminId, row.accountId))) return undefined;

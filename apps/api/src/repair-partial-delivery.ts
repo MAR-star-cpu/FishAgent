@@ -1,5 +1,5 @@
 import { PostgresStore } from './store-postgres.js';
-import { loadConfig } from './config.js';
+import { loadConfig, resolveImOwnerSecret } from './config.js';
 import { XianyuImOwnerClient } from './xianyu-im-owner-rpc.js';
 import { XianyuMtopClient } from './xianyu-mtop.js';
 import { XianyuProductAutomationExecutionAdapter } from './product-automation-xianyu.js';
@@ -11,7 +11,7 @@ async function main(): Promise<void> {
   if (!orderNo || !accountId || !process.env.DATABASE_URL) throw new Error('order-no, account-id and DATABASE_URL are required');
   const store = new PostgresStore(process.env.DATABASE_URL);
   const config = loadConfig();
-  const im = new XianyuImOwnerClient(process.env.XIANYU_IM_OWNER_URL?.trim() || `http://127.0.0.1:${config.port}`, config.credentialEncryptionKey);
+  const im = new XianyuImOwnerClient(process.env.XIANYU_IM_OWNER_URL?.trim() || `http://127.0.0.1:${config.port}`, resolveImOwnerSecret(config));
   try {
     const executionKey = `paid_auto_delivery:${accountId}:${orderNo}`;
     const reservation = await store.pool.query('select admin_id from coupons.coupon_reservations where account_id=$1 and execution_key=$2', [accountId, executionKey]);
