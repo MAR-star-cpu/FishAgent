@@ -110,18 +110,9 @@ export async function verificationTransportScenario(databaseUrl?: string, native
             const imageIndex = Math.min(frames.json.filter(message => message.type === 'frame').length, frames.binary.length) - 1;
             sampledImages.push(frames.binary[imageIndex].toString('base64'));
           }
-          if (action === 'up') paintedPositions = await originalPage.evaluate(async images => {
-            const positions: number[] = [];
-            for (const encoded of images) {
-              const image = new Image(); image.src = `data:image/jpeg;base64,${encoded}`; await image.decode();
-              const canvas = document.createElement('canvas'); canvas.width = image.width; canvas.height = image.height;
-              const context = canvas.getContext('2d')!; context.drawImage(image, 0, 0); const pixels = context.getImageData(0, 210, image.width, 1).data;
-              let position = -1;
-              for (let x = 60; x < 360; x++) if (pixels[x * 4] > 235 && pixels[x * 4 + 1] > 235 && pixels[x * 4 + 2] > 235) { position = x; break; }
-              positions.push(position);
-            }
-            return positions;
-          }, sampledImages);
+          // Re-read the latest streamed frame after any async DOM inspection so we never send a stale frameId.
+          frame = frames.json.filter(message => message.type === 'frame').at(-1);
+          sentFrameIds.add(frame.frameId);
         }
         const commandId = randomUUID();
         const progress = index === 0 ? 0 : nativeChallenge ? Math.min(1, index / moves) : 1;
@@ -134,6 +125,20 @@ export async function verificationTransportScenario(databaseUrl?: string, native
         if (!nativeChallenge) await acknowledgment;
       }
       await Promise.all(acknowledgments);
+      if (continuous && sampledImages.length > 0) {
+        paintedPositions = await originalPage.evaluate(async images => {
+          const positions: number[] = [];
+          for (const encoded of images) {
+            const image = new Image(); image.src = `data:image/jpeg;base64,${encoded}`; await image.decode();
+            const canvas = document.createElement('canvas'); canvas.width = image.width; canvas.height = image.height;
+            const context = canvas.getContext('2d')!; context.drawImage(image, 0, 0); const pixels = context.getImageData(0, 210, image.width, 1).data;
+            let position = -1;
+            for (let x = 60; x < 360; x++) if (pixels[x * 4] > 235 && pixels[x * 4 + 1] > 235 && pixels[x * 4 + 2] > 235) { position = x; break; }
+            positions.push(position);
+          }
+          return positions;
+        }, sampledImages);
+      }
       if (nativeChallenge) {
         if (continuous) {
           assert.ok(performance.now() - started >= 3_000); assert.ok(sentFrameIds.size >= 5, `fresh frames during continuous input: ${sentFrameIds.size}`);

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ModelProviderRuntimePool } from '../src/model-provider-runtime.js';
 import type { OpenAIResolvedConfig } from '../src/openai-settings.js';
-import { PiModelClientError, type ModelClient } from '../src/pi-runtime.js';
+import { PiModelClientError, type ModelClient, type ModelProbeResult } from '../src/pi-runtime.js';
+import type { ModelProviderCircuitEvent } from '../src/model-client.js';
 
 function config(role: 'primary' | 'backup', version: number): OpenAIResolvedConfig {
   return { id: `${role}-${version}`, accountId: 'account-1', role, provider: `${role}-provider`, alias: role, baseUrl: `https://${role}.example/v1`, model: `${role}-model`, wireApi: 'responses', timeoutMs: 1_000, status: 'active', version, apiKeyConfigured: true, apiKey: `${role}-secret`, canReveal: false };
@@ -82,4 +83,43 @@ test('runtime pool fences Redis state when account generation changes without cr
   assert.equal(second.getRuntimeSnapshot().configGeneration, 2);
   assert.equal(created, 2);
   await pool.close();
+});
+
+test('construction failure emits one role event, not periodic replays or healthy-role events', async () => {
+  const events: ModelProviderCircuitEvent[] = [];
+  const pool = new ModelProviderRuntimePool({
+    createClient: async item => { if (item.role === 'primary') throw new Error('synthetic construction failure'); return { complete: async () => ({ content: 'ok', model: 'test' }) }; },
+    onCircuitEvent: event => { events.push(event); },
+  });
+  try {
+    const input = { adminId: 'admin-1', accountId: 'account-1', configs: [config('primary', 1), config('backup', 1)], mode: 'auto' as const, routingVersion: 0 };
+    await pool.resolve(input);
+    await pool.resolve(input);
+    for (let i = 0; i < 3; i++) await pool.probeDue();
+    assert.deepEqual(events.map(event => [event.state.role, event.state.state, event.state.lastTransitionReason]), [['primary', 'OPEN', 'PROVIDER_CONSTRUCTION_FAILED']]);
+  } finally { await pool.close(); }
+});
+
+for (const fence of ['generation', 'deletion', 'close'] as const) test(`late probe events are fenced after ${fence}`, async () => {
+  const events: ModelProviderCircuitEvent[] = [];
+  let release!: (result: ModelProbeResult) => void;
+  const pending = new Promise<ModelProbeResult>(resolve => { release = resolve; });
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const pool = new ModelProviderRuntimePool({
+    createClient: async () => ({ complete: async () => ({ content: 'ok', model: 'test' }), safeProbe: async () => { entered(); return pending; } }),
+    onCircuitEvent: event => { events.push(event); },
+  });
+  try {
+    const input = { adminId: 'admin-1', accountId: 'account-1', configs: [config('primary', 1)], mode: 'auto' as const, routingVersion: 0 };
+    const service = await pool.resolve(input);
+    const probing = service.probeProvider('primary');
+    await started;
+    if (fence === 'generation') await pool.resolve({ ...input, configGeneration: 2 });
+    else if (fence === 'deletion') await pool.deleteAccount(input.accountId);
+    else await pool.close();
+    release({ ok: true, latencyMs: 1 });
+    await probing;
+    assert.deepEqual(events.map(event => event.state.state), ['HALF_OPEN']);
+  } finally { release({ ok: true, latencyMs: 1 }); await pool.close(); }
 });

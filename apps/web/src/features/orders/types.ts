@@ -13,6 +13,7 @@ export interface OrderVM {
   buyerAvatarUrl?: string;
   itemId: string;
   itemTitle: string;
+  skuSpec?: string;
   itemImageUrl?: string;
   amountMinor: number;
   paymentStatus: PaymentStatus;
@@ -23,6 +24,7 @@ export interface OrderVM {
   createdAt: string;
   updatedAt?: string;
   deliveryFailReason?: string;
+  reviewedAt?: string;
   conversationId?: string;
   productId?: string;
   configVersion: number;
@@ -68,5 +70,17 @@ export interface OrderDetailState {
   orderNo?: string;
   data: OrderVM | null;
   error: OrdersLoadError | null;
+}
+
+export type OrderAutoDeliveryRetryOutcome = 'succeeded' | 'already_delivered' | 'blocked' | 'failed';
+
+export interface OrderAutoDeliveryRetryResult {
+  orderNo: string;
+  outcome: OrderAutoDeliveryRetryOutcome;
+  status: string;
+  reason?: string;
+  message: string;
+  executionKey?: string;
+  order?: OrderVM;
 }
 

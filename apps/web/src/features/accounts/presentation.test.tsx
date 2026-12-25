@@ -23,4 +23,10 @@ describe('account presentation', () => {
     expect(html).toContain('未选择账号'); expect(html).toContain('在列表中点击');
     expect(html).not.toContain('账号正常');
   });
+  it('distinguishes manual verification guidance when remote verification is disabled', async () => {
+    const account = { ...(await createMockAccountsApi().list()).items[0], status: 'verification_required' as const };
+    expect(accountStatusDescription(account, { verificationAvailability: 'disabled' })).toBe('未开启网页内远程验证，请在浏览器验证后通过 Cookie 登录更新凭证。');
+    expect(accountStatusDescription(account, { verificationAvailability: 'enabled' })).toBe('请完成安全验证，随后将复查账号状态。');
+    expect(accountStatusDescription(account, { verificationAvailability: 'unavailable' })).toBe('请完成安全验证，随后将复查账号状态。');
+  });
 });

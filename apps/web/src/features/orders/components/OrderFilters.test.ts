@@ -18,7 +18,8 @@ describe('OrderFilters', () => {
     expect(html).toContain('>待付款</option>');
     expect(html).toContain('>待发货</option>');
     expect(html).toContain('>待收货</option>');
-    expect(html).toContain('>待评价</option>');
+    expect(html).toContain('>已完成</option>');
+    expect(html).toContain('>发货失败</option>');
     expect(html).toContain('>退款中</option>');
     expect(html).not.toContain('支付状态');
     expect(html).not.toContain('发货状态');

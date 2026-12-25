@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ProductCouponVM, ProductVM } from '../../products/types';
 import { InputField } from '../../../shared/ui/InputField';
+import { Switch } from '../../../shared/ui/Switch';
 import { TextAreaField } from '../../../shared/ui/TextAreaField';
+import { useEscapeDismiss } from '../../../shared/ui/useEscapeDismiss';
 import { CouponPickerDialog } from './CouponPickerDialog';
 import type { AutomationCoupon, AutomationRuleKey, ProductAutomationConfig, ProductAutomationUpdate } from '../types';
 import { firstAutomationErrorTab, validateAutomationFields, type AutomationFieldErrors, type AutomationRuleErrors } from '../validation';
@@ -36,6 +38,10 @@ export function AutomationDrawer({ open, product, accountLabel = '当前账号',
   const [fieldErrors, setFieldErrors] = useState<AutomationFieldErrors>({});
   const panelRef = useRef<HTMLElement>(null);
   const focusErrorRequested = useRef(false);
+  useEscapeDismiss(open && Boolean(product), () => {
+    if (couponTarget) setCouponTarget(null);
+    else if (savePhase !== 'saving') onClose(draft);
+  });
 
   useEffect(() => {
     if (open) {
@@ -157,7 +163,7 @@ function RulePanel({ tab, rule, errors, selectedCoupons, onToggle, onCouponChoos
           <h3>{title}</h3>
           <p>{isCouponRule ? `这里只负责选择${tab === 'gift' ? '赠品' : '发货'}卡券，卡券细节统一在卡券管理中维护。` : tab === 'review' ? '只对已系统发货、未评价且存在会话的订单生效。' : '监听等待买家付款事件，修改价格后可发送提醒文本。'}</p>
         </div>
-        <button className={`automation-switch${rule.enabled ? ' on' : ''}`} type="button" aria-label={`${title}${rule.enabled ? '已启用' : '未启用'}`} aria-pressed={rule.enabled} onClick={() => onToggle(!rule.enabled)}><span /></button>
+        <Switch aria-label={`${title}${rule.enabled ? '已启用' : '未启用'}`} checked={rule.enabled} onCheckedChange={onToggle} />
       </div>
 
       {isCouponRule && <div className="automation-config-card">
@@ -178,7 +184,7 @@ function RulePanel({ tab, rule, errors, selectedCoupons, onToggle, onCouponChoos
         {errors.couponIds && <span className="ui-field-error" id={`automation-${tab}-coupon-error`}>{errors.couponIds}</span>}
         {tab === 'delivery' && <div className="automation-sub-option">
           <div><strong>自动确认发货</strong><small>发卡成功后执行</small></div>
-          <button className={`automation-switch${rule.autoConfirm ? ' on' : ''}`} type="button" data-testid="auto-confirm-delivery" aria-label={`自动确认发货${rule.autoConfirm ? '已开启' : '已关闭'}`} aria-pressed={Boolean(rule.autoConfirm)} onClick={() => onChange({ autoConfirm: !rule.autoConfirm })}><span /></button>
+          <Switch data-testid="auto-confirm-delivery" aria-label={`自动确认发货${rule.autoConfirm ? '已开启' : '已关闭'}`} checked={Boolean(rule.autoConfirm)} onCheckedChange={(autoConfirm) => onChange({ autoConfirm })} />
         </div>}
       </div>}
 

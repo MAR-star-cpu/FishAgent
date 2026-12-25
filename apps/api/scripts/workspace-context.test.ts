@@ -244,7 +244,7 @@ test('Plan Mode revises the remaining steps when the current tool cannot complet
   assert.equal(revised?.steps[1]?.tool, 'workspace_read');
 });
 
-test('Plan Mode caps replanned steps at the eight-step plan limit', async () => {
+test('Plan Mode caps replanned steps when maxSteps option is configured', async () => {
   const plan = createWorkspaceExecutionPlan({ instruction: '执行完整任务', steps: [
     step('workspace_read', '已完成读取'),
     step('workspace_product_search', '当前搜索'),
@@ -254,7 +254,7 @@ test('Plan Mode caps replanned steps at the eight-step plan limit', async () => 
     step('workspace_read', '原计划步骤 6'),
     step('workspace_read', '原计划步骤 7'),
     step('workspace_read', '原计划步骤 8'),
-  ], toolMetadata: { workspace_read: allWorkspaceToolPlanMetadata('workspace_read')!, workspace_product_search: allWorkspaceToolPlanMetadata('workspace_product_search')! } })!;
+  ], toolMetadata: { workspace_read: allWorkspaceToolPlanMetadata('workspace_read')!, workspace_product_search: allWorkspaceToolPlanMetadata('workspace_product_search')! }, maxSteps: 8 })!;
   const afterCompleted = applyWorkspacePlanResult(plan, { toolName: 'workspace_read', succeeded: true, evidence: '读取完成' });
   const revised = await reviseWorkspaceExecutionPlanFromModel(afterCompleted, {
     toolName: 'workspace_product_search',
@@ -267,7 +267,7 @@ test('Plan Mode caps replanned steps at the eight-step plan limit', async () => 
     async complete() {
       return { content: JSON.stringify({ steps: Array.from({ length: 8 }, (_, index) => ({ tool: 'workspace_read', variant: 'default', contractVersion: 1, goal: `替代步骤 ${index + 1}` })) }), model: 'replan-model' };
     },
-  });
+  }, undefined, { maxSteps: 8 });
   assert.ok(revised);
   assert.equal(revised.steps.length, 8);
   assert.equal(revised.steps.filter((step) => step.status === 'succeeded').length, 1);

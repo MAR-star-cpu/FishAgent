@@ -15,6 +15,15 @@
 .messages-filter-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .messages-filter-tabs button { border: 0; border-radius: 8px; padding: 8px 6px; background: transparent; color: #64748b; font-size: 12px; cursor: pointer; }
 .messages-filter-tabs button.active { background: #eff6ff; color: #1d4ed8; font-weight: 700; }
+.messages-role-filter-tabs { display: grid; grid-template-columns: minmax(48px, .72fr) minmax(68px, 1fr) minmax(68px, 1fr) minmax(56px, .85fr); gap: 3px; padding: 3px; border: 1px solid var(--border, #e2e8f0); border-radius: 8px; background: var(--bg, #f8fafc); }
+.messages-role-filter-tabs button { display: inline-flex; align-items: center; justify-content: center; height: 32px; min-height: 32px; padding: 0 6px; border: 0; border-radius: 6px; background: transparent; color: var(--sub, #64748b); font-size: var(--font-size-meta, 12px); font-weight: 600; line-height: 1; cursor: pointer; white-space: nowrap; transition: background-color .15s ease, color .15s ease, box-shadow .15s ease; }
+.messages-role-filter-tabs button:hover:not(.active) { background: rgba(255, 255, 255, .65); color: var(--text, #0f172a); }
+.messages-role-filter-tabs button.active { background: #fff; color: var(--link, #1d4ed8); font-weight: 700; box-shadow: 0 1px 2px rgba(15, 23, 42, .08); }
+.messages-conversation-title-row, .messages-main-title-row { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.messages-role-badge { flex: 0 0 auto; display: inline-flex; align-items: center; height: 20px; min-height: 20px; padding: 0 7px; border-radius: 4px; font-size: var(--font-size-meta, 12px); font-weight: 600; line-height: 1; white-space: nowrap; }
+.messages-role-badge.seller { background: var(--success-bg, #EAF4EF); color: var(--success, #2E7D5B); }
+.messages-role-badge.buyer { background: var(--warn-bg, #FEF3E2); color: var(--warn, #B7791F); }
+.messages-role-badge.unknown { background: var(--bg, #F6F7F9); color: var(--muted, #475569); border: 1px solid var(--border, #E5E7EB); }
 .messages-conversation-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; }
 .messages-conversation-list { display: flex; flex-direction: column; }
 .messages-conversation-row { display: flex; align-items: stretch; border-bottom: 1px solid #eef1f5; }
@@ -221,6 +230,57 @@
 .messages-filter-tabs button.active {
   background: var(--soft-blue-bg);
   color: var(--link);
+}
+
+.messages-role-filter-tabs {
+  gap: 3px;
+  padding: 3px;
+  border-color: var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+body .app-viewport .messages-role-filter-tabs button {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 6px;
+  border-radius: 6px;
+  color: var(--sub);
+  font-size: var(--font-size-meta, 12px);
+  line-height: 1;
+}
+
+body .app-viewport .messages-role-filter-tabs button.active {
+  background: #fff;
+  color: var(--link);
+  font-weight: 700;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .08);
+}
+
+body .app-viewport .messages-role-badge {
+  height: 20px;
+  min-height: 20px;
+  padding: 0 7px;
+  border-radius: 4px;
+  font-size: var(--font-size-meta, 12px);
+  font-weight: 600;
+  line-height: 1;
+}
+
+body .app-viewport .messages-role-badge.seller {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+body .app-viewport .messages-role-badge.buyer {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+body .app-viewport .messages-role-badge.unknown {
+  background: var(--bg);
+  color: var(--muted);
+  border: 1px solid var(--border);
 }
 
 .messages-conversation-list .messages-conversation-select {

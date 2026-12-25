@@ -1,0 +1,65 @@
+name: PR Checks
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, test, and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Ensure Google Chrome is available for browser tests
+        run: |
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            ./node_modules/.bin/patchright install chrome
+          fi
+          google-chrome --version
+
+      - name: Check whitespace and patch hygiene
+        if: github.event_name == 'pull_request'
+        run: git diff --check "origin/${{ github.base_ref }}...HEAD"
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Enforce Workspace zero-hardcoding and Plan I/O guardrails
+        run: |
+          npm run test:workspace-no-hardcoding
+          npm run test:workspace-plan-io
+
+      - name: Run unit and smoke tests
+        run: npm test
+
+      - name: Run lifecycle and compose config tests
+        run: |
+          npm run test:dev-lifecycle
+          npm run test:dev-compose
+          npm run test:docker-dependencies
+
+      - name: Build API and Web
+        run: npm run build

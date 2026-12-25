@@ -38,6 +38,7 @@ test('R1: a cancelled claim must not disclose its signed URL after asynchronous 
   const dtoWait = new Promise<void>(r => { release = r; });
   const dtoEntered = new Promise<void>(r => { entered = r; });
   const runtime = { coordinator: f.coordinator, config: { xianyuVerificationNativeEnabled: true },
+    store: { getAccountProxy: async () => undefined },
     auth: { validateCsrf: async () => {}, accessFromSession: async () => ({ id: 'auth' }) },
     dto: async (row: VerificationSession) => { entered(); await dtoWait; return row; },
   } as unknown as VerificationRuntime;

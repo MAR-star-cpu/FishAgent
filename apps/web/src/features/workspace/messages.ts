@@ -171,7 +171,14 @@ export function buildWorkspaceMessages(run: WorkspaceRunVM, events: WorkspaceRun
     .filter((event) => event.eventType === 'assistant.delta' && typeof event.payload.contentDelta === 'string' && event.payload.contentDelta.trim())
     .map((event) => typeof event.payload.streamId === 'string' ? event.payload.streamId : ''));
   let finalAnswerRendered = false;
-  const hasPersistedFinalAnswer = events.some((event) => event.eventType !== 'assistant.delta' && messageType(event) === 'final_answer');
+  const normalizeForDedupe = (value: string) => value.replace(/\s+/g, '');
+  const persistedFinalAnswerContents = new Set(
+    events
+      .filter((event) => event.eventType !== 'assistant.delta' && messageType(event) === 'final_answer' && typeof event.payload.content === 'string')
+      .map((event) => normalizeForDedupe(String(event.payload.content)))
+      .filter(Boolean),
+  );
+  const hasPersistedFinalAnswer = persistedFinalAnswerContents.size > 0 || events.some((event) => event.eventType !== 'assistant.delta' && messageType(event) === 'final_answer');
   const toolStreams = new Set(events.filter((event) => event.eventType.startsWith('tool.call.')).map((event) => event.payload.streamId).filter((value): value is string => typeof value === 'string'));
   const toolBackedStreams = new Set([
     ...toolStreams,
@@ -210,6 +217,8 @@ export function buildWorkspaceMessages(run: WorkspaceRunVM, events: WorkspaceRun
     if (messageKind === 'reasoning_summary' && finalAnswerRendered) return;
     const summary = typeof event.payload.summary === 'string' ? event.payload.summary : undefined;
     const content = typeof event.payload.content === 'string' ? event.payload.content : eventSummary(event);
+    // Suppress streaming draft assistant text that duplicates the persisted final answer (ignoring newline/whitespace differences).
+    if (event.eventType === 'assistant.delta' && hasPersistedFinalAnswer && persistedFinalAnswerContents.has(normalizeForDedupe(content))) return;
     const skillProgressStream = typeof event.payload.streamId === 'string' ? event.payload.streamId : '';
     const isSkillProgressEvent = event.eventType === 'workspace.skill.progress';
     const skillProgressContent = isSkillProgressEvent && !narratedStreams.has(skillProgressStream)

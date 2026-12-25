@@ -1,3 +1,4 @@
+import type { PageKey } from '../../../app/navigation';
 import { AccountContextState } from '../../../app/AccountContextState';
 import { useEffect, useMemo, useState } from 'react';
 import { useAccountContext } from '../../../app/account-context';
@@ -12,7 +13,7 @@ import { OrderTable } from './OrderTable';
 import { Toast } from '../../../shared/ui/Toast';
 import './orders.css';
 
-export function OrdersPage({ api: providedApi }: { api?: OrdersApi }) {
+export function OrdersPage({ api: providedApi, onNavigate }: { api?: OrdersApi; onNavigate?: (page: PageKey, search?: string) => void }) {
   const api = useMemo(() => resolveRuntimeApi(providedApi, createMockOrdersApi, 'ORDERS_API_NOT_PROVIDED'), [providedApi]);
   const { currentAccountId, currentAccount, accountsLoading, accountsError, refreshAccounts } = useAccountContext();
   const scopedAccountId = currentAccountId ?? '__no_active_account__';
@@ -35,15 +36,21 @@ export function OrdersPage({ api: providedApi }: { api?: OrdersApi }) {
     const timeout = window.setTimeout(() => setSyncToast(null), 5000);
     return () => window.clearTimeout(timeout);
   }, [controller.syncError]);
+  useEffect(() => {
+    if (!controller.actionNotice) return;
+    const timeout = window.setTimeout(() => controller.clearActionNotice(), 5000);
+    return () => window.clearTimeout(timeout);
+  }, [controller.actionNotice, controller.clearActionNotice]);
   if (accountsLoading || contextLoadFailure || contextMissing) return <AccountContextState />;
 
   return <section className="page-stack orders-domain" data-orders-domain>
     <article className="card panel orders-panel">
       <OrderSyncToolbar currentAccount={currentAccount} contextLoading={accountsLoading} contextMissing={contextMissing} loading={controller.state.phase === 'loading'} syncing={controller.syncing} filters={controller.filters} contextError={accountsError && !contextLoadFailure ? '账号上下文加载失败' : undefined} onFilterChange={(patch) => setFilters((previous) => ({ ...previous, ...patch }))} onRefresh={() => void controller.reload()} onSync={() => void controller.refreshFromXianyu()} />
-      {controller.state.phase === 'success' && pageData && <OrderTable orders={orders} page={pageData.page} totalPages={pageData.totalPages} total={pageData.total} onPageChange={(page) => setFilters((previous) => ({ ...previous, page }))} onOpen={controller.openOrder} />}
-      <OrderStateView phase={statePhase} error={stateError} onRetry={retry} accountSelectionRequired={contextMissing} onChooseAccount={() => { window.history.pushState({}, '', '/accounts'); window.dispatchEvent(new PopStateEvent('popstate')); }} />
+      {controller.state.phase === 'success' && pageData && <OrderTable orders={orders} page={pageData.page} totalPages={pageData.totalPages} total={pageData.total} onPageChange={(page) => setFilters((previous) => ({ ...previous, page }))} onOpen={controller.openOrder} retryingOrderNos={controller.retryingOrderNos} onRetryDelivery={(order) => void controller.retryAutoDelivery(order.orderNo, order.accountId)} />}
+      <OrderStateView phase={statePhase} error={stateError} onRetry={retry} accountSelectionRequired={contextMissing} onChooseAccount={() => { if (onNavigate) onNavigate('accounts'); else { window.history.pushState({}, '', '/accounts'); window.dispatchEvent(new PopStateEvent('popstate')); } }} />
     </article>
-    <OrderDetailDrawer order={controller.detail.data} phase={controller.detail.phase} error={controller.detail.error} onClose={controller.closeOrder} onRetry={() => controller.detail.orderNo && void controller.openOrder(controller.detail.orderNo)} />
-    {syncToast && <Toast message={syncToast} tone="error" onDismiss={() => setSyncToast(null)} />}
+    <OrderDetailDrawer order={controller.detail.data} phase={controller.detail.phase} error={controller.detail.error} onClose={controller.closeOrder} onRetry={() => controller.detail.orderNo && void controller.openOrder(controller.detail.orderNo)} onOpenConversation={(conversationId) => { const search = `?conversationId=${encodeURIComponent(conversationId)}`; if (onNavigate) onNavigate('messages', search); else { window.history.pushState({}, '', `/messages${search}`); window.dispatchEvent(new PopStateEvent('popstate')); } }} />
+    {controller.actionNotice && <Toast message={controller.actionNotice.message} tone={controller.actionNotice.tone} onDismiss={controller.clearActionNotice} />}
+    {!controller.actionNotice && syncToast && <Toast message={syncToast} tone="error" onDismiss={() => setSyncToast(null)} />}
   </section>;
 }

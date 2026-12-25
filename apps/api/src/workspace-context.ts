@@ -17,7 +17,6 @@ import {
   type WorkspaceToolPlanMetadata,
 } from './workspace-plan-contract.js';
 
-const MAX_WORKSPACE_PLAN_STEPS = 8;
 const MAX_COMPRESSIBLE_CONTEXT_CHARS = 24_000;
 const MAX_SUMMARY_CHARS = 2_400;
 const MIN_MODEL_COMPACTION_REDUCTION = 0.2;
@@ -89,11 +88,12 @@ export function createWorkspacePlanMessage(plan: WorkspaceExecutionPlan, cachedE
   const factLines = plan.facts && Object.keys(plan.facts).length
     ? `\n已确认事实：${Object.entries(plan.facts).map(([key, value]) => `${key}=${Array.isArray(value) ? value.join(',') : String(value)}`).join('；')}`
     : '';
-  return `${PLAN_MESSAGE_MARKER}\nPlan Mode 状态：${plan.status}；修订：${plan.revision}\n原始目标：${plan.goal}\n按顺序执行以下步骤；当前步骤完成前不要跳到后续步骤。\n${lines.join('\n') || '暂无步骤'}${factLines}${cacheLines}`;
+  return `${PLAN_MESSAGE_MARKER}\nPlan Mode 状态：${plan.status}；修订：${plan.revision}\n原始目标：${plan.goal}\n按顺序执行以下步骤；当前步骤完成前不要跳到后续步骤（本轮仅开放当前步骤对应工具，完成后自动开放后续步骤工具，请勿误判后续工具不可用）。\n${lines.join('\n') || '暂无步骤'}${factLines}${cacheLines}`;
 }
 
-export function createWorkspaceExecutionPlan(input: { instruction: string; steps: WorkspacePlanStepLike[]; policy?: WorkspacePlanPolicy; toolMetadata?: Record<string, WorkspaceToolPlanMetadata> }): WorkspaceExecutionPlan | undefined {
-  if (!input.steps.length || input.steps.length > MAX_WORKSPACE_PLAN_STEPS) return undefined;
+export function createWorkspaceExecutionPlan(input: { instruction: string; steps: WorkspacePlanStepLike[]; policy?: WorkspacePlanPolicy; toolMetadata?: Record<string, WorkspaceToolPlanMetadata>; maxSteps?: number }): WorkspaceExecutionPlan | undefined {
+  if (!input.steps.length) return undefined;
+  if (input.maxSteps !== undefined && input.maxSteps > 0 && input.steps.length > input.maxSteps) return undefined;
   const steps = input.steps.flatMap((step, index) => {
     const metadata = input.toolMetadata?.[step.tool];
     if (!metadata) return [];
@@ -324,26 +324,30 @@ export async function planWorkspaceToolUse(instruction: string, tools: ModelTool
   return plan ? plan.steps.map((step, index) => `${index + 1}. ${step.tool}：${step.goal}`).join('\n') : undefined;
 }
 
-export async function createWorkspaceExecutionPlanFromModel(instruction: string, tools: ModelToolDefinition[], model: ModelClient, signal?: AbortSignal, options: { planPolicy?: WorkspacePlanPolicy } = {}): Promise<WorkspaceExecutionPlan | undefined> {
+export async function createWorkspaceExecutionPlanFromModel(instruction: string, tools: ModelToolDefinition[], model: ModelClient, signal?: AbortSignal, options: { planPolicy?: WorkspacePlanPolicy; maxSteps?: number; plannerTimeoutMs?: number; history?: ModelMessage[] } = {}): Promise<WorkspaceExecutionPlan | undefined> {
   const available = tools.flatMap((tool) => tool.type === 'function' ? [tool.function.name] : []);
   if (!available.length) return undefined;
   const toolMetadata = Object.fromEntries(tools.flatMap((tool) => tool.type === 'function' && tool.function.plan ? [[tool.function.name, tool.function.plan]] : []));
   const selected = options.planPolicy?.selectPlan?.(instruction, available);
-  if (selected?.length) return createWorkspaceExecutionPlan({ instruction, steps: selected, policy: options.planPolicy, toolMetadata });
+  if (selected?.length) return createWorkspaceExecutionPlan({ instruction, steps: selected, policy: options.planPolicy, toolMetadata, maxSteps: options.maxSteps });
+  const plannerCatalog = buildPlannerToolCatalog(tools);
+  const sessionContext = formatPlannerHistoryContext(options.history);
   try {
-    const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(5_000)]) : AbortSignal.timeout(5_000);
+    const requestSignal = options.plannerTimeoutMs && options.plannerTimeoutMs > 0
+      ? (signal ? AbortSignal.any([signal, AbortSignal.timeout(options.plannerTimeoutMs)]) : AbortSignal.timeout(options.plannerTimeoutMs))
+      : signal;
     const result = await model.complete({
       messages: [
-        { role: 'system', content: '为工作区任务制定最短工具执行顺序，仅输出符合给定 JSON Schema 的 JSON。每步必须包含 tool、variant、contractVersion、goal；variant 必须来自工具内部 Plan metadata。先复用已有结果；写入必须准备确认；不要执行工具。若不需要工具，输出 {"steps":[]}。' },
-        { role: 'user', content: `任务：${instruction.slice(0, 1_200)}\n可用工具与 Plan metadata：${JSON.stringify(toolMetadata).slice(0, 12_000)}` },
+        { role: 'system', content: '为工作区任务制定最短工具执行顺序，仅输出符合给定 JSON Schema 的 JSON。每步必须包含 tool、variant、contractVersion、goal；variant 必须来自工具内部 Plan metadata，goal 保持简短（不超过 36 字）。结合会话历史上下文理解指代对象，先复用已有结果；严格遵循各工具变体的 confirmationPolicy（仅 confirmationPolicy 为 required 的工具变体需要确认，confirmationPolicy 为 none 的工具直接编排，禁止为不支持的操作额外插入其他写准备步骤）；不要执行工具。若不需要工具，输出 {"steps":[]}。' },
+        { role: 'user', content: `${sessionContext ? `会话历史上下文：\n${sessionContext}\n\n` : ''}当前任务：${instruction}\n可用工具与 Plan 变体清单：${JSON.stringify(plannerCatalog)}` },
       ],
       toolChoice: 'none',
       signal: requestSignal,
     });
-    const normalized = normalizeWorkspacePlanSteps(parsePlanPayload(result.content), available);
+    const normalized = normalizeWorkspacePlanSteps(parsePlanPayload(result.content), available, options.maxSteps);
     if (!normalized) return undefined;
     if (normalized.length === 0) return undefined;
-    return createWorkspaceExecutionPlan({ instruction, steps: normalized, policy: options.planPolicy, toolMetadata });
+    return createWorkspaceExecutionPlan({ instruction, steps: normalized, policy: options.planPolicy, toolMetadata, maxSteps: options.maxSteps });
   } catch { return undefined; }
 }
 
@@ -354,33 +358,39 @@ export async function reviseWorkspaceExecutionPlanFromModel(
   tools: ModelToolDefinition[],
   model: ModelClient,
   signal?: AbortSignal,
-  options: { planPolicy?: WorkspacePlanPolicy } = {},
+  options: { planPolicy?: WorkspacePlanPolicy; maxSteps?: number; maxReplans?: number; plannerTimeoutMs?: number } = {},
 ): Promise<WorkspaceExecutionPlan | undefined> {
-  if ((plan.replanCount ?? 0) >= 2) return undefined;
+  if (options.maxReplans !== undefined && options.maxReplans > 0 && (plan.replanCount ?? 0) >= options.maxReplans) return undefined;
   const available = tools.flatMap((tool) => tool.type === 'function' ? [tool.function.name] : []);
   if (!available.length) return undefined;
   const toolMetadata = Object.fromEntries(tools.flatMap((tool) => tool.type === 'function' && tool.function.plan ? [[tool.function.name, tool.function.plan]] : []));
   const current = plan.currentStepId ? plan.steps.find((step) => step.id === plan.currentStepId) : plan.steps.find((step) => step.status === 'pending' || step.status === 'running');
   const completed = plan.steps.filter((step) => step.status === 'succeeded').map((step) => `${step.tool}：${step.goal}`).join('\n') || '无';
   const remaining = plan.steps.filter((step) => step.status === 'pending' && step.id !== current?.id).map((step) => `${step.tool}：${step.goal}`).join('\n') || '无';
+  const plannerCatalog = buildPlannerToolCatalog(tools);
   try {
-    const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(5_000)]) : AbortSignal.timeout(5_000);
+    const requestSignal = options.plannerTimeoutMs && options.plannerTimeoutMs > 0
+      ? (signal ? AbortSignal.any([signal, AbortSignal.timeout(options.plannerTimeoutMs)]) : AbortSignal.timeout(options.plannerTimeoutMs))
+      : signal;
     const result = await model.complete({
       messages: [
-        { role: 'system', content: '当前执行计划无法按原顺序完成。请根据失败证据重新规划剩余工作，仅输出符合相同 JSON Schema 的 JSON；每步必须包含 tool、variant、contractVersion、goal。不要重复失败工具作为第一步，不要重复已完成步骤；若没有可行替代方案，输出 {"steps":[]}。' },
-        { role: 'user', content: `原始目标：${plan.goal}\n已完成步骤：\n${completed}\n当前失败步骤：${current?.tool ?? failure.toolName}：${current?.goal ?? '未标记'}\n失败证据：${failure.code}；${failure.summary}\n原计划剩余步骤：\n${remaining}\n可用工具与 Plan metadata：${JSON.stringify(toolMetadata).slice(0, 12_000)}` },
+        { role: 'system', content: '当前执行计划无法按原顺序完成。请根据失败证据重新规划剩余工作，仅输出符合相同 JSON Schema 的 JSON；每步必须包含 tool、variant、contractVersion、goal（简短不超过 36 字）。不要重复已完成步骤；若没有可行替代方案，输出 {"steps":[]}。' },
+        { role: 'user', content: `原始目标：${plan.goal}\n已完成步骤：\n${completed}\n当前失败步骤：${current?.tool ?? failure.toolName}：${current?.goal ?? '未标记'}\n失败证据：${failure.code}；${failure.summary}\n原计划剩余步骤：\n${remaining}\n可用工具与 Plan 变体清单：${JSON.stringify(plannerCatalog)}` },
       ],
       toolChoice: 'none',
       signal: requestSignal,
     });
-    const normalized = normalizeWorkspacePlanSteps(parsePlanPayload(result.content), available);
-    if (!normalized?.length || normalized[0]?.tool === failure.toolName) return undefined;
+    const normalized = normalizeWorkspacePlanSteps(parsePlanPayload(result.content), available, options.maxSteps);
+    if (!normalized?.length) return undefined;
+    if (failure.code !== 'PLAN_ARGUMENT_INVALID' && normalized[0]?.tool === failure.toolName) return undefined;
     const nextRevision = plan.revision + 1;
     const preserved = plan.steps.filter((step) => step.status === 'succeeded').map((step) => ({ ...step }));
     const blocked = current
       ? [{ ...current, status: 'blocked' as const, attempts: current.attempts + 1, evidence: failure.summary.slice(0, 350) }]
       : [];
-    const capacity = MAX_WORKSPACE_PLAN_STEPS - preserved.length - blocked.length;
+    const capacity = options.maxSteps && options.maxSteps > 0
+      ? options.maxSteps - preserved.length - blocked.length
+      : normalized.length;
     if (capacity <= 0) return undefined;
     const validatedReplacements = normalized.slice(0, capacity).flatMap((step) => {
       const toolPlan = toolMetadata[step.tool];
@@ -420,9 +430,51 @@ export async function reviseWorkspaceExecutionPlanFromModel(
   }
 }
 
-function normalizeWorkspacePlanSteps(parsed: unknown, available: string[]): WorkspacePlanStepLike[] | undefined {
+function formatPlannerHistoryContext(history: ModelMessage[] | undefined): string {
+  if (!history?.length) return '';
+  return history
+    .filter((m) => m.role === 'user' || m.role === 'assistant')
+    .slice(-16)
+    .map((m) => `${m.role === 'user' ? '用户' : '助手'}：${textContent(m.content).slice(0, 800)}`)
+    .join('\n');
+}
+
+function buildPlannerToolCatalog(tools: ModelToolDefinition[]): Array<Record<string, unknown>> {
+  return tools.flatMap((tool) => {
+    if (tool.type !== 'function' || !tool.function.plan) return [];
+    const plan = tool.function.plan;
+    const variants: Record<string, { sideEffect: string; confirmationPolicy: string; inputFacts?: string[]; producesFacts?: string[] }> = {};
+    if (plan.discriminator) {
+      for (const [variantName, variant] of Object.entries(plan.discriminator.variants)) {
+        variants[variantName] = {
+          sideEffect: variant.sideEffect,
+          confirmationPolicy: variant.confirmationPolicy,
+          ...(variant.inputFacts.length ? { inputFacts: variant.inputFacts } : {}),
+          ...(variant.outputFacts.length ? { producesFacts: variant.outputFacts.map((f) => f.key) } : {}),
+        };
+      }
+    }
+    if (plan.default) {
+      variants.default = {
+        sideEffect: plan.default.sideEffect,
+        confirmationPolicy: plan.default.confirmationPolicy,
+        ...(plan.default.inputFacts.length ? { inputFacts: plan.default.inputFacts } : {}),
+        ...(plan.default.outputFacts.length ? { producesFacts: plan.default.outputFacts.map((f) => f.key) } : {}),
+      };
+    }
+    return [{
+      tool: tool.function.name,
+      contractVersion: plan.contractVersion,
+      description: tool.function.description.slice(0, 160),
+      variants,
+    }];
+  });
+}
+
+function normalizeWorkspacePlanSteps(parsed: unknown, available: string[], maxSteps?: number): WorkspacePlanStepLike[] | undefined {
   const steps = asRecord(parsed)?.steps;
-  if (!Array.isArray(steps) || steps.length > MAX_WORKSPACE_PLAN_STEPS) return undefined;
+  if (!Array.isArray(steps)) return undefined;
+  if (maxSteps !== undefined && maxSteps > 0 && steps.length > maxSteps) return undefined;
   if (steps.length === 0) return [];
   const normalized: WorkspacePlanStepLike[] = [];
   for (const step of steps) {
@@ -500,7 +552,10 @@ export function buildWorkspaceCheckpoint(events: RunEventRecord[]): string | und
       facts.set(`failed:${tool}`, `${tool} 上次失败：${String(result?.code ?? 'TOOL_FAILED')}；${String(result?.message ?? payload.summary ?? '').slice(0, 220)}。需要修正参数或改用合适工具。`);
     }
     if (event.eventType === 'workspace.coupon.created' && payload.status === 'succeeded') {
-      facts.set('confirmed:coupon_create', `已确认并创建卡券：batchId=${String(payload.batchId ?? '')}，label=${String(payload.label ?? '')}。不要再次创建该卡券。`);
+      const configuredNote = payload.configured === true
+        ? (typeof payload.textContentLength === 'number' && payload.textContentLength > 0 ? `，正文已完整写入（${payload.textContentLength} 字，已脱敏），无需再次更新` : '，内容已配置完成')
+        : '';
+      facts.set('confirmed:coupon_create', `已确认并创建卡券：batchId=${String(payload.batchId ?? '')}，label=${String(payload.label ?? '')}${configuredNote}。不要再次创建该卡券。`);
     }
     if (event.eventType === 'workspace.command.completed' && payload.status === 'succeeded') {
       const action = String(payload.action ?? 'write');
@@ -518,11 +573,11 @@ export function buildWorkspaceCheckpoint(events: RunEventRecord[]): string | und
   return `已持久化的任务节点和真实结果（优先复用，缺失信息才重新查询）：\n${selected.reverse().join('\n')}`;
 }
 
-export function compactWorkspaceModelMessages(messages: ModelMessage[], force = false): { messages: ModelMessage[]; summary?: string } {
+export function compactWorkspaceModelMessages(messages: ModelMessage[], force = false, maxContextChars = MAX_COMPRESSIBLE_CONTEXT_CHARS): { messages: ModelMessage[]; summary?: string } {
   const history = messages.filter((message) => message.role !== 'system');
   if (!history.some((message) => message.role === 'assistant' || message.role === 'tool')) return { messages };
   const size = history.reduce((total, message) => total + JSON.stringify(message).length, 0);
-  if (!force && size <= MAX_COMPRESSIBLE_CONTEXT_CHARS) return { messages };
+  if (!force && size <= maxContextChars) return { messages };
   const systems = messages.filter((message) => message.role === 'system');
   const user = [...messages].reverse().find((message) => message.role === 'user');
   const criticalFacts = uniqueProductSearchFacts(messages.flatMap((message) => productSearchFactsFromMessage(message)))
@@ -546,10 +601,10 @@ export function compactWorkspaceModelMessages(messages: ModelMessage[], force = 
 }
 
 export async function compactWorkspaceModelMessagesWithModel(
-  messages: ModelMessage[], model: ModelClient, force = false, signal?: AbortSignal,
+  messages: ModelMessage[], model: ModelClient, force = false, signal?: AbortSignal, maxContextChars = MAX_COMPRESSIBLE_CONTEXT_CHARS,
 ): Promise<{ messages: ModelMessage[]; summary?: string; method?: 'model'; beforeChars: number; afterChars: number }> {
   const beforeChars = JSON.stringify(messages).length;
-  const fallback = compactWorkspaceModelMessages(messages, force);
+  const fallback = compactWorkspaceModelMessages(messages, force, maxContextChars);
   if (!fallback.summary) return { messages, beforeChars, afterChars: beforeChars };
   const source = messages
     .filter((message) => message.role === 'tool' || (message.role === 'assistant' && !message.toolCalls?.length))

@@ -75,7 +75,8 @@ describe('shared control usage architecture', () => {
   it('documents the Workspace Run composer as a separate page-specific exemption', () => {
     const workspacePage = source('workspace/components/WorkspacePage.tsx');
     expect(workspacePage).toContain('workspace-composer');
-    expect(workspacePage).toContain('placeholder="给 Agent 发消息…"');
+    expect(workspacePage).toContain('aria-label="Run 指令"');
+    expect(workspacePage).toContain('给 Agent 发消息…');
   });
 
   it('keeps the shared SelectField as the only native-select owner', () => {

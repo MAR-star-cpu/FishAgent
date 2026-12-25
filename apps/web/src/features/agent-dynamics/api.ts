@@ -59,6 +59,9 @@ interface RawAutoReplyRunListItem {
   stage: RawAutoReplyRunStage;
   durationMs: number;
   buyerDisplayName?: string;
+  conversationTradeRole?: 'seller' | 'buyer' | 'unknown';
+  conversationTradeRoleSource?: string;
+  itemSellerRef?: string;
   productTitle?: string;
   inboundMessagePreview?: string;
 }
@@ -87,7 +90,7 @@ interface RawAutoReplyRunListResult {
 interface RawAutoReplyRunDetail {
   run: RawAutoReplyRunListItem;
   events: RawAutoReplyRunEvent[];
-  conversation?: { id: string; buyerDisplayName?: string };
+  conversation?: { id: string; buyerDisplayName?: string; tradeRole?: 'seller' | 'buyer' | 'unknown' };
   inboundMessage?: { bodyText?: string };
   outboundMessages: Array<{ bodyText?: string }>;
   product?: { id: string; title?: string };
@@ -187,14 +190,16 @@ function mapRun(raw: RawAutoReplyRunListItem): AgentDynamicsRunRowVM {
   const processing = PROCESSING_STATUSES.includes(raw.status);
   const stage = rawStageToVm(raw.stage, raw.status);
   const decision = processing ? 'processing' : raw.decision;
-  const buyerName = raw.buyerDisplayName?.trim() || '未知买家';
+  const tradeRole = raw.conversationTradeRole;
+  const fallbackPeerName = tradeRole === 'buyer' ? '未知卖家' : tradeRole === 'unknown' ? '未知对方' : '未知买家';
+  const buyerName = raw.buyerDisplayName?.trim() || fallbackPeerName;
   const productName = raw.productTitle?.trim() || '未关联商品';
   return {
     runId: raw.id,
     createdAt: raw.createdAt,
     timeLabel: formatTime(raw.createdAt),
-    buyer: { name: buyerName, avatar: buyerName.slice(0, 1), conversationId: raw.conversationId },
-    inboundPreview: raw.inboundMessagePreview?.trim() || '买家消息已脱敏',
+    buyer: { name: buyerName, avatar: buyerName.slice(0, 1), conversationId: raw.conversationId, ...(tradeRole ? { tradeRole } : {}) },
+    inboundPreview: raw.inboundMessagePreview?.trim() || '入站消息已脱敏',
     product: { name: productName, productId: raw.productId },
     intent: raw.intent || '未识别',
     stage: { key: stage, label: stageLabel(stage), tone: stageTone(raw.status) },
@@ -571,7 +576,10 @@ function mapEventDetails(event: RawAutoReplyRunEvent, run: AgentDynamicsRunRowVM
 }
 
 function mapDetail(raw: RawAutoReplyRunDetail): AgentDynamicsRunDetailVM {
-  const row = mapRun(raw.run);
+  const row = mapRun({
+    ...raw.run,
+    conversationTradeRole: raw.run.conversationTradeRole ?? raw.conversation?.tradeRole,
+  });
   const events = [...raw.events].sort((left, right) => (left.sequence ?? Number.MAX_SAFE_INTEGER) - (right.sequence ?? Number.MAX_SAFE_INTEGER));
   const timeline: AgentDynamicsTimelineItemVM[] = events.length > 0 ? events.map((event) => ({ id: event.id, sequence: event.sequence, stage: event.stage, status: event.status, eventType: event.eventType, traceId: event.traceId, title: eventTitle(event, row), description: eventDescription(event), meta: eventMeta(event), tone: eventTone(event.status, event), details: mapEventDetails(event, row) })) : [{ id: `${row.runId}:status`, title: decisionLabel(row.decision.key), description: '当前运行状态', meta: `${row.timeLabel} · ${statusLabel(raw.run.status)}`, tone: row.decision.tone }];
   return { ...row, message: raw.inboundMessage?.bodyText ?? row.inboundPreview, reply: raw.run.outboundMessageId ? raw.outboundMessages.find((message) => Boolean(message.bodyText))?.bodyText : undefined, outcomeLabel: row.senderOutcome.label, timeline, chatPath: row.buyer.conversationId ? `/messages?conversationId=${encodeURIComponent(row.buyer.conversationId)}` : '/messages' };

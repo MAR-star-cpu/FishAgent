@@ -58,6 +58,13 @@
 
 迁移执行顺序以完整文件名的字典序为准，数字前缀在历史目录中允许重复（例如 `031_auto_reply_*` 与 `031_product_automation.sql`）；新增迁移应优先使用唯一前缀，并确保 SQL 幂等且依赖在完整文件名顺序下成立。
 
+## 077 双文件共存（fork 与上游同号，2026-12-25 上游同步）
+
+- `077_conversation_trade_role.sql`（上游）：为 `messages.conversations` 增加买卖角色字段（`trade_role` / `trade_role_source` / `trade_role_item_ref` / `item_seller_ref` / `trade_role_verified_at`）及角色索引。
+- `077_message_soft_delete.sql`（本 fork，PR #5 D+A）：为 `messages.conversations` 与 `messages.messages` 增加软删除字段（`deleted_at` / `deleted_reason`）及远端缺失追踪（`missing_since` / `missing_count`），并扩展 `messages.events` 类型约束。
+- 两个文件**都保留，不改名、不删除**：迁移器（`apps/api/scripts/migrate.mjs`）每次全量重放全部 `.sql` 文件（按完整文件名排序、无版本表），两个文件的文件名不同（`077_conversation_trade_role.sql` < `077_message_soft_delete.sql`），都会执行；两个文件的内容都是幂等的（`ADD COLUMN IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`），重放第二遍也不报错。
+- 此后所有新迁移从 **`084`** 开始编号（上游已用到 `083`），不许再用 `078`–`083`。
+
 ## 029 coupon batch sequence 迁移纪律
 
 - Apply：先执行 `029_coupon_batch_sequence.sql`，再发布读取 `sequence_id` 的 API；迁移会创建全局 sequence、回填旧批次、校准下一值并建立唯一约束。
@@ -72,3 +79,15 @@ VS5A 回滚边界：先关闭 `/api/v1/conversations/{id}/events` 实时订阅�
 - Verify：检查 `credential_refs` 与 `credential_values` 的 1:1 外键、`UNIQUE (account_id, kind, purpose)`、status/version/checksum 约束；通过真实 PostgreSQL 创建/列表/轮换/禁用/启用/撤销复读验证 ciphertext 不等于明文，API 响应不含 `apiKey`。
 - Rollback：先停止 `/api/v1/credentials` 新写入并保留旧 CredentialRef、密文和审计；确认没有依赖 018 表的应用版本后，再按 contract → switch → verify 逆序回退。不得直接删除历史审计、旧密文或账号绑定凭证；轮换失败必须保留旧密文引用。
 - 当前证据边界：`node apps/api/scripts/credential-store-smoke.mjs` 覆盖 MemoryStore 行为；`node apps/api/scripts/credential-store-postgres-smoke.mjs` 已在临时 PostgreSQL 上覆盖 migration `001`–`018`、ciphertext/key_version/checksum 复读与 API 脱敏。发布级 rollback、已有 volume 回退、旧 `auth.account_credentials` 双读单写兼容和恢复演练仍需单独证据。
+
+## 078 账号级代理配置迁移纪律
+
+- Apply：确认 `001_auth_accounts.sql` 已应用后按序执行 `078_account_proxy_settings.sql`；SQL 幂等，不修改既有 `accounts.accounts` 数据，老账号无记录时默认等价于 `direct`。
+- Verify：验证 `accounts.account_proxy_configs` 的 `account_id` 外键、`mode='proxy'` 必填协议/主机/端口约束、`password_ciphertext` 密文落库不等于明文，以及账号硬删除 `purgeAccountRows` 自动清理该表。
+- Rollback：先停止 `/api/v1/accounts/:id/proxy` 写入并将应用回退至不读取该表的版本，保留表结构和审计记录；确认无引用后再按 contract → switch → verify 处理。
+
+## 079 账号级托管 Tailscale Exit Node 迁移纪律
+
+- Apply：在 `078_account_proxy_settings.sql` 之后执行 `079_account_proxy_tailscale_exit_node.sql`；幂等扩展 `accounts.account_proxy_configs` 的 `mode` 约束以支持 `tailscale_exit_node`，并增加 `exit_node_ip`、`exit_node_name` 列与部分索引。
+- Verify：验证 `mode='tailscale_exit_node'` 必填 `exit_node_ip`，且原有 `direct` 与 `proxy` 行保持完全兼容。
+- Rollback：将 `tailscale_exit_node` 账号切回 `direct` 或 `proxy` 后再回退应用版本；保留新增列不做破坏性删除。

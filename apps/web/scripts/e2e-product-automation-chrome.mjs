@@ -71,20 +71,20 @@ async function run() {
   await waitFor(async () => Boolean(await evaluate(cdp, 'Boolean(document.querySelector("[data-testid=auto-confirm-delivery]"))')), 'automation config load');
   const boundCouponAudit = await evaluate(cdp, `(() => { const card = document.querySelector('.automation-config-card'); const heading = card?.querySelector('.automation-config-card-head'); const button = card?.querySelector('[data-testid="choose-delivery-coupon"]'); return { selected: Boolean(card?.textContent?.includes('批量数据2')), buttonInHeading: Boolean(button && heading?.contains(button)) }; })()`);
   if (!boundCouponAudit?.selected || !boundCouponAudit?.buttonInHeading) throw new Error(`bound coupon was not hydrated or picker button moved: ${JSON.stringify(boundCouponAudit)}`);
-  const autoConfirmAudit = await evaluate(cdp, `(() => { const toggle = document.querySelector('[data-testid=auto-confirm-delivery]'); return toggle ? { present: true, pressed: toggle.getAttribute('aria-pressed'), label: toggle.getAttribute('aria-label') } : { present: false }; })()`);
-  if (!autoConfirmAudit?.present || !String(autoConfirmAudit.label).includes('自动确认发货')) {
+  const autoConfirmAudit = await evaluate(cdp, `(() => { const toggle = document.querySelector('[data-testid=auto-confirm-delivery]'); return toggle ? { present: true, role: toggle.getAttribute('role'), checked: toggle.getAttribute('aria-checked'), label: toggle.getAttribute('aria-label') } : { present: false }; })()`);
+  if (!autoConfirmAudit?.present || autoConfirmAudit.role !== 'switch' || !String(autoConfirmAudit.label).includes('自动确认发货')) {
     const diagnostics = await evaluate(cdp, 'JSON.stringify({ body: document.body.innerText, fetchLog: (window.__automationFetchLog ?? []).filter((entry) => entry.url.includes("automation")) })');
     throw new Error(`auto-confirm switch missing: ${JSON.stringify(autoConfirmAudit)}; diagnostics=${diagnostics}`);
   }
-  if (autoConfirmAudit.pressed !== 'true') await evaluate(cdp, 'document.querySelector("[data-testid=auto-confirm-delivery]")?.click()');
-  const enabledAutoConfirm = await evaluate(cdp, 'document.querySelector("[data-testid=auto-confirm-delivery]")?.getAttribute("aria-pressed") ?? null');
+  if (autoConfirmAudit.checked !== 'true') await evaluate(cdp, 'document.querySelector("[data-testid=auto-confirm-delivery]")?.click()');
+  const enabledAutoConfirm = await evaluate(cdp, 'document.querySelector("[data-testid=auto-confirm-delivery]")?.getAttribute("aria-checked") ?? null');
   if (enabledAutoConfirm !== 'true') throw new Error(`auto-confirm switch could not be enabled: ${enabledAutoConfirm}`);
   await evaluate(cdp, 'document.querySelector("[data-testid=save-automation]")?.click()');
   await waitFor(async () => !Boolean(await evaluate(cdp, 'document.querySelector("[data-testid=automation-drawer]")')), 'automation save');
   await evaluate(cdp, 'document.querySelector("[data-testid^=product-automation-]")?.click()');
   await waitFor(async () => Boolean(await evaluate(cdp, 'Boolean(document.querySelector("[data-testid=automation-drawer]"))')), 'automation drawer reopen');
   await waitFor(async () => Boolean(await evaluate(cdp, 'Boolean(document.querySelector("[data-testid=auto-confirm-delivery]"))')), 'automation config reload');
-  const persistedAutoConfirm = await evaluate(cdp, `(() => { const toggle = document.querySelector('[data-testid=auto-confirm-delivery]'); return toggle?.getAttribute('aria-pressed') ?? null; })()`);
+  const persistedAutoConfirm = await evaluate(cdp, `(() => { const toggle = document.querySelector('[data-testid=auto-confirm-delivery]'); return toggle?.getAttribute('aria-checked') ?? null; })()`);
   if (persistedAutoConfirm !== 'true') {
     const fetchLog = await evaluate(cdp, 'JSON.stringify((window.__automationFetchLog ?? []).filter((entry) => entry.url.includes("automation")))');
     throw new Error(`auto-confirm state did not persist after save: ${persistedAutoConfirm}; fetchLog=${fetchLog}`);

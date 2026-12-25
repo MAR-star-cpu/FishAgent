@@ -1,261 +1,406 @@
-# FishAgent
+<div align="center">
 
-**以 Agent 为核心的闲鱼运营平台，覆盖智能客服、商品管理、卡密交付和多用户协作。**
+<img src="apps/web/public/brand/agent-fish.svg" alt="FishAgent Logo" width="84" height="84" />
 
-FishAgent 将对话、商品、订单和运营工具接入同一套工作流。自动回复 Agent 会根据问题主动获取买家的对话上下文、商品详情与订单事实；运营者也可以在 Workspace 中用自然语言管理商品、卡密、订单和自动化配置。
+<h1>FishAgent</h1>
 
-## 核心优势与项目区别
+<p>
+  <strong>面向闲鱼卖家的自托管 AI 运营平台</strong><br />
+  集闲鱼 AI 客服自动回复、Workspace 运营工作区、AI 协作发布商品与卡密自动发货于一体<br />
+  <sub>Self-hosted Xianyu (Goofish / IdleFish) AI Agent for automated customer service, auto-reply, AI product publishing, order management, and digital auto-delivery.</sub>
+</p>
 
-本项目的重点是让 Agent 获取真实业务上下文、调用工具并完成任务，将客服与店铺运营连成一条链路。选型时，可以从以下方面比较：
+<p>
+  <a href="https://github.com/chemmhi/FishAgent/tags"><img src="https://img.shields.io/badge/version-v0.1.0-245A8D?style=flat-square" alt="Version v0.1.0" height="20" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-17212F?style=flat-square" alt="License AGPL-3.0-only" height="20" /></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/Node.js-24.12%2B-2E7D32?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 24.12+" height="20" /></a>
+  <a href="#项目结构"><img src="https://img.shields.io/badge/React_19-TypeScript-245A8D?style=flat-square&logo=react&logoColor=white" alt="React 19 & TypeScript" height="20" /></a>
+  <a href="#系统架构"><img src="https://img.shields.io/badge/PostgreSQL_17-Redis_7_%C2%B7_MinIO-334155?style=flat-square" alt="PostgreSQL 17, Redis 7, MinIO" height="20" /></a>
+  <a href="compose.prod.yml"><img src="https://img.shields.io/badge/Docker-Compose-0284C7?style=flat-square&logo=docker&logoColor=white" alt="Docker Compose" height="20" /></a>
+</p>
 
-| 能力 | FishAgent 的做法 | 实际价值 |
-| --- | --- | --- |
-| Agent 自动回复 | 按需调用工具，读取相关对话、商品详情、商品知识库和买家订单，再生成回复 | 能处理连续追问和商品相关问题，减少逐条维护关键词与固定话术的工作 |
-| 两套模型 API Key | 支持主、备两套独立的 API Key、接口地址与模型配置，提供自动切换、故障熔断和恢复探测 | 应对模型服务故障、超时、限流和密钥不可用，降低单一模型服务中断的影响 |
-| 自动登录与授权恢复 | 支持账密登录、加密保存账密、持久化设备状态，授权过期后自动尝试重新登录 | 减少反复粘贴 Cookie 和手动恢复账号的操作 |
-| 滑块与官方验证 | 支持可配置的自动滑块验证；需要扫码或人脸时，通过官方验证流程继续授权 | 将验证和登录恢复纳入账号管理流程，保留必要的人工接管入口 |
-| Workspace 运营 Agent | 用自然语言创建或导入卡密、编辑和发布商品、管理订单、修改自动回复与商品自动化规则 | 把“查询情况—准备操作—确认执行—查看结果”放在同一个工作区 |
-| 自动发货 | 付款后按商品规则交付卡密或其他内容，支持库存预留、去重和交付记录 | 将订单、商品绑定和交付库存串联起来，减少漏发与重复发货 |
-| 邀请码与多用户 | 管理员通过邀请码开放使用，可管理有效期、启停和续期，业务数据按用户及账号权限隔离 | 一套平台可供多个受邀用户使用，各自管理授权账号 |
-| 多层上下文 | 区分平台用户、闲鱼账号、买家和具体任务的上下文 | 多用户、多账号运行时，Agent 能围绕当前身份和业务范围处理任务 |
+<p>
+  <a href="#核心能力">核心能力</a> &nbsp;·&nbsp;
+  <a href="#系统架构">系统架构</a> &nbsp;·&nbsp;
+  <a href="#界面预览">界面预览</a> &nbsp;·&nbsp;
+  <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
+  <a href="#命令速查">命令速查</a> &nbsp;·&nbsp;
+  <a href="#部署与文档">部署与文档</a> &nbsp;·&nbsp;
+  <a href="#star-趋势">Star 趋势</a> &nbsp;·&nbsp;
+  <a href="#交流群与赞赏支持">交流群与赞赏支持</a> &nbsp;·&nbsp;
+  <a href="#贡献者">贡献者</a>
+</p>
 
-### 自动回复：先取事实，再回答
+<br />
 
-自动回复由具备工具调用能力的 Agent 执行。它会根据当前问题选择读取哪些信息：
+<img src="docs/readme/agent-dynamics.png" alt="FishAgent 自动回复 Agent 实时运行动态与链路可观测面板" width="100%" />
 
-- **对话上下文**：当前消息、待回答消息，以及同一账号下该买家的相关会话。
-- **商品上下文**：商品详情、价格、商品知识库和店铺商品搜索结果。
-- **订单上下文**：当前买家的订单及交付相关事实。
-- **账号配置**：当前闲鱼账号的回复风格、启停状态和运行参数。
+<p><sub><em>FishAgent 运营控制台 — 自动回复 Agent 全链路实时监控、执行分布与可追溯运行记录</em></sub></p>
 
-信息不足时，Agent 可以继续查询相关工具；确实无法处理时转交人工。系统支持人工介入后停止自动回复、分段发送、发送前检查和结果跟踪，执行过程可在 Agent 动态中查看。上下文按需获取，不会把全部商品和全部聊天记录一次性塞进每个请求。
+</div>
 
-### 系统用户 ID 池：独立文件维护，保存即生效
+---
 
-闲小蜜等平台通知账号可能使用普通文本消息格式。系统通过**发送方 ID** 识别这些账号，池中用户的消息保留在聊天记录中，但不会触发 AI。默认包含 `1400`，不依靠昵称或正文关键词判断；普通买家使用相同昵称或文案不会因此被屏蔽。
+## 核心能力
 
-维护文件为仓库目录下的 **`runtime-config/xianyu-system-users.json`**，格式如下。添加 ID 时在 `userIds` 数组追加字符串：
+FishAgent 将闲鱼店铺的**买家接待、商品上新、账号治理与订单履约**整合在同一套自托管运行时中，让 AI 围绕真实业务事实执行任务，并在关键节点保留清晰的人工接管与确认边界。
 
-```json
-{
-  "version": 1,
-  "userIds": ["1400"]
-}
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>01 · 事实驱动的 AI 客服 Agent</h3>
+      <p>
+        按买家问题按需调用工具，实时检索<strong>历史对话、关联商品、店铺目录与订单事实</strong>，避免脱离上下文的泛化回复。支持在线聊天一键人工接管、系统用户 ID 池防误触，并在「Agent 动态」全程追踪<strong>网关接收 → 意图识别 → 上下文读取 → 回复生成 → 提交落库</strong>五个阶段与异常状态。
+      </p>
+      <p>
+        <a href="docs/agent/auto-reply/design.md">自动回复设计 →</a> &nbsp;·&nbsp;
+        <a href="docs/operations/xianyu-system-users.md">系统用户 ID 池 →</a>
+      </p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>02 · 商品知识库与模型高可用</h3>
+      <p>
+        支持按商品从历史买家会话中提炼并补充<strong>商品知识库</strong>，也可在 Workspace 中持续生成、脱敏与优化商品资料，让客服回复贴合商品真实细节。内置<strong>双模型供应商主备切换</strong>，按故障条件自动触发切换、熔断与恢复探测，亦可按需手动指定供应商。
+      </p>
+      <p>
+        <a href="docs/model-provider-failover-v2.md">主备切换架构 →</a> &nbsp;·&nbsp;
+        <a href="docs/agent/workspace/WS-VS-05-platform-takeover.md">Workspace 知识库能力 →</a>
+      </p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>03 · Workspace 运营副驾与 AI 协作发布</h3>
+      <p>
+        填写基础商品资料与图片即可调用 <strong>AI 一键优化商品文案</strong>；亦可在 Workspace 通过自然语言完成经营查询（账号健康、经营指标、商品、订单）以及商品同步、资料编辑、卡券配置与单品发布预览，所有写操作均受<strong>权限策略与二次确认</strong>严格约束后再提交至闲鱼。
+      </p>
+      <p>
+        <a href="docs/agent/workspace/WS-VS-02-product-publish-confirmation.md">商品发布确认流程 →</a> &nbsp;·&nbsp;
+        <a href="docs/agent/workspace/WS-VS-05-platform-takeover.md">Workspace 权限边界 →</a>
+      </p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>04 · 多账号治理与自动化履约交付</h3>
+      <p>
+        统一支持<strong>扫码、账号密码与 Cookie 登录</strong>，集中监控账号授权与消息通道状态；管理员通过邀请码开放团队准入，业务数据按用户与授权账号严格隔离。按商品配置付款后自动交付规则，支持<strong>文本、卡密、图片及外部 API</strong>，内置批次管理、库存预留、防重发与全链路交付记录。
+      </p>
+      <p>
+        <a href="docs/invite-registration/PLAN.md">邀请码与用户隔离 →</a> &nbsp;·&nbsp;
+        <a href="docs/automation/product-automation-contract.md">商品自动化约定 →</a>
+      </p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 系统架构
+
+FishAgent 由 `Web 运营控制台`、`API 服务`、`独立 Worker` 及 `PostgreSQL / Redis / MinIO` 基础设施协同运行，将买家实时消息闭环与运营者协作闭环解耦并统一纳入审计与观测：
+
+```mermaid
+flowchart LR
+    subgraph Buyer["买家侧实时闭环"]
+        direction TB
+        XY["闲鱼消息网关 / 订单事件"]
+        Filter["系统用户池过滤<br/>人工接管检测"]
+        AutoAgent["自动回复 Agent<br/>会话 · 商品 · 知识库 · 订单工具"]
+        Delivery["自动化履约引擎<br/>文本 · 卡密 · 图片 · API<br/>库存预留与去重"]
+    end
+
+    subgraph Ops["运营控制台（React 19 + Vite）"]
+        direction TB
+        Console["仪表盘 · 账号 · 聊天<br/>商品 · 卡券 · 订单 · 设置"]
+        WS["Workspace 运营 Agent<br/>自然语言编排 + 二次确认"]
+        Obs["Agent 动态<br/>5 阶段追踪与异常审计"]
+    end
+
+    subgraph Core["运行时与模型治理"]
+        direction TB
+        LLM["模型网关（主 / 备供应商）<br/>自动切换 · 熔断 · 恢复探测"]
+        Infra["PostgreSQL 17 · Redis 7 · MinIO<br/>用户 / 账号隔离与资产存储"]
+    end
+
+    XY --> Filter --> AutoAgent
+    XY --> Delivery
+    AutoAgent <--> LLM
+    AutoAgent --> Obs
+    Console <--> Infra
+    WS <--> LLM
+    WS --> Infra
+    AutoAgent <--> Infra
+    Delivery <--> Infra
+
+    style AutoAgent fill:#245A8D,color:#ffffff,stroke:#1B456D
+    style WS fill:#245A8D,color:#ffffff,stroke:#1B456D
+    style LLM fill:#17212F,color:#ffffff,stroke:#334155
+    style Delivery fill:#0F766E,color:#ffffff,stroke:#115E59
 ```
 
-该文件由运维独立维护，不提交 Git，不需要新增设置页面。API、Worker 在消息分类、AI 入口、旧发送任务恢复及每段发送前读取最新有效配置；**修改并保存即可生效，无需提交代码、重新部署或重启**。已经提交给平台的发送无法撤回，已成功发送的历史记录仍保留。人工聊天及原有订单校验规则不受此池影响。
+---
 
-生产部署脚本首次创建此文件，后续部署保留已有内容。腾讯云文件位置：`/home/ubuntu/xianyu-agent-prod/runtime-config/xianyu-system-users.json`。API 和 Worker 只读挂载整个目录，编辑器通过原子替换保存也能被检测到。首次本地使用或手动启动 Compose 前，在仓库根目录执行：
+## 界面预览
 
-```powershell
-New-Item -ItemType Directory -Force runtime-config
-# 仅在目标文件不存在时复制，不要覆盖已维护的池。
-if (!(Test-Path runtime-config/xianyu-system-users.json)) {
-  Copy-Item apps/api/config/xianyu-system-users.example.json runtime-config/xianyu-system-users.json
-}
-```
+### 核心工作流精选
 
-直接运行 Node 开发服务且没有运行文件时使用示例默认值；可用 `XIANYU_SYSTEM_USERS_FILE` 指定 API 和 Worker 共用的绝对文件路径。ID 必须是正整数字符串，最多 32 位，可带 `@goofish` 后缀；文件上限 1 MiB、最多 10,000 项，空数组表示不按 ID 屏蔽。
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/readme/dashboard.png" alt="经营仪表盘" width="100%" />
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/readme/product-publish.png" alt="AI 协作发布商品" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <p align="center"><strong>经营仪表盘</strong><br /><sub>销售额趋势、AI 闭环率、待人工风险与商品交付状态总览</sub></p>
+    </td>
+    <td width="50%" align="center">
+      <p align="center"><strong>AI 协作发布商品</strong><br /><sub>自动类目识别、多图管理与一键 AI 文案优化</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/readme/network-proxy.png" alt="本地网络代理：通过 Tailscale 选择手机出口设备并测试出口 IP" width="100%" />
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/readme/settings.png" alt="自动回复 Agent 与模型设置" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <p align="center"><strong>本地网络代理</strong><br /><sub>按账号绑定手机或自定义代理出口，支持出口 IP 检测与断网不回退</sub></p>
+    </td>
+    <td width="50%" align="center">
+      <p align="center"><strong>Agent 与系统设置</strong><br /><sub>提示词、工具调用上限、超时参数、模型主备与邀请码治理</sub></p>
+    </td>
+  </tr>
+</table>
 
-保存了无效 JSON、非法 ID 或文件暂时不可读时，进程保留上一次有效池并输出配置错误；**重启后没有有效运行配置则禁止 AI 回复**，消息接收和人工聊天仍可使用。部署前校验失败会阻止新版本发布；不要通过删除坏文件期待覆盖用户配置。修正文件后自动恢复读取。生产检查命令：
+每个闲鱼账号可独立选择 **Tailscale 手机出口节点**或 **SOCKS5 / HTTP(S) 代理**，让服务器侧该账号的闲鱼请求经指定设备的网络出口访问。进入「账号管理 → 代理」或「设置 → 网络代理」，选择出口设备、测试连通性并核对出口 IP 后保存。开启代理后，代理不可用时请求会报错，不回退服务器直连；AI 模型、对象存储与内部服务不经过账号代理。详见 [网络代理配置指南](docs/operations/account-proxy-tailscale-guide.md)。
 
-```bash
-cd /home/ubuntu/xianyu-agent-prod
-docker compose -f compose.prod.yml exec -T api node scripts/check-system-users.mjs
-docker compose -f compose.prod.yml exec -T worker node scripts/check-system-users.mjs
-```
+<details>
+<summary><strong>展开查看其余控制台页面（Workspace · 账号管理 · 在线聊天 · 商品目录 · 卡券管理 · 订单管理）</strong></summary>
 
-命令显示归一化后的 ID 池，配置无效时返回非零退出码。被阻止的未发送 AI 任务进入终止状态，从池中删除 ID 不会重新发送这些旧任务。配置与程序回滚分别管理；保留运行文件，回滚到不支持此功能的旧版本将失去 ID 池保护。
+<br />
 
-### 主备模型：两套配置应对模型服务风险
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/readme/workspace.png" alt="Workspace 运营工作区" width="100%" />
+      <p align="center"><strong>Workspace</strong><br /><sub>自然语言对话式运营副驾，支持连续上下文与工具编排</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/readme/accounts.png" alt="账号管理" width="100%" />
+      <p align="center"><strong>账号管理</strong><br /><sub>多账号授权、消息连接健康与自动回复开关集中管控</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/readme/messages.png" alt="在线聊天" width="100%" />
+      <p align="center"><strong>在线聊天</strong><br /><sub>实时会话检索、未读筛选与人工随时接管回复</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/readme/products.png" alt="商品管理" width="100%" />
+      <p align="center"><strong>商品管理</strong><br /><sub>商品同步、知识库维护与批量自动化交付配置</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/readme/coupons.png" alt="卡券管理" width="100%" />
+      <p align="center"><strong>卡券管理</strong><br /><sub>卡密批次启停、库存管理与商品自动交付绑定</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/readme/orders.png" alt="订单管理" width="100%" />
+      <p align="center"><strong>订单管理</strong><br /><sub>同步闲鱼订单、检索交易状态并追溯履约交付记录</sub></p>
+    </td>
+  </tr>
+</table>
 
-每个账号可以配置主模型与备用模型，分别设置 API Key、Base URL 和模型。系统支持自动路由、手动优先主模型、手动优先备用模型，并根据故障状态进行切换、冷却和恢复探测。
+</details>
 
-这里的主备机制用于模型 API 的可用性保障；闲鱼账号的登录与平台安全验证由独立的授权恢复流程处理。详见 [模型主备切换](docs/model-provider-failover-v2.md)。
+---
 
-### Workspace：通过 Agent 管理业务
-
-Workspace 可以读取经营概览、账号状态、商品、卡券、订单和 Agent 运行记录，并生成操作计划。例如：
-
-- “查看当前账号有哪些商品，找出需要完善知识库的商品。”
-- “新建一批卡密，导入后绑定到指定商品。”
-- “修改这个商品的描述，并准备发布。”
-- “为这个商品开启付款后自动发货。”
-- “查看发货失败的订单，准备重试。”
-- “调整当前账号的自动回复配置。”
-
-涉及新增卡密、修改商品、发布、发货或配置变更的操作，会按权限和操作策略生成确认计划，由用户确认后执行，并保留任务步骤、执行结果和审计记录。商品发布需要先具备商品资料与图片；外部结果未知时会先核对状态，避免盲目重复操作。管理员还可通过 Skills 扩展工具能力，受邀用户的能力受角色与授权范围约束。
-
-### 用户级、账号级与买家级上下文
-
-| 层级 | 上下文范围 |
-| --- | --- |
-| 平台用户级 | 当前登录用户、角色、可访问账号、工作区会话和个人 Skill 授权范围 |
-| 闲鱼账号级 | 该账号的商品、卡券、订单、模型配置、自动回复配置和连接状态 |
-| 买家级 | 同一闲鱼账号下，该买家的相关对话、当前问题和订单信息 |
-| 任务级 | Workspace 当前会话、执行计划、工具结果和待确认操作 |
-
-账号级自动回复配置与 Workspace 的运营任务职责分开，切换账号不会扩大用户原有的数据访问权限。
-
-### 自动登录、滑块与授权恢复
-
-账号管理支持 **扫码登录、账号密码登录、手动输入 Cookie** 三种入口。
-
-账密登录通过服务端 HTTP 提交，后台持久化官方 SDK 环境负责生成当次设备参数，不打开可见的登录窗口。登录成功后，账密加密保存；后续检测到授权过期，会使用保存的账密尝试恢复。普通网络断连先检查现有登录态并重连，避免不必要地重复登录。
-
-系统已有 QR/IM 验证链路支持配置自动滑块验证及有限重试；**当前密码登录出现滑块、扫码或人脸验证时，通过项目的独立验证弹窗由用户按官方提示完成**，随后继续同一登录会话。是否需要验证由平台决定，不保证所有挑战都能自动通过。人工停用、删除或撤销授权的账号不会被自动登录重新启用。
-
-运行要求：稳定的 `CREDENTIAL_ENCRYPTION_KEY`、真实闲鱼模式、正式版 Google Chrome，以及可持久化的浏览器数据目录。使用密码登录需运行到 `076` 数据库迁移。详见 [密码登录与授权恢复](docs/operations/password-login-investigation-20261105.md) 和 [滑块验证说明](docs/17-xianyu-slider-solver.md)。
-
-### 自动发货与邀请使用
-
-商品可以绑定交付内容，支持固定文本、批量卡密、API 接口和图片等卡券类型。启用对应商品规则后，系统根据付款和订单状态执行交付，记录库存预留、发送及结果；失败或结果未知时进入后续核对和处理流程。
-
-平台管理员可以生成邀请码，邀请其他用户注册使用，并管理邀请码及其关联使用权限的有效期、启停和续期。受邀用户管理自己获得授权的闲鱼账号，不会自动继承邀请人的账号、模型密钥或业务数据。
-
-## 功能入口
-
-| 页面 | 主要用途 |
-| --- | --- |
-| 仪表盘 | 经营概览、订单与自动化处理情况 |
-| Workspace | 自然语言运营、业务查询、操作计划与执行跟踪 |
-| 账号管理 | 绑定账号、登录与重新授权、连接状态管理 |
-| 在线聊天 | 查看会话和消息、人工接管 |
-| 商品管理 | 商品同步、编辑、发布、知识库和自动化规则 |
-| 卡券管理 | 卡密批次、交付内容、库存及商品绑定 |
-| 订单管理 | 订单同步、交付结果及异常处理 |
-| Agent 动态 | 查看自动回复阶段、工具调用和执行结果 |
-| 设置 | 自动回复、主备模型配置；管理员额外管理邀请码 |
-
-## 本地运行
+## 快速开始
 
 ### 环境要求
 
-- Node.js `>=24.12.0 <25`、npm `>=11.6.0 <12`。
-- Docker Engine / Docker Desktop 与 Docker Compose，用于 PostgreSQL、Redis 和 MinIO。
-- 正式版 Google Chrome，用于登录设备 SDK、浏览器验证和真实浏览器测试。
+| 组件 | 版本要求 | 说明 |
+| --- | --- | --- |
+| **Node.js** | `>=24.12.0 <25` | 运行 API、Worker 与前端构建工具链 |
+| **npm** | `>=11.6.0 <12` | 管理根目录 npm workspaces 依赖 |
+| **Docker Compose** | 最新稳定版 | 编排 PostgreSQL 17、Redis 7 与 MinIO |
+| **Google Chrome** | 正式版 | 用于真实闲鱼账号登录与风控验证链路 |
 
-项目采用根目录 npm workspaces 统一管理前后端，使用根目录的锁文件。
+### 四步启动本地开发环境
 
-### 安装与启动
-
-首次配置时复制模板；已有 `.env` 请保留并按需补充字段：
+**1. 初始化环境变量文件**（在仓库根目录执行，不会覆盖已有的 `.env`）：
 
 ```powershell
-Copy-Item .env.example .env
+# Windows (PowerShell)
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+```
+
+```bash
+# macOS / Linux (Bash)
+[ -f .env ] || cp .env.example .env
+```
+
+**2. 安装工作区依赖**（自动停止可能占用原生模块的本地开发进程）：
+
+```bash
 npm run deps:ci
 ```
 
-在 `.env` 中设置独立、长期保存的 `CREDENTIAL_ENCRYPTION_KEY`，替换示例占位值。已有加密数据时不要直接更换该密钥。模型配置可以通过设置页面保存主、备两套配置。
+**3. 配置持久化加密密钥**：
 
-启动前确认 Docker 已运行：
+在 `.env` 中设置长期保存的 `CREDENTIAL_ENCRYPTION_KEY`。
 
-```powershell
+> [!IMPORTANT]
+> 已有加密数据的实例必须继续使用原有 `CREDENTIAL_ENCRYPTION_KEY`，切勿随意轮换，否则已保存的账号凭据将无法解密。
+
+**4. 启动全栈服务**（请先确认 Docker 已启动）：
+
+```bash
 npm run dev
 ```
 
-该命令会准备 PostgreSQL、Redis、MinIO，执行迁移，并启动 API、Worker 与 Web。默认从 API `8080`、Web `5173` 开始寻找可用端口，实际地址以终端输出为准；前端代理和 WebSocket 来源会同步配置。开发脚本默认使用真实闲鱼模式及 `AUTO_REPLY_SEND_MODE=live`；模拟发送需要调整相应启动配置为 `simulate`。
+> [!TIP]
+> **首次初始化引导**
+> 1. `npm run dev` 会自动准备 PostgreSQL、Redis 与 MinIO，执行数据库迁移并拉起 Web、API 和 Worker。
+> 2. 打开终端输出的 Web 地址，首次访问时按引导创建管理员账号。
+> 3. 进入 **「账号管理」** 绑定闲鱼账号，在 **「设置」** 中配置模型供应商与自动回复策略即可投入使用。
+> 4. 默认运行在真实闲鱼模式且回复发送模式为 `live`；如需仅演练不真实外发，可在 `.env` 中将 `AUTO_REPLY_SEND_MODE` 设为 `simulate`。
 
-根命令会为本次 API/Worker 启动共享随机 IM 通信密钥，同时保留已有凭证加密密钥。独立启动 API 与 Worker 时，需设置相同的 `XIANYU_IM_OWNER_SECRET`（至少 32 字符）；未设置时沿用凭证加密密钥。
+Docker Compose（本地 `full` profile 与 `compose.prod.yml`）在 `AUTO_REPLY_SEND_MODE` 未配置或为空时也默认使用 `live`，API 与 Worker 保持一致。已有 `.env` 显式配置的 `simulate` 会继续保留；若消息已生成但未真正发到闲鱼，请先将它改为 `AUTO_REPLY_SEND_MODE=live`，再按原部署方式重新创建 API 和 Worker 容器（仅重启不会加载新环境变量）：
 
-停止开发进程或重新安装依赖：
-
-```powershell
-npm run dev:stop
-npm run deps:ci
+```bash
+# 本地 Compose
+docker compose --profile full up -d --force-recreate api worker
+# 生产 Compose
+docker compose -f compose.prod.yml up -d --force-recreate api worker
 ```
 
-`deps:ci` 会先停止项目管理的开发进程，再安装依赖，避免 Windows 下运行中的原生依赖文件被锁定。
+`live` 只打开环境发送门禁，仍需账号在线且自动回复设置允许真实发送。回退演练时将 `.env` 设为 `AUTO_REPLY_SEND_MODE=simulate` 并重新创建这两个容器；不会修改账号设置或数据库。
 
-### 检查与测试
+---
 
-```powershell
-npm run typecheck
-npm test
-npm run build
-npm run test:e2e:chrome
-npm run verify
-```
+## 命令速查
 
-前端浏览器 E2E 使用本机 Chrome 和 Chrome DevTools Protocol；登录与验证运行时使用 Patchright 驱动系统 Chrome。隔离测试夹具通过不等于真实闲鱼账号已登录，真实授权与发货需要在对应环境核验。
+以下命令均在**仓库根目录**执行。
 
-密码登录专项验证：
+### 特色运营与诊断命令
 
-```powershell
-npm --workspace apps/api run test:password-login
-npm --workspace apps/api run test:password-login:postgres
-npm --workspace apps/api run test:password-login:e2e
-```
+| 场景 | 命令 | 用途与常用参数 |
+| --- | --- | --- |
+| **初始化商品知识库** | `npm run knowledge-base:init` | 从历史买家会话补充已有商品知识库，输出更新、跳过与失败统计。默认遍历全部管理员，可用 `-- --admin-id=<ID>` 限定范围。 |
+| **提炼卖家风格提示词** | `npm --workspace apps/api run optimize:seller-style-prompt` | 从历史会话提炼卖家回复风格并生成提示词，抽样评估并保留各版本产物。可用 `-- --account-id <UUID>` 限定账号，或 `-- --skip-model` 生成本地草稿。 |
+| **实时排查自动回复** | `npm run monitor:auto-reply` | 打开本地实时诊断面板，在开发服务运行时直观查看入站消息、模型/工具调用、发送结果与异常详情。 |
+| **预览知识库脱敏** | `npm --workspace apps/api run knowledge-base:redact -- --dry-run` | 预览现有商品知识库的脱敏影响范围；确认无误后移除 `--dry-run` 即可写回数据库。 |
 
-后两项要求先将 `PASSWORD_LOGIN_TEST_DATABASE_URL` 指向本机专用数据库 `xianyu_password_login_test`，数据库用户需有 `CREATEDB` 权限；测试会创建和清理随机子库，不要连接生产数据库。
+### 日常开发与构建命令
 
-### Docker 与项目目录
+| 命令 | 说明 |
+| --- | --- |
+| `npm run deps:ci` | 停止本地开发进程并按 `package-lock.json` 干净安装依赖 |
+| `npm run dev` | 准备基础设施服务、执行数据库迁移并启动 Web、API 与 Worker |
+| `npm run dev:stop` | 停止所有受管理的本地开发进程 |
+| `npm run typecheck` | 执行前后端 TypeScript 静态类型检查 |
+| `npm test` | 运行后端与前端自动化测试套件 |
+| `npm run build` | 编译并构建生产级前后端产物 |
 
-```powershell
-npm run compose:config
-npm run compose:up:d
-npm run compose:logs
-npm run compose:ps
-npm run compose:down
-```
+---
 
-开发 Compose 管理 API、Worker、PostgreSQL、Redis 和 MinIO；Web 使用根目录开发命令启动。MinIO 映射到 `19000/19001`，可用 `OBJECT_STORAGE_IMAGE` 覆盖开发镜像。
-
-- `apps/web/`：正式 React + Vite 前端。
-- `apps/api/`：Node.js / TypeScript API、数据库迁移与 Worker。
-- `SellerAgent/`：只读原型及视觉参考。
-- `xianyu-admin-design-style/`：设计规范参考。
-- `docs/`：架构、功能、验收及运维文档。
-
-## 生产部署
-
-生产代码从 GitHub `origin/main` 获取。所有变更先在功能分支完成检查、推送并创建 Pull Request（PR），再通过 GitHub 合入受保护的 `main`。禁止直接推送 main，也不再使用本地合并后推送的方式。
-
-```powershell
-# 在功能分支执行；名称替换为实际分支名
-git push -u origin codex/<功能分支>
-```
-
-在 GitHub 创建以 `main` 为目标的 PR，完成检查与审核后合并。然后在干净的本地 main 工作区同步：
-
-```powershell
-git fetch origin
-git switch main
-git pull --ff-only origin main
-```
-
-当前仓库的 `main` 推送会触发 [生产部署工作流](.github/workflows/deploy-production.yml)，服务器拉取同一 SHA 后执行 [统一部署脚本](scripts/deploy-production.sh)：
+## 项目结构
 
 ```text
-推送功能分支 → 创建 PR → 通过 GitHub 合入 main
-  → GitHub Actions 校验部署配置与 SSH 主机指纹
-  → 服务器 fetch / pull --ff-only，并核对提交 SHA
-  → 构建前端与后端镜像，执行数据库迁移，重建 API / Worker
-  → 后端健康检查，备份并发布前端，检查公网入口
+FishAgent/
+├── apps/
+│   ├── web/                 # React 19 + Vite 8 + TypeScript 运营控制台前端
+│   └── api/                 # Node.js 24 TypeScript API、独立 Worker 与数据库迁移
+├── docs/                    # 架构设计、Agent 规范、交付契约与生产运维文档
+├── compose.prod.yml         # 自托管生产环境 Docker Compose 编排
+├── docker-compose.yml       # 本地开发基础设施编排（PostgreSQL / Redis / MinIO）
+└── AGENTS.md                # 项目协作规范与工程约束
 ```
 
-自建部署需配置自己的服务器、域名、`.env` 和 GitHub Actions secrets：`DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_SSH_KEY`、`DEPLOY_KNOWN_HOSTS`，以及可选的 `DEPLOY_PORT`、`DEPLOY_PATH`。当前工作流将服务器 `origin` 限制为 `chemmhi/XianYuAgent`，使用 fork 时还需同步修改工作流中的仓库来源校验。统一脚本有当前部署环境的默认路径与域名，自建时应按实际环境配置。生产使用 `compose.prod.yml`，不要直接套用开发 Compose 的端口与凭据。
+---
 
-发布保留数据卷和浏览器目录，已有数据库需要显式迁移。密码登录在 API owner 上运行，Worker 不重复启动恢复任务。发布后应核对功能开关、加密密钥、迁移和 Chrome 是否实际生效；仅 `/healthz` 返回成功不能证明账号已恢复。完整配置、备份及回滚方法见 [生产部署说明](docs/operations/production-deployment.md)。
+## 部署与文档
 
-## 进一步阅读
+生产环境自托管统一使用 [`compose.prod.yml`](compose.prod.yml)。关于环境变量配置、数据库迁移、数据卷备份与版本回滚的完整步骤，请参阅 **[生产部署指南](docs/operations/production-deployment.md)**。
 
-- [自动回复 Agent 设计](docs/agent/auto-reply/design.md)
-- [模型主备切换](docs/model-provider-failover-v2.md)
-- [Workspace 业务能力与权限边界](docs/agent/workspace/WS-VS-05-platform-takeover.md)
-- [邀请码注册与用户隔离](docs/invite-registration/PLAN.md)
-- [密码登录与授权恢复](docs/operations/password-login-investigation-20261105.md)
-- [自动化交付运维](docs/automation/delivery-cutover-runbook.md)
-- [记录保留与清理](docs/operations/record-retention.md)
-- [项目经验与回归约束](docs/PROJECT_LESSONS.md)
-- [项目协作与 Git 规则](AGENTS.md)
+### 文档导航
 
-## 许可证
+| 领域 | 推荐文档 |
+| --- | --- |
+| **AI Agent 与模型治理** | [自动回复 Agent 设计](docs/agent/auto-reply/design.md) · [模型主备切换](docs/model-provider-failover-v2.md) |
+| **Workspace 与商品发布** | [Workspace 能力与权限](docs/agent/workspace/WS-VS-05-platform-takeover.md) · [商品发布确认流程](docs/agent/workspace/WS-VS-02-product-publish-confirmation.md) |
+| **履约交付与账号治理** | [商品自动化约定](docs/automation/product-automation-contract.md) · [自动化交付运维](docs/automation/delivery-cutover-runbook.md) · [邀请码与用户隔离](docs/invite-registration/PLAN.md) |
+| **账号网络代理** | [Tailscale 手机出口节点与自定义代理配置](docs/operations/account-proxy-tailscale-guide.md) |
+| **安全、风控与生产运维** | [生产部署指南](docs/operations/production-deployment.md) · [密码登录与授权恢复](docs/operations/password-login-investigation-20261105.md) · [系统用户 ID 池](docs/operations/xianyu-system-users.md) · [记录保留与清理](docs/operations/record-retention.md) |
+| **研发协作规范** | [项目协作与工程规则](AGENTS.md) · [项目经验与回归约束](docs/PROJECT_LESSONS.md) |
 
-FishAgent 采用 **GNU Affero General Public License v3.0（AGPL-3.0-only）** 发布，完整条款见 [LICENSE](LICENSE)。
+---
 
-第三方组件保留各自的版权及许可声明，参见 [第三方声明](apps/api/THIRD_PARTY_NOTICES.md)。仓库中的 Ydisks 适配保留其上游来源和 AGPL-3.0 许可文本。
+## Star 趋势
 
-## 版本与分支
+<div align="center">
 
-首个版本标签为 `v0.1.0`，采用带说明的 Git tag。`main` 为默认交付分支，所有变更必须通过 PR 合入，禁止直接推送、强制推送和删除，管理员同样受保护。仅为该分支上的已合并提交创建正式版本 tag。
+<a href="https://www.star-history.com/#chemmhi/FishAgent&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=chemmhi/FishAgent&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=chemmhi/FishAgent&type=Date" />
+    <img alt="FishAgent 的 GitHub Star 累计趋势" src="https://api.star-history.com/svg?repos=chemmhi/FishAgent&type=Date" width="100%" />
+  </picture>
+</a>
+
+<p><sub>图表由 Star History 根据 GitHub Star 历史自动生成，显示可能受缓存影响。</sub></p>
+
+</div>
+
+---
+
+## 交流群与赞赏支持
+
+欢迎加入「闲鱼自动运营」微信群，交流部署使用、功能建议与运营经验。如果 FishAgent 对你有帮助，也欢迎自愿赞赏支持项目维护。
+
+<table>
+  <tr>
+    <th width="45%" align="center">微信群</th>
+    <td width="80" rowspan="3">&nbsp;</td>
+    <th width="45%" align="center">赞赏支持</th>
+  </tr>
+  <tr>
+    <td align="center" valign="middle">
+      <img src="docs/readme/wechat-group.png" alt="闲鱼自动运营微信群二维码" width="260" />
+    </td>
+    <td align="center" valign="middle">
+      <img src="docs/readme/sponsor.png" alt="chemmhi 的微信赞赏码" width="260" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center">扫码加入微信群，交流 FishAgent 使用经验</td>
+    <td align="center">如果觉得好用，欢迎请作者喝杯咖啡</td>
+  </tr>
+</table>
+
+> 微信群二维码标注有效期至 **2026 年 12 月 29 日**。如已过期，请通过 [Issue](https://github.com/chemmhi/FishAgent/issues) 反馈更新。
+
+---
+
+## 贡献者
+
+感谢每一位为 FishAgent 贡献代码、文档、问题反馈与改进建议的开发者。下方贡献者列表基于 GitHub 统计**自动更新**：
+
+<a href="https://github.com/chemmhi/FishAgent/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=chemmhi/FishAgent" alt="FishAgent 贡献者列表" />
+</a>
+
+---
+
+## 许可证与社区
+
+- **开源协议**：FishAgent 采用 **AGPL-3.0-only** 许可证发布，详见 [LICENSE](LICENSE) 与 [第三方声明](apps/api/THIRD_PARTY_NOTICES.md)。
+- **友情链接**：[Linux Do](https://linux.do/)

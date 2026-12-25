@@ -12,6 +12,19 @@ export interface AccountConnectionVM {
   failureMessage?: string;
 }
 
+export interface AccountProxySummaryVM {
+  mode: 'direct' | 'proxy' | 'tailscale_exit_node';
+  protocol?: 'socks5h' | 'http' | 'https';
+  host?: string;
+  port?: number;
+  exitNodeIp?: string;
+  exitNodeName?: string;
+  status: 'direct' | 'active' | 'error';
+  lastExitIp?: string;
+  lastCheckedAt?: string;
+  lastErrorCode?: string;
+}
+
 export interface AccountVM {
   id: string;
   platform: 'xianyu';
@@ -22,6 +35,7 @@ export interface AccountVM {
   platformUserId?: string;
   status: AccountStatus;
   connection: AccountConnectionVM;
+  proxy?: AccountProxySummaryVM;
   enabled: boolean;
   aiEnabled?: boolean;
   credentialState: AccountCredentialState;

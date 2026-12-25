@@ -554,6 +554,7 @@ test('push without senderName enriches buyer identity before the allowlist gate'
   }));
   const admin = await runtime.store.createAdmin({ email: 'push-identity@example.com', passwordHash: 'hash', displayName: 'Push Identity' });
   const account = await runtime.store.createAccount({ adminId: admin.id, platform: 'xianyu', sellerRef: 'push-identity-seller' });
+  await runtime.store.createProduct({ adminId: admin.id, accountId: account.id, externalProductRef: 'push-identity-item', title: 'Push Identity Item', status: 'published' });
   await runtime.listen();
   let profileCalls = 0;
   const unsafeIm = runtime.xianyuIm as unknown as { mtop: { fetchChatUserInfo: () => Promise<unknown> } };
@@ -570,6 +571,7 @@ test('push without senderName enriches buyer identity before the allowlist gate'
       externalConversationRef: 'push-identity-conversation',
       externalMessageRef: 'push-identity-1.PNM',
       senderRef: 'buyer-identity-1',
+      itemRef: 'push-identity-item',
       direction: 'inbound',
       bodyType: 'text',
       bodyText: '你好',

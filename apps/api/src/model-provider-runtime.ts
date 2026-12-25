@@ -1,7 +1,7 @@
 import { Redis } from 'ioredis';
 import type { OpenAIResolvedConfig } from './openai-settings.js';
 import type { ModelProviderRoutingRecord } from './domain.js';
-import { ModelClientService, type ModelClientRuntimeSnapshot, type ModelProviderCircuitSnapshot, type ModelProviderRole } from './model-client.js';
+import { ModelClientService, type ModelClientRuntimeSnapshot, type ModelProviderCircuitEvent, type ModelProviderCircuitSnapshot, type ModelProviderRole } from './model-client.js';
 import { PiModelClientError, type ModelClient } from './pi-runtime.js';
 
 export interface ModelProviderRuntimePoolOptions {
@@ -12,7 +12,7 @@ export interface ModelProviderRuntimePoolOptions {
   overallTimeoutMs?: number;
   redisUrl?: string;
   onFailover?: (input: { adminId: string; accountId: string; provider: ModelProviderRole; error: unknown; cooldownUntil?: string }) => void | Promise<void>;
-  onStateChange?: (input: { adminId: string; accountId: string; snapshot: ModelClientRuntimeSnapshot }) => void | Promise<void>;
+  onCircuitEvent?: (input: ModelProviderCircuitEvent & { adminId: string; accountId: string }) => void | Promise<void>;
   onFastFail?: (input: { adminId: string; accountId: string; reason: string; snapshot: ModelClientRuntimeSnapshot }) => void | Promise<void>;
   onRedisDegraded?: (input: { adminId?: string; accountId?: string; error: unknown }) => void | Promise<void>;
 }
@@ -78,11 +78,16 @@ export class ModelProviderRuntimePool {
         onFailover: (event) => this.options.onFailover?.({ adminId: input.adminId, accountId: input.accountId, provider: event.provider, error: event.error, cooldownUntil: event.cooldownUntil }),
         onFastFail: (event) => this.options.onFastFail?.({ adminId: input.adminId, accountId: input.accountId, reason: event.reason, snapshot: event.snapshot }),
         onStateChange: () => this.persistEntrySnapshot(input.adminId, input.accountId),
+        onCircuitEvent: (event) => this.emitCircuitEvent(input.adminId, input.accountId, service, event),
       });
       const probeTimeoutMs: Partial<Record<ModelProviderRole, number>> = {};
       for (const item of configs) probeTimeoutMs[item.role] = normalizedProbeTimeoutMs(item);
       if ((this.options.accountAvailable && !await this.options.accountAvailable(input.adminId, input.accountId)) || this.deletedAccounts.has(input.accountId)) throw new Error('MODEL_ACCOUNT_DELETED');
       this.entries.set(key, { signature, generation, service, lastUsedAt: Date.now(), adminId: input.adminId, accountId: input.accountId, probeTimeoutMs });
+      const snapshot = service.getRuntimeSnapshot();
+      for (const role of ['primary', 'backup'] as const) {
+        if (constructionErrors[role]) await this.emitCircuitEvent(input.adminId, input.accountId, service, { state: snapshot.providerStates[role], snapshot });
+      }
     } else {
       service = existing.service;
       existing.lastUsedAt = Date.now();
@@ -227,6 +232,17 @@ export class ModelProviderRuntimePool {
     try { await next; } finally { if (this.persistChains.get(chainKey) === next) this.persistChains.delete(chainKey); }
   }
 
+  private async emitCircuitEvent(adminId: string, accountId: string, service: ModelClientService, event: ModelProviderCircuitEvent): Promise<void> {
+    const emit = async () => {
+      if (this.closed || this.deletedAccounts.has(accountId) || this.entries.get(`${adminId}:${accountId}`)?.service !== service) return;
+      await this.options.onCircuitEvent?.({ adminId, accountId, ...event });
+    };
+    try {
+      if (this.options.withAccountGuard) await this.options.withAccountGuard(accountId, emit);
+      else await emit();
+    } catch { /* account deletion and audit failures must not block routing */ }
+  }
+
   private async writeEntrySnapshot(adminId: string, accountId: string): Promise<void> {
     if (this.deletedAccounts.has(accountId)) return;
     if (this.options.withAccountGuard) {
@@ -239,7 +255,6 @@ export class ModelProviderRuntimePool {
   private async writeGuardedEntrySnapshot(adminId: string, accountId: string): Promise<void> {
     const snapshot = this.getSnapshot(adminId, accountId);
     if (!snapshot) return;
-    await this.options.onStateChange?.({ adminId, accountId, snapshot });
     if (!this.redis || this.closed) return;
     try {
       await this.ensureRedis();

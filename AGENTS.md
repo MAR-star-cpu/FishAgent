@@ -1,5 +1,10 @@
 # 项目协作规则
 
+## 维护阶段独立 Agent 审核门禁（长期约定，2026-12-24）
+
+- 当前项目处于维护阶段，所有代码、测试、配置和正式文档修改在提交（`git commit`）前，**必须交给独立 Agent 进行代码与方案审核**。
+- 仅当独立 Agent 明确给出通过结论（`APPROVE`）后，才能执行提交并推送功能分支；若审核提出阻塞或修改意见，必须先修复并复审通过后再提交。
+
 ## 系统用户 ID 池（长期约定，2026-11-22）
 
 - 闲鱼官方通知账号 `1400`（闲小蜜）可能使用普通文本 envelope，不能仅按正文、昵称、content type 或 `source=system` 判断系统身份；`source=system` 也用于普通买家消息的外部导入。
@@ -7,16 +12,21 @@
 - API 与 Worker 使用同一文件（`XIANYU_SYSTEM_USERS_FILE`），只读挂载整个目录。保存配置后，消息分类、AI 入口、每段 AI 外发及旧 outbox 恢复均检查最新有效池。池中用户绝不触发 AI，历史误分的 buyer/text 也必须拦截，不能只修实时解析器。
 - 身份精确匹配正整数字符串（允许规范化 `@goofish`）；不得按昵称/正文/子串匹配，不得将池命中提升为可信订单事件。人工聊天继续可用；已成功外发保留真实记录，未发送任务终止后不因移出池而复活。
 - 部署只在文件不存在时排他初始化，不覆盖用户文件（包括坏文件、空文件）；新池完整验证后才替换快照，热更新错误保留 last-good 并报错，冷启动无有效配置时 AI fail-closed，不能阻断消息导入和人工聊天。回滚保留运行文件并说明旧版可能不执行该池。
-- 文件维护、格式、校验命令和边界说明以 README“系统用户 ID 池”为准；修改本功能时必须覆盖动态增删、原子替换、坏配置、历史错分、outbox 重放、发送前热更新和普通买家正例。
+- 文件维护、格式、校验命令和边界说明以 [系统用户 ID 池运维说明](docs/operations/xianyu-system-users.md) 为准；修改本功能时必须覆盖动态增删、原子替换、坏配置、历史错分、outbox 重放、发送前热更新和普通买家正例。
 
 ## Git 交付顺序
 
 - 所有代码、测试、配置和正式文档变更均在功能分支完成，通过 GitHub Pull Request（合并请求）合入 `main`。
 - 禁止直接推送 `main`；禁止本地合并后推送 `main`、功能分支到 `main` 的 refspec、强制推送或管理员绕过保护。
 - 完成适用验证和范围检查后，只推送功能分支，再创建或更新 PR；满足仓库保护规则后通过 GitHub 合并。
+- PR 截图要求（长期约定，2026-12-21）：
+  1. 如果改动了 UI，创建 PR 时必须补充受影响页面的 UI 截图。
+  2. 必须附上全部测试用例通过的截图。
+- 独立代码审核要求（长期约定，2026-12-21）：
+  1. 当前项目处于维护阶段，如果修改了代码，必须使用独立的 agent 来进行代码审核，必须审核通过后才能提交。
 - 合并后执行 `git fetch origin`，在干净的本地 `main` 工作区以 `git pull --ff-only origin main` 同步，并复核合并提交和适用检查。
 - 出现冲突时在功能分支解决、复验并更新 PR，不通过降低保护或强推 `main` 解决。
-- 只提交本次代码、测试和正式文档，不提交凭证、采集档案、截图或临时调试资料。
+- 只提交本次代码、测试和正式文档，不提交凭证、采集档案或临时调试资料；PR 所需 UI 与测试通过截图按需随 PR 附上。
 
 本文件是仓库根目录唯一的代理协作入口。历史工程规则已统一收录于下文，历史日期和验收结果仅供追溯，不能替代实时验证。
 
@@ -237,3 +247,13 @@ git diff --check
 允许存在的工具名分派只能位于 adapter/业务实现边界（例如 `WorkspaceCommandOrchestrator.executeModelTool()`、`PiSkillManager.executeModelTool()`）；该分派不得创建、重排、补全或判断 Plan steps，也不得成为关键词 fallback 或完成条件来源。领域 instruction parser 与幂等 replay/cache 只服务于既有业务 adapter，不得反向注入 Planner 语义。
 
 每次独立审核必须执行上下文审计，而不是简单字符串命中：分别检查 Planner、Plan contract、strict Runtime、Agent/Skill prompt、adapter dispatch、instruction parser、replay/cache，列出 allow/deny 证据；任一 Deny 上下文命中即 BLOCKED。审核结论必须包含硬编码扫描、Provider wire 是否剥离内部 `plan`、Plan/Runtime/adapter 边界、确认恢复路径和真实 DOM/数据库 E2E 证据。
+
+### 2026-12-24 Workspace 零硬编码铁律（长期强制约束，已接入 CI）
+
+本仓库的 Workspace Agent 必须具备充分的自主性，严禁任何形式的硬编码束缚：
+
+1. **禁止硬编码提示词**：`WORKSPACE_AGENT_SYSTEM_PROMPT` 及 Planner / Compaction / Skill 提示词不得硬编码具体工具名（如 `workspace_*`、`pi_skill_*`）、动作枚举、特定 Skill（如夸克网盘命令 `search`/`share`）、固定多步流程或业务关键词；工具能力完全由运行时注入的 Tool JSON Schema 与版本化 `WorkspaceToolPlanMetadata` 驱动。
+2. **禁止自然语言正则意图路由**：主模型执行链路不得使用自然语言正则猜意图或切字段；必须提供结构化、原子化的全平台工具契约，让 Agent 按 Schema 自主决策和传参。
+3. **禁止静态硬编码轮次、步数、超时与重试上限**：Planner 超时、最大计划步数、最大工具调用轮次、Skill 无进展次数、重规划次数上限等不得在 Planner/Runtime 核心路径中写死为静态拦截常量；必须通过外部运行时配置或显式 `AbortSignal` 驱动，默认不以静态魔数截断 Agent 的自主推理与多步执行。
+4. **禁止对特定 Skill（如夸克网盘）做特化硬编码**：`pi_skill_exec` 与平台写工具（如 `coupon_create`）必须保持通用契约化，允许 Agent 自主发现并组合任意已安装 Skill（含夸克网盘）与平台全量读写能力。
+5. **CI 门禁与独立审核必查**：`npm run test:workspace-no-hardcoding` 已纳入 PR CI（`.github/workflows/pr-checks.yml`）；任何独立 Review Agent 审核 Workspace 变更时，必须专门逐文件 review 硬编码问题并给出显式审查结论，任一违规即 `BLOCKED`。

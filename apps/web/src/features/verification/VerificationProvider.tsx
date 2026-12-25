@@ -9,8 +9,16 @@ import { acquireVerificationClient } from './client-identity';
 import { VerificationDialog } from './VerificationDialog';
 import { Button } from '../../shared/ui/Button';
 
+export type VerificationAvailability = 'loading' | 'enabled' | 'disabled' | 'unavailable';
+
+function isVerificationDisabledError(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  const payload = error.payload as { error?: { code?: string } } | undefined;
+  return error.status === 404 || (error.status === 503 && payload?.error?.code === 'VERIFICATION_DISABLED');
+}
+
 interface VerificationContextValue {
-  enabled: boolean; api: VerificationApi; clientId: string; baseUrl: string; sessions: VerificationSession[];
+  enabled: boolean; availability: VerificationAvailability; api: VerificationApi; clientId: string; baseUrl: string; sessions: VerificationSession[];
   update(session: VerificationSession): void; open(id?: string): void;
   retry(subject: VerificationSession['subject']): Promise<void>;
   embedded(loginId: string, mounted: boolean): void; nextSequence(id: string): number;
@@ -22,7 +30,7 @@ export const useVerification = () => useContext(Context);
 
 export function VerificationProvider({ transport, baseUrl = '', accountLabels = {}, children }: { transport: VerificationTransport; baseUrl?: string; accountLabels?: Record<string, string>; children: ReactNode }) {
   const api = useMemo(() => createVerificationApi(transport), [transport]);
-  const [enabled, setEnabled] = useState(false), [sessions, setSessions] = useState<VerificationSession[]>([]);
+  const [enabled, setEnabled] = useState(false), [availability, setAvailability] = useState<VerificationAvailability>('loading'), [sessions, setSessions] = useState<VerificationSession[]>([]);
   const [selected, setSelected] = useState<string>(), [opened, setOpened] = useState(true);
   const [embedded, setEmbedded] = useState<Map<string, number>>(new Map());
   const [notice, setNotice] = useState('');
@@ -87,20 +95,31 @@ export function VerificationProvider({ transport, baseUrl = '', accountLabels = 
       };
       socket.onclose = event => {
         if (heartbeat) clearInterval(heartbeat);
-        if (!stopped && event.code === 1008) void api.list().catch(() => { if (!stopped) { setSessions([]); setEnabled(false); } });
+        if (!stopped && event.code === 1008) void api.list().catch(error => {
+          if (!stopped) {
+            setSessions([]);
+            setEnabled(false);
+            if (isVerificationDisabledError(error)) {
+              stopped = true;
+              if (reconnect) clearTimeout(reconnect);
+              setAvailability('disabled');
+            } else {
+              setAvailability('unavailable');
+            }
+          }
+        });
         if (!stopped) reconnect = setTimeout(connect, 1_000);
       };
     };
     void api.list().then(result => {
       if (stopped) return;
-      setEnabled(true); setNotice(''); applySessions(result.sessions); connect();
+      setEnabled(true); setAvailability('enabled'); setNotice(''); applySessions(result.sessions); connect();
     }).catch(error => {
       if (stopped) return;
-      const payload = error instanceof ApiError ? error.payload as { error?: { code?: string } } | undefined : undefined;
-      if (error instanceof ApiError && (error.status === 404 || error.status === 503 && payload?.error?.code === 'VERIFICATION_DISABLED')) {
-        setEnabled(false); applySessions([]); setNotice(''); return;
+      if (isVerificationDisabledError(error)) {
+        setEnabled(false); setAvailability('disabled'); applySessions([]); setNotice(''); return;
       }
-      setNotice('验证状态暂不可用，请刷新后重试。');
+      setEnabled(false); setAvailability('unavailable'); setNotice('验证状态暂不可用，请刷新后重试。');
     }).finally(() => { if (!stopped) setConnecting(false); });
     document.addEventListener('visibilitychange', presence);
     window.addEventListener('blur', blur); window.addEventListener('focus', focus);
@@ -142,7 +161,7 @@ export function VerificationProvider({ transport, baseUrl = '', accountLabels = 
   }, []);
   const registerRelease = useCallback((id: string, handler?: () => Promise<void>) => { if (handler) releases.current.set(id, handler); else releases.current.delete(id); }, []);
   const releaseSession = useCallback(async (id: string) => { const release = releases.current.get(id); if (!release) throw new Error('验证连接正在恢复'); await release(); }, []);
-  const value = useMemo(() => ({ enabled, api, clientId, baseUrl, sessions, update, open, retry, embedded: registerEmbedded, nextSequence, registerRelease, releaseSession }), [enabled, api, clientId, baseUrl, sessions, update, open, retry, registerEmbedded, nextSequence, registerRelease, releaseSession]);
+  const value = useMemo(() => ({ enabled, availability, api, clientId, baseUrl, sessions, update, open, retry, embedded: registerEmbedded, nextSequence, registerRelease, releaseSession }), [enabled, availability, api, clientId, baseUrl, sessions, update, open, retry, registerEmbedded, nextSequence, registerRelease, releaseSession]);
   const active = sessions.filter(row => !terminal(row));
   const entryKey = JSON.stringify([notice, active.map(row => row.id)]);
   const current = sessions.find(row => row.id === selected) ?? active[0];

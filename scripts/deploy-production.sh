@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/deploy-command.sh"
 
 APP_DIR="${APP_DIR:-/home/ubuntu/xianyu-agent-prod}"
 COMPOSE_FILE="${COMPOSE_FILE:-compose.prod.yml}"
@@ -12,6 +13,8 @@ FRONTEND_BUILD_IMAGE="${FRONTEND_BUILD_IMAGE:-node:24-bookworm-slim}"
 WEB_ROOT="${WEB_ROOT:-/var/www/xy.chemhi.top}"
 BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/xy.chemhi.top}"
 NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"
+IMAGE_BUILD_TIMEOUT_SECONDS="${IMAGE_BUILD_TIMEOUT_SECONDS:-600}"
+IMAGE_PREPARE_ATTEMPTS="${IMAGE_PREPARE_ATTEMPTS:-2}"
 
 frontend_mutation_started=0
 frontend_backup=""
@@ -30,7 +33,7 @@ wait_for_status() {
   local attempt status
 
   for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1)); do
-    status="$(curl -ksS -o /dev/null -w '%{http_code}' "$url" || true)"
+    status="$(curl --connect-timeout 5 --max-time 10 -ksS -o /dev/null -w '%{http_code}' "$url" || true)"
     if [[ "$status" == "$expected" ]]; then
       return 0
     fi
@@ -46,7 +49,7 @@ wait_for_text() {
   local attempt body
 
   for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1)); do
-    body="$(curl -ksS "$url" || true)"
+    body="$(curl --connect-timeout 5 --max-time 10 -ksS "$url" || true)"
     if grep -Fq "$expected" <<<"$body"; then
       return 0
     fi
@@ -74,7 +77,7 @@ build_frontend() {
   sudo test -d "$WEB_ROOT" || fail "找不到 Nginx 静态目录: $WEB_ROOT"
 
   for ((attempt = 1; attempt <= FRONTEND_BUILD_ATTEMPTS; attempt += 1)); do
-    if docker run --rm \
+    if deploy_prepare_command '前端依赖与构建' 600 1 docker run --rm \
       -u 0 \
       -e NPM_CONFIG_UPDATE_NOTIFIER=false \
       -e NPM_CONFIG_REGISTRY="$NPM_REGISTRY" \
@@ -106,6 +109,12 @@ rollback_frontend() {
   sudo find "$WEB_ROOT" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
   sudo tar -xzf "$frontend_backup/site.tgz" -C "$WEB_ROOT"
   frontend_mutation_started=0
+}
+
+service_running() {
+  local service="$1" running
+  running="$(docker compose -f "$COMPOSE_FILE" ps --status running --services "$service" 2>/dev/null || true)"
+  grep -Fxq "$service" <<<"$running"
 }
 
 backend_services_running() {
@@ -181,10 +190,13 @@ fi
 docker compose -f "$COMPOSE_FILE" up "${infra_up_args[@]}" \
   postgres redis object-storage
 wait_for_postgres
-docker compose -f "$COMPOSE_FILE" build api worker
+deploy_prepare_command '构建网关和业务镜像' "$IMAGE_BUILD_TIMEOUT_SECONDS" "$IMAGE_PREPARE_ATTEMPTS" \
+  docker compose --progress plain -f "$COMPOSE_FILE" build tailscale-gateway api worker
+docker compose -f "$COMPOSE_FILE" up -d tailscale-gateway
 docker compose -f "$COMPOSE_FILE" run --rm --no-deps api node scripts/check-system-users.mjs
 docker compose -f "$COMPOSE_FILE" run --rm --no-deps api test -f scripts/verify-delivery-cutover.mjs \
-  || fail 'API 镜像缺少发货切换核验脚本，旧服务保持运行'
+  && docker compose -f "$COMPOSE_FILE" run --rm --no-deps worker test -f scripts/verify-delivery-cutover.mjs \
+  || fail 'API/worker 镜像缺少发货切换核验脚本，旧服务保持运行'
 delivery_preflight() {
   local preflight unmapped_count approval_file approved_sha approved_digest release_sha
   if preflight="$(docker compose -f "$COMPOSE_FILE" run --rm --no-deps api node scripts/verify-delivery-cutover.mjs --preflight)"; then
@@ -218,19 +230,29 @@ case "$cutover_state" in
     ;;
   'delivery cutover state: active')
     first_cutover=0
-    docker compose -f "$COMPOSE_FILE" exec -T api test -f scripts/verify-delivery-cutover.mjs \
-      && docker compose -f "$COMPOSE_FILE" exec -T worker test -f scripts/verify-delivery-cutover.mjs \
-      || fail '发货 gate 已激活，但当前 API/worker 缺少新版切换标记'
+    for svc in api worker; do
+      if service_running "$svc"; then
+        docker compose -f "$COMPOSE_FILE" exec -T "$svc" test -f scripts/verify-delivery-cutover.mjs \
+          || fail "发货 gate 已激活，但当前运行中的 $svc 缺少新版切换标记"
+      else
+        printf 'deploy-production: 发货 gate 已激活且 %s 当前未运行（可能受上次中断部署影响），将在迁移后直接拉起新镜像\n' "$svc" >&2
+      fi
+    done
     ;;
   'delivery cutover state: inactive')
     fail '发货 gate 已创建但未激活，需人工核查上次切换状态'
     ;;
   *) fail "发货切换状态异常: $cutover_state" ;;
 esac
-backend_services_running || fail '旧 API/worker 未同时运行，需检查生产状态后再切换'
+if (( first_cutover == 1 )); then
+  backend_services_running || fail '旧 API/worker 未同时运行，需检查生产状态后再切换'
+  legacy_quiesce_started=1
+elif backend_services_running; then
+  legacy_quiesce_started=1
+fi
 # The old binaries do not use the new order send guard. Quiesce both writers
 # before applying cutover migrations or starting the new payment worker.
-legacy_quiesce_started=1
+printf 'deploy-production: 镜像准备完成，开始停止旧 API/Worker 并迁移\n'
 docker compose -f "$COMPOSE_FILE" stop -t 120 api worker
 running_writers="$(docker compose -f "$COMPOSE_FILE" ps --status running --services api worker)"
 [[ -z "$running_writers" ]] || fail "旧 API/worker 仍在运行: $running_writers"
@@ -248,6 +270,7 @@ else
   [[ "$post_migration_state" == 'delivery cutover state: active' ]] || fail '迁移后发货 gate 状态异常'
 fi
 docker compose -f "$COMPOSE_FILE" up -d --force-recreate api worker
+printf 'deploy-production: 新 API/Worker 已启动，开始健康检查\n'
 
 wait_for_status "http://127.0.0.1:$UPSTREAM_PORT/healthz" "200"
 wait_for_status "http://127.0.0.1:$UPSTREAM_PORT/readyz" "200"

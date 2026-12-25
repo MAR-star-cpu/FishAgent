@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Switch } from '../../../shared/ui/Switch';
 import type { CouponBatchVM } from '../types';
 
 const typeLabels: Record<CouponBatchVM['purpose'], string> = { text: '文本', data: '批量数据', api: 'API', image: '图片' };
@@ -17,7 +18,7 @@ export function CouponBatchTable({ batches, selectedIds, page, pageSize, total, 
   return <div className="coupons-table-region">
     <div className="coupons-table-scroll">
       <div className="coupons-table" role="table" aria-label="卡券列表" data-coupons-table>
-        <div className="coupons-row coupons-head" role="row"><button type="button" className="coupons-check" aria-label={allSelected ? '取消全选' : '全选当前页'} onClick={onSelectAll}>{allSelected ? '☑' : '□'}</button><span>ID</span><span>名称</span><span>类型</span><span>内容预览</span><span>备注信息</span><span>发货设置</span><span>状态</span><span>{sortButton('createdAt', '时间')}</span><span>操作</span></div>
+        <div className="coupons-row coupons-head" role="row"><button type="button" className="coupons-check" aria-label={allSelected ? '取消全选' : '全选当前页'} onClick={onSelectAll}>{allSelected ? '☑' : '□'}</button><span>ID</span><span>名称</span><span>类型</span><span>内容预览</span><span>备注信息</span><span>发货设置</span><span>启用状态</span><span>{sortButton('createdAt', '时间')}</span><span>操作</span></div>
         {batches.map((batch) => {
           const metadata = batch.metadata;
           const previewText = getPreviewText(batch);
@@ -33,7 +34,7 @@ export function CouponBatchTable({ batches, selectedIds, page, pageSize, total, 
               : <span className="coupons-preview-cell" title={previewText}>{previewText}</span>}
             <span className="coupons-note" title={metadata?.description || undefined}>{metadata?.description || '—'}</span>
             <span className="coupons-delivery-setting">自动发货<small>延时 {metadata?.delaySeconds ?? 0} 秒</small></span>
-            <span className="coupons-status-cell"><button className={`coupon-status-switch${batch.status === 'active' ? ' on' : ''}`} type="button" role="switch" aria-checked={batch.status === 'active'} aria-label={`${batch.label || '未命名卡券'}${batch.status === 'active' ? '已启用' : '未启用'}`} disabled={batch.status === 'voided' || batch.status === 'closed' || togglingBatchId === batch.batchId} onClick={() => onToggle(batch)}><span aria-hidden="true" /><em>{batch.status === 'active' ? '启用' : '未启用'}</em></button></span>
+            <span className="coupons-status-cell"><Switch className="coupon-status-switch" checked={batch.status === 'active'} aria-label={`${batch.label || '未命名卡券'}${batch.status === 'active' ? '已启用' : '未启用'}`} disabled={batch.status === 'voided' || batch.status === 'closed' || togglingBatchId === batch.batchId} onCheckedChange={() => onToggle(batch)} /></span>
             <time className="coupons-muted">创建 {formatDate(batch.createdAt)}<br />更新 {formatDate(batch.updatedAt)}</time>
             <span className="coupons-row-actions" aria-label={`${batch.label} 操作`}>
               <button className="btn ghost btn-small coupons-action-button" type="button" aria-label="编辑" onClick={() => onEdit(batch)}>编辑</button>

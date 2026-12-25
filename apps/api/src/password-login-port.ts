@@ -7,6 +7,8 @@ export interface PasswordLoginInput {
   password: string;
   /** Stable opaque login context identifier, also used to derive a new IM device ID. */
   profileKey: string;
+  adminId?: string;
+  accountId?: string;
   expectedUserId?: string;
   signal: AbortSignal;
   assertActive(): Promise<void>;

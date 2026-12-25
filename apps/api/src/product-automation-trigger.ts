@@ -1,4 +1,5 @@
 import type { OrderRecord, Store } from './domain.js';
+import { ServiceError } from './services.js';
 import type { XianyuImMessageEvent } from './xianyu-im.js';
 import { parseXianyuSystemMessageKind } from './xianyu-system-message.js';
 import {
@@ -42,6 +43,16 @@ export interface ProductAutomationImEventResult {
   accepted: boolean;
   reason?: string;
   result?: ProductAutomationTriggerResult;
+}
+
+export interface OrderAutoDeliveryRetryResult {
+  orderNo: string;
+  outcome: 'succeeded' | 'already_delivered' | 'blocked' | 'failed';
+  status: ProductAutomationTriggerStatus;
+  reason?: string;
+  message: string;
+  executionKey?: string;
+  order?: OrderRecord;
 }
 
 export interface ProductAutomationExecutionAdapter extends AutomationExecutionPort {
@@ -118,6 +129,305 @@ export class ProductAutomationTrigger {
 
   async onReviewReminder(input: { adminId: string; order: AutomationOrderSnapshot; now: string; requestId?: string; traceId?: string }): Promise<ProductAutomationTriggerResult> {
     return this.runForOrder('review_reminder', input.adminId, input.order, input.requestId ?? `automation:reminder:${input.order.orderNo}`, input.traceId ?? `automation:reminder:${input.order.orderNo}`, undefined, input.now);
+  }
+
+  async retryPaidAutoDelivery(input: { adminId: string; accountId: string; orderNo: string; requestId: string; traceId: string }): Promise<OrderAutoDeliveryRetryResult> {
+    const order = await this.store.getOrder(input.adminId, input.orderNo, input.accountId);
+    if (!order) throw new ServiceError(404, 'NOT_FOUND', '订单不存在');
+    if (order.deliveryStatus === 'delivered' || order.orderStatus === 'completed') {
+      const response: OrderAutoDeliveryRetryResult = {
+        orderNo: order.orderNo,
+        outcome: 'already_delivered',
+        status: 'skipped',
+        reason: 'ALREADY_DELIVERED',
+        message: '订单已发货，已同步最新状态，未重复发货',
+        order,
+      };
+      await this.recordRetryAudit(input, response);
+      return response;
+    }
+    if (!isFailedDeliveryOrder(order)) {
+      throw new ServiceError(409, 'ORDER_RETRY_NOT_FAILED', '当前订单不是发货失败状态，无需重试发货');
+    }
+
+    let effectiveOrder: AutomationOrderSnapshot = order;
+    if (order.source === 'xianyu') {
+      if (this.execution.readiness !== 'ready') {
+        const response: OrderAutoDeliveryRetryResult = {
+          orderNo: order.orderNo,
+          outcome: 'blocked',
+          status: 'blocked',
+          reason: this.execution.readinessCode ?? 'AUTOMATION_EXECUTION_NOT_CONFIGURED',
+          message: '自动发货执行服务未就绪，暂无法重试发货',
+          order,
+        };
+        await this.recordRetryAudit(input, response);
+        return response;
+      }
+      let authoritative: AutomationOrderSnapshot | undefined;
+      try {
+        authoritative = await this.execution.readOrder({
+          adminId: input.adminId,
+          accountId: order.accountId,
+          productId: order.productId,
+          itemId: order.itemId,
+          itemTitle: order.itemTitle,
+          orderNo: order.orderNo,
+        });
+      } catch (error) {
+        const reason = `AUTHORITATIVE_ORDER_FAILED:${errorCode(error)}`;
+        const response: OrderAutoDeliveryRetryResult = {
+          orderNo: order.orderNo,
+          outcome: 'blocked',
+          status: 'manual_review',
+          reason,
+          message: '无法获取闲鱼最新订单状态，已中止重试以防重复发货',
+          order,
+        };
+        await this.recordRetryAudit(input, response);
+        return response;
+      }
+      if (!authoritative) {
+        const response: OrderAutoDeliveryRetryResult = {
+          orderNo: order.orderNo,
+          outcome: 'blocked',
+          status: 'manual_review',
+          reason: 'AUTHORITATIVE_ORDER_UNAVAILABLE',
+          message: '无法获取闲鱼最新订单状态，已中止重试以防重复发货',
+          order,
+        };
+        await this.recordRetryAudit(input, response);
+        return response;
+      }
+      if (authoritative.deliveryStatus === 'delivered' || authoritative.orderStatus === 'completed') {
+        const synced = (await this.store.markOrderDelivered({ adminId: input.adminId, accountId: order.accountId, orderNo: order.orderNo })) ?? order;
+        const latestOrder = (await this.store.getOrder(input.adminId, order.orderNo, order.accountId)) ?? synced;
+        const response: OrderAutoDeliveryRetryResult = {
+          orderNo: order.orderNo,
+          outcome: 'already_delivered',
+          status: 'skipped',
+          reason: 'ALREADY_DELIVERED',
+          message: '订单已发货，已同步最新状态，未重复发货',
+          order: latestOrder,
+        };
+        await this.recordRetryAudit(input, response);
+        return response;
+      }
+      if (authoritative.paymentStatus !== 'paid' || authoritative.orderStatus !== 'open' || authoritative.afterSalesStatus !== 'none' || authoritative.deliveryStatus === 'cancelled') {
+        const response: OrderAutoDeliveryRetryResult = {
+          orderNo: order.orderNo,
+          outcome: 'blocked',
+          status: 'manual_review',
+          reason: 'ORDER_NOT_DELIVERABLE',
+          message: '订单当前状态不可发货（可能已退款或关闭），未执行发货',
+          order,
+        };
+        await this.recordRetryAudit(input, response);
+        return response;
+      }
+      effectiveOrder = authoritative;
+    } else if (order.paymentStatus !== 'paid' || (order.orderStatus !== 'open' && order.orderStatus !== 'failed') || order.afterSalesStatus !== 'none' || order.deliveryStatus === 'cancelled') {
+      const response: OrderAutoDeliveryRetryResult = {
+        orderNo: order.orderNo,
+        outcome: 'blocked',
+        status: 'manual_review',
+        reason: 'ORDER_NOT_DELIVERABLE',
+        message: '订单当前状态不可发货，未执行发货',
+        order,
+      };
+      await this.recordRetryAudit(input, response);
+      return response;
+    }
+
+    const existingExecution = await this.store.getAutomationExecution(`paid_auto_delivery:${order.accountId}:${order.orderNo}`);
+    if (existingExecution?.status === 'completed' && (existingExecution.result as { status?: unknown } | undefined)?.status === 'succeeded') {
+      const synced = (await this.store.markOrderDelivered({ adminId: input.adminId, accountId: order.accountId, orderNo: order.orderNo })) ?? order;
+      const latestOrder = (await this.store.getOrder(input.adminId, order.orderNo, order.accountId)) ?? synced;
+      const response: OrderAutoDeliveryRetryResult = {
+        orderNo: order.orderNo,
+        outcome: 'already_delivered',
+        status: 'skipped',
+        executionKey: existingExecution.executionKey,
+        reason: 'ALREADY_DELIVERED',
+        message: '订单已发货，已同步最新状态，未重复发货',
+        order: latestOrder,
+      };
+      await this.recordRetryAudit(input, response);
+      return response;
+    }
+
+    if (!effectiveOrder.productId) {
+      const response: OrderAutoDeliveryRetryResult = {
+        orderNo: order.orderNo,
+        outcome: 'blocked',
+        status: 'skipped',
+        reason: 'PRODUCT_LINK_MISSING',
+        message: '订单未关联本地商品，无法按自动化规则发货',
+        order,
+      };
+      await this.recordRetryAudit(input, response);
+      return response;
+    }
+
+    const automation = await this.configs.get(input.adminId, effectiveOrder.productId);
+    const config = automation.config;
+    if (!config.paidAutoDelivery.enabled) {
+      const response: OrderAutoDeliveryRetryResult = {
+        orderNo: order.orderNo,
+        outcome: 'blocked',
+        status: 'skipped',
+        reason: 'RULE_DISABLED',
+        message: '该商品未开启付款后自动发货规则',
+        order,
+      };
+      await this.recordRetryAudit(input, response);
+      return response;
+    }
+    if (this.execution.readiness !== 'ready') {
+      const response: OrderAutoDeliveryRetryResult = {
+        orderNo: order.orderNo,
+        outcome: 'blocked',
+        status: 'blocked',
+        reason: this.execution.readinessCode ?? 'AUTOMATION_EXECUTION_NOT_CONFIGURED',
+        message: '自动发货执行服务未就绪，暂无法重试发货',
+        order,
+      };
+      await this.recordRetryAudit(input, response);
+      return response;
+    }
+    const liveBuyerIdentity = effectiveOrder.buyerNickname?.trim() || effectiveOrder.buyerName;
+    const liveBlockReason = productAutomationLiveBlockReason(this.liveConfig, liveBuyerIdentity);
+    if (liveBlockReason) {
+      const response: OrderAutoDeliveryRetryResult = {
+        orderNo: order.orderNo,
+        outcome: 'blocked',
+        status: 'blocked',
+        reason: liveBlockReason,
+        message: '当前环境自动化发货开关或买家白名单限制，未执行发货',
+        order,
+      };
+      await this.recordRetryAudit(input, response);
+      return response;
+    }
+
+    const executionKey = `paid_auto_delivery:${order.accountId}:${order.orderNo}`;
+    const resetResult = await this.store.resetFailedAutoDeliveryForManualRetry({
+      adminId: input.adminId,
+      accountId: order.accountId,
+      orderNo: order.orderNo,
+      executionKey,
+    });
+    if (!resetResult.reset && resetResult.reason === 'ALREADY_SUCCEEDED') {
+      const synced = (await this.store.markOrderDelivered({ adminId: input.adminId, accountId: order.accountId, orderNo: order.orderNo })) ?? order;
+      const latestOrder = (await this.store.getOrder(input.adminId, order.orderNo, order.accountId)) ?? synced;
+      const response: OrderAutoDeliveryRetryResult = {
+        orderNo: order.orderNo,
+        outcome: 'already_delivered',
+        status: 'skipped',
+        executionKey,
+        reason: 'ALREADY_DELIVERED',
+        message: '订单已发货，已同步最新状态，未重复发货',
+        order: latestOrder,
+      };
+      await this.recordRetryAudit(input, response);
+      return response;
+    }
+    if (!resetResult.reset && resetResult.reason === 'EXECUTION_RUNNING') {
+      const response: OrderAutoDeliveryRetryResult = {
+        orderNo: order.orderNo,
+        outcome: 'blocked',
+        status: 'skipped',
+        executionKey,
+        reason: 'EXECUTION_RUNNING',
+        message: '该订单当前正在执行自动发货，请稍后刷新查看结果',
+        order,
+      };
+      await this.recordRetryAudit(input, response);
+      return response;
+    }
+
+    try {
+      const result = await this.workflow.handlePaymentPaid({
+        adminId: input.adminId,
+        config,
+        order: effectiveOrder,
+        eventId: `manual-retry:${order.orderNo}:${input.requestId}`,
+        manualRetry: true,
+      });
+      if (result.status === 'succeeded') {
+        await this.store.markOrderDelivered({ adminId: input.adminId, accountId: order.accountId, orderNo: order.orderNo });
+        const latestOrder = (await this.store.getOrder(input.adminId, order.orderNo, order.accountId)) ?? order;
+        const response: OrderAutoDeliveryRetryResult = {
+          orderNo: order.orderNo,
+          outcome: 'succeeded',
+          status: result.status,
+          executionKey: result.executionKey,
+          reason: result.reason,
+          message: '重试发货成功',
+          order: latestOrder,
+        };
+        await this.recordRetryAudit(input, response);
+        return response;
+      }
+      if (result.status === 'skipped' && result.reason === 'already_delivered') {
+        await this.store.markOrderDelivered({ adminId: input.adminId, accountId: order.accountId, orderNo: order.orderNo });
+        const latestOrder = (await this.store.getOrder(input.adminId, order.orderNo, order.accountId)) ?? order;
+        const response: OrderAutoDeliveryRetryResult = {
+          orderNo: order.orderNo,
+          outcome: 'already_delivered',
+          status: result.status,
+          executionKey: result.executionKey,
+          reason: 'ALREADY_DELIVERED',
+          message: '订单已发货，已同步最新状态，未重复发货',
+          order: latestOrder,
+        };
+        await this.recordRetryAudit(input, response);
+        return response;
+      }
+      if (order.deliveryStatus === 'failed' || order.deliveryFailReason) {
+        await this.store.updateOrderDelivery({
+          adminId: input.adminId,
+          accountId: order.accountId,
+          orderNo: order.orderNo,
+          deliveryStatus: order.deliveryStatus === 'failed' ? 'failed' : 'pending',
+          deliveryFailReason: result.reason ?? 'DELIVERY_FAILED',
+        });
+      }
+      const latestOrder = (await this.store.getOrder(input.adminId, order.orderNo, order.accountId)) ?? order;
+      const response: OrderAutoDeliveryRetryResult = {
+        orderNo: order.orderNo,
+        outcome: 'failed',
+        status: result.status,
+        executionKey: result.executionKey,
+        reason: result.reason,
+        message: formatAutoDeliveryRetryFailureMessage(result.reason),
+        order: latestOrder,
+      };
+      await this.recordRetryAudit(input, response);
+      return response;
+    } catch (error) {
+      const reason = errorCode(error);
+      if (order.deliveryStatus === 'failed' || order.deliveryFailReason) {
+        await this.store.updateOrderDelivery({
+          adminId: input.adminId,
+          accountId: order.accountId,
+          orderNo: order.orderNo,
+          deliveryStatus: order.deliveryStatus === 'failed' ? 'failed' : 'pending',
+          deliveryFailReason: reason,
+        });
+      }
+      const latestOrder = (await this.store.getOrder(input.adminId, order.orderNo, order.accountId)) ?? order;
+      const response: OrderAutoDeliveryRetryResult = {
+        orderNo: order.orderNo,
+        outcome: 'failed',
+        status: 'failed',
+        reason,
+        message: formatAutoDeliveryRetryFailureMessage(reason),
+        order: latestOrder,
+      };
+      await this.recordRetryAudit(input, response);
+      return response;
+    }
   }
 
   /**
@@ -228,6 +538,23 @@ export class ProductAutomationTrigger {
     }
   }
 
+  private async recordRetryAudit(input: { adminId: string; accountId: string; orderNo: string; requestId: string; traceId: string }, result: OrderAutoDeliveryRetryResult): Promise<void> {
+    if (!this.audit) return;
+    try {
+      await this.audit({
+        actorId: input.adminId,
+        action: 'product.automation.retry_paid_delivery',
+        targetRef: input.orderNo,
+        requestId: input.requestId,
+        traceId: input.traceId,
+        accountId: input.accountId,
+        payload: { outcome: result.outcome, status: result.status, reason: result.reason, executionKey: result.executionKey },
+      });
+    } catch {
+      // Audit persistence must not turn an already-determined retry outcome into a failure.
+    }
+  }
+
   private async finish(trigger: ProductAutomationTriggerKind, orderNo: string, result: ProductAutomationTriggerResult, adminId: string, accountId: string, requestId: string, traceId: string): Promise<ProductAutomationTriggerResult> {
     if (this.audit) {
       try {
@@ -283,6 +610,24 @@ function extractReviewSignal(raw: Record<string, unknown> | undefined): ProductA
   const accountId = typeof value.accountId === 'string' && value.accountId.trim() ? value.accountId.trim() : undefined;
   const productId = typeof value.productId === 'string' && value.productId.trim() ? value.productId.trim() : undefined;
   return { kind: 'review_created', orderNo: value.orderNo.trim(), eventId, accountId, productId };
+}
+
+function isFailedDeliveryOrder(order: Pick<OrderRecord, 'paymentStatus' | 'orderStatus' | 'deliveryStatus' | 'deliveryFailReason'>): boolean {
+  return order.deliveryStatus === 'failed'
+    || order.orderStatus === 'failed'
+    || (order.paymentStatus === 'paid' && order.deliveryStatus === 'pending' && Boolean(order.deliveryFailReason?.trim()));
+}
+
+function formatAutoDeliveryRetryFailureMessage(reason?: string): string {
+  if (!reason) return '重试发货失败，请查看订单详情后重试';
+  if (reason === 'coupon_delivery_item_unavailable') return '重试发货失败：可用卡券库存不足';
+  if (reason === 'COUPON_SPEC_MISMATCH') return '重试发货失败：未匹配到对应规格的卡券批次';
+  if (reason === 'XIANYU_IM_NOT_READY') return '重试发货失败：闲鱼聊天连接未就绪，请稍后重试';
+  if (reason === 'CONVERSATION_MISSING') return '重试发货失败：未找到买家会话，无法发送卡券';
+  if (reason === 'DELIVERY_RESERVATION_FENCE_FAILED') return '重试发货失败：该订单存在待核对的发送保护记录，请人工核查';
+  if (reason === 'coupon_send_result_unknown' || reason === 'DELIVERY_PARTIAL_RESULT_UNKNOWN' || reason === 'coupon_commit_unknown') return '上次发券结果未确认，为防重复发券已中止自动重试，请人工核查';
+  if (reason.startsWith('shipment_confirmation_')) return '卡券已发送但确认发货未完成，请核对订单状态';
+  return `重试发货失败（${reason}）`;
 }
 
 function errorCode(error: unknown): string {

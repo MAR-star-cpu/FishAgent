@@ -19,6 +19,7 @@ import { XIANYU_USER_AGENT, xianyuSecChUa, xianyuSecChUaPlatform, xianyuSessionU
 import { createVerificationReadRequest, resolveVerificationReadRequest, type XianyuReadRequest } from './xianyu-verification-request.js';
 import { inspectXianyuVerification } from './xianyu-verification-response.js';
 import { delay, isMtopRateLimited, MTOP_MUTATION_APIS, MTOP_RATE_LIMIT_BACKOFF_MS, MTOP_RATE_LIMIT_MAX_RETRIES, MtopRateLimitCircuit } from './mtop-rate-limit.js';
+import { isAccountProxyError } from './account-proxy-policy.js';
 
 const APP_KEY = '34839810';
 export const XIANYU_IM_APP_KEY = '444e9908a51d1cb236a27862abc769c9';
@@ -105,6 +106,8 @@ export interface XianyuChatImageUploadResult {
 
 export interface XianyuMtopClientOptions {
   timeoutMs?: number;
+  resolveFetch?: (adminId: string, accountId: string) => Promise<typeof fetch>;
+  onProxyOutcome?: (input: { adminId: string; accountId: string; ok: boolean; errorCode?: string; errorMessage?: string }) => Promise<void> | void;
   loadCredential: (adminId: string, accountId: string) => Promise<MtopCredential | undefined>;
   saveCookie: (adminId: string, accountId: string, cookieHeader: string, metadata?: Record<string, string>, expected?: MtopCredential) => Promise<void | MtopCredential>;
   onFailure?: (input: { adminId: string; accountId: string; api: string; errorCode?: string; message?: string; accountInvalid: boolean; recoveryRequest?: VerificationRecoveryRequest; credential?: MtopCredential }) => Promise<void> | void;
@@ -117,6 +120,8 @@ export interface XianyuMtopClientOptions {
 
 export class XianyuMtopClient {
   private readonly timeoutMs: number;
+  private readonly resolveFetch?: XianyuMtopClientOptions['resolveFetch'];
+  private readonly onProxyOutcome?: XianyuMtopClientOptions['onProxyOutcome'];
   private readonly loadCredential: XianyuMtopClientOptions['loadCredential'];
   private readonly saveCookie: XianyuMtopClientOptions['saveCookie'];
   private readonly onFailure?: XianyuMtopClientOptions['onFailure'];
@@ -126,6 +131,8 @@ export class XianyuMtopClient {
 
   constructor(options: XianyuMtopClientOptions) {
     this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.resolveFetch = options.resolveFetch;
+    this.onProxyOutcome = options.onProxyOutcome;
     this.loadCredential = options.loadCredential;
     this.saveCookie = options.saveCookie;
     this.onFailure = options.onFailure;
@@ -140,6 +147,8 @@ export class XianyuMtopClient {
   } {
     let snapshot: MtopCredential = { ...credential, metadata: { ...credential.metadata } };
     const client = new XianyuMtopClient({ timeoutMs: this.timeoutMs, rateLimitCircuit: this.rateLimitCircuit, sleepMs: this.sleepMs,
+      resolveFetch: this.resolveFetch,
+      onProxyOutcome: this.onProxyOutcome,
       loadCredential: async (admin, account) => admin === adminId && account === accountId ? snapshot : undefined,
       saveCookie: async (_admin, _account, cookieHeader, metadata) => { snapshot = { ...snapshot, cookieHeader, metadata }; },
       onFailure: input => this.onFailure?.(bindMtopCredential({ ...input }, credential)), onSuccess: this.onSuccess });
@@ -253,7 +262,8 @@ export class XianyuMtopClient {
       const requestCookieHeader = cookieSnapshot
         ? cookieHeaderForUrl(cookieSnapshot, endpoint.toString(), Date.now(), XIANYU_TOP_SITE)
         : cookieHeader;
-      const response = await fetch(endpoint, {
+      const fetchImpl = this.resolveFetch ? await this.resolveFetch(adminId, accountId) : fetch;
+      const response = await fetchImpl(endpoint, {
         method: 'POST',
         headers: {
           accept: 'application/json, text/javascript, */*; q=0.01',
@@ -266,6 +276,7 @@ export class XianyuMtopClient {
         body: form,
         signal: AbortSignal.timeout(this.timeoutMs),
       });
+      await this.onProxyOutcome?.({ adminId, accountId, ok: true });
       const setCookies = getSetCookies(response.headers);
       if (cookieSnapshot) {
         if (setCookies.length > 0) cookieSnapshot = applySetCookies(cookieSnapshot, endpoint.toString(), setCookies, Date.now(), XIANYU_TOP_SITE);
@@ -296,9 +307,16 @@ export class XianyuMtopClient {
       const object = record(payload.object ?? payload.data ?? payload);
       const url = stringAt(object, ['url', 'imageUrl', 'imageURL']) ?? stringAt(payload, ['url', 'imageUrl', 'imageURL']);
       const [width, height] = parsePix(stringAt(object, ['pix', 'size']) ?? stringAt(payload, ['pix', 'size']));
-      if (!url) return { success: false, accountInvalid: false, errorCode: 'IMAGE_UPLOAD_URL_MISSING', message: 'image upload response missing url', cookieHeader };
+      if (!url) {
+        const detail = summarizeUploadErrorPayload(payload, object);
+        return { success: false, accountInvalid: false, errorCode: 'IMAGE_UPLOAD_URL_MISSING', message: detail ? `image upload response missing url (${detail})` : 'image upload response missing url', cookieHeader };
+      }
       return { success: true, accountInvalid: false, url, width: width || 800, height: height || 600, cookieHeader };
     } catch (error) {
+      if (isAccountProxyError(error)) {
+        await this.onProxyOutcome?.({ adminId, accountId, ok: false, errorCode: error.code, errorMessage: error.message });
+        return { success: false, accountInvalid: false, errorCode: error.code, message: error.message, cookieHeader };
+      }
       return { success: false, accountInvalid: false, errorCode: 'IMAGE_UPLOAD_FAILED', message: error instanceof Error ? error.message : 'image upload failed', cookieHeader };
     }
   }
@@ -358,6 +376,19 @@ export class XianyuMtopClient {
   async recheckItemDetail(adminId: string, accountId: string, itemId: string): Promise<XianyuItemDetailResult> {
     return new XianyuMtopClient({ timeoutMs: this.timeoutMs, rateLimitCircuit: this.rateLimitCircuit, sleepMs: this.sleepMs, loadCredential: this.loadCredential, saveCookie: this.saveCookie })
       .fetchItemDetail(adminId, accountId, itemId);
+  }
+
+  /** Passive item detail lookup for conversation trade-role verification.
+   * Uses an isolated client without account health hooks so a deleted/delisted
+   * item (FAIL_BIZ_ITEM_DEL_NOT_FOUND) never degrades a healthy seller account. */
+  async fetchItemDetailForRoleLookup(adminId: string, accountId: string, itemId: string): Promise<{ sellerId?: string; notFound?: boolean }> {
+    const response = await new XianyuMtopClient({ timeoutMs: Math.min(this.timeoutMs, 4_000), loadCredential: this.loadCredential, saveCookie: this.saveCookie })
+      .fetchItemDetail(adminId, accountId, itemId);
+    const sellerId = response.summary?.seller?.sellerId;
+    if (sellerId) return { sellerId };
+    const ret = Array.isArray(response.response?.ret) ? response.response.ret.map(String).join(' ') : '';
+    const notFound = /ITEM_DEL_NOT_FOUND|ITEM_NOT_FOUND|不存在|已删除/i.test(`${response.message ?? ''} ${ret}`);
+    return { notFound };
   }
 
   /** Recovery owns the risk revision; do not recursively run ordinary hooks. */
@@ -558,6 +589,7 @@ export class XianyuMtopClient {
     let lastError = 'MTOP_REQUEST_FAILED';
     let rateLimitRetries = 0;
     let tokenRetries = 0;
+    let transportRetries = 0;
     // D-05: records one rate-limit event, opens the write circuit at the
     // threshold, and sleeps the next backoff step when a retry remains.
     const noteRateLimit = async (): Promise<boolean> => {
@@ -571,8 +603,12 @@ export class XianyuMtopClient {
       rateLimitRetries += 1;
       return true;
     };
-    // The loop bound covers both token-expiry retries (max 2) and
-    // rate-limit retries (max 3); each kind is counted separately.
+    // The loop bound covers the initial attempt plus token-expiry retries
+    // (max 2) and rate-limit retries (max 3); each kind is counted
+    // separately. Transport errors have their own cap (max 2 retries, i.e.
+    // 3 attempts total): the widened loop bound must not turn a plain
+    // transport failure into 6 attempts (upstream test
+    // 'mutation transport exhaustion is classified as unknown, never failed').
     for (let attempt = 0; attempt < 3 + MTOP_RATE_LIMIT_MAX_RETRIES; attempt += 1) {
       const isSellerRequest = isSellerApi(api);
       const isSellerOrders = api === SOLD_ORDERS_API;
@@ -626,12 +662,14 @@ export class XianyuMtopClient {
           'user-agent': sessionUserAgent,
           cookie: requestCookieHeader,
         };
-        const response = await fetch(`${requestUrl}?${params.toString()}`, {
+        const fetchImpl = this.resolveFetch ? await this.resolveFetch(adminId, accountId) : fetch;
+        const response = await fetchImpl(`${requestUrl}?${params.toString()}`, {
           method: 'POST',
           headers: requestHeaders,
           body: new URLSearchParams({ data: dataValue }).toString(),
           signal: AbortSignal.timeout(this.timeoutMs),
         });
+        await this.onProxyOutcome?.({ adminId, accountId, ok: true });
         const setCookies = setCookieValues(response.headers);
         if (cookieSnapshot && setCookies.length > 0) {
           cookieSnapshot = applySetCookies(cookieSnapshot, requestUrl, setCookies, Date.now(), XIANYU_TOP_SITE);
@@ -700,7 +738,18 @@ export class XianyuMtopClient {
         return bindMtopCredential(result, credential);
       } catch (error) {
         if (error instanceof AccountHealthPersistenceError) throw error;
+        if (isAccountProxyError(error)) {
+          await this.onProxyOutcome?.({ adminId, accountId, ok: false, errorCode: error.code, errorMessage: error.message });
+          const result = { success: false, accountInvalid: false, errorCode: error.code, message: error.message, cookieHeader };
+          await this.reportFailure({ adminId, accountId, api, recoveryRequest, credential, ...result });
+          return bindMtopCredential(result, credential);
+        }
         lastError = error instanceof Error ? error.message : String(error);
+        // Plain transport failures (fetch throwing) retry at most twice:
+        // without this cap the widened loop bound above would retry them
+        // 6 times. The loop exits with MTOP_RETRY_EXHAUSTED either way.
+        if (transportRetries >= 2) break;
+        transportRetries += 1;
       }
     }
     const result = { success: false, accountInvalid: false, errorCode: 'MTOP_RETRY_EXHAUSTED', message: lastError, cookieHeader };
@@ -982,6 +1031,18 @@ function parsePix(value: string | undefined): [number, number] {
   if (!value) return [0, 0];
   const match = value.match(/(\d+)\s*[xX*]\s*(\d+)/);
   return match ? [Number(match[1]), Number(match[2])] : [0, 0];
+}
+
+function summarizeUploadErrorPayload(payload: Record<string, unknown>, object: Record<string, unknown>): string {
+  const parts: string[] = [];
+  if (typeof payload.success === 'boolean') parts.push(`success=${payload.success}`);
+  const code = stringAt(object, ['errorCode', 'errCode', 'code']) ?? stringAt(payload, ['errorCode', 'errCode', 'code']);
+  if (code) parts.push(`code=${code}`);
+  const ret = Array.isArray(payload.ret) ? payload.ret.filter((item): item is string => typeof item === 'string').join(',') : stringAt(payload, ['ret']);
+  if (ret) parts.push(`ret=${ret}`);
+  const msg = stringAt(object, ['errorMsg', 'message', 'msg']) ?? stringAt(payload, ['errorMsg', 'message', 'msg']);
+  if (msg) parts.push(`msg=${msg}`);
+  return parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 160);
 }
 
 function record(value: unknown): Record<string, any> { return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {}; }

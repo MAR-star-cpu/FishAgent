@@ -8,8 +8,15 @@ import {createPatchrightVerificationBrowserFactory} from './patchright-verificat
 import {acquireXianyuVerificationProfileLock} from './xianyu-verification-profile-lock.js';
 import {resolveDefaultVerificationUserDataDir} from './xianyu-verification-browser.js';
 import {officialDeviceCookies,writeDeviceCookies,absorbDeviceCookies} from './password-device-cookies.js';
+import type { ChromiumProxyLaunchConfig } from './account-proxy-bridge.js';
 
-interface Options {root?:string;executablePath?:string;timeoutMs?:number;fixture?:{home:string;mini:string;login:string}}
+interface Options {
+  root?:string;
+  executablePath?:string;
+  timeoutMs?:number;
+  fixture?:{home:string;mini:string;login:string};
+  prepareBrowserProxy?: (input: { adminId?: string; accountId?: string }) => Promise<ChromiumProxyLaunchConfig>;
+}
 const HOME='https://www.goofish.com/';
 const MINI='https://passport.goofish.com/mini_login.htm?lang=zh_cn&appName=xianyu&appEntrance=web&styleType=vertical&bizParams=&notLoadSsoView=false&notKeepLogin=false&isMobile=false&qrCodeFirst=false&stie=77';
 
@@ -28,11 +35,18 @@ export class OfficialPasswordDeviceFactory implements PasswordDeviceFactory{
     await mkdir(directory,{recursive:true,mode:0o700});
     const release=await acquireXianyuVerificationProfileLock(directory,15_000);
     let context:BrowserContext|undefined,closed=false;
-    const close=async()=>{if(closed)return;closed=true;try{await context?.close();}finally{await release();}};
+    const browserProxy = this.options.prepareBrowserProxy
+      ? await this.options.prepareBrowserProxy({ adminId: input.adminId, accountId: input.accountId })
+      : { proxy: undefined, extraArgs: [], close: async () => undefined };
+    const close=async()=>{if(closed)return;closed=true;try{await context?.close();}finally{await browserProxy.close().catch(()=>undefined);await release();}};
     const aborted=()=>{void close().catch(()=>undefined);};
     try{
       await input.assertActive();input.signal.throwIfAborted();
-      context=await createPatchrightVerificationBrowserFactory().launchPersistentContext({profileDir:directory,headless:true,hideWindow:true,serviceWorkers:'block',executablePath:this.options.executablePath}) as unknown as BrowserContext;
+      context=await createPatchrightVerificationBrowserFactory().launchPersistentContext({
+        profileDir:directory,headless:true,hideWindow:true,serviceWorkers:'block',executablePath:this.options.executablePath,
+        ...(browserProxy.proxy ? { proxy: browserProxy.proxy } : {}),
+        ...(browserProxy.extraArgs.length > 0 ? { extraArgs: browserProxy.extraArgs } : {}),
+      }) as unknown as BrowserContext;
       input.signal.addEventListener('abort',aborted,{once:true});input.signal.throwIfAborted();
       const owner=context;
       await owner.routeWebSocket('**/*',socket=>{socket.close();});

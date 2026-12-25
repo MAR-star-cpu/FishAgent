@@ -36,6 +36,7 @@ try {
   adminId = admin.id;
   const account = await runtime.store.createAccount({ adminId, platform: 'xianyu', sellerRef });
   accountId = account.id;
+  await runtime.autoReplyAgentSettings.update({ adminId, accountId, expectedVersion: 0, patch: { enabled: true }, requestId: 'pg-enable', traceId: 'pg-enable' });
   await runtime.store.publishAutoReplyRepairPolicy({ accountId, bundle: createDefaultAutoReplyRepairPolicy(accountId) });
   const product = await runtime.store.createProduct({ adminId, accountId, externalProductRef: `1078553391460-${suffix}`, title: 'Postgres 资料包', knowledgeBase: '说明适用范围和交付方式。', priceMinor: 2_590, status: 'published' });
   const detailDescription = '详情同步回填的 PostgreSQL 商品描述。';
@@ -61,6 +62,10 @@ try {
   const conversation = await runtime.store.createConversation({ adminId, accountId, buyerRef: `pg-buyer-${suffix}`, buyerDisplayName: 'Auto Reply PostgreSQL Buyer', itemRef: product.externalProductRef, itemTitle: product.title, externalConversationRef: `pg-conv-${suffix}` });
   conversationId = conversation.id;
 
+  const inboundTime = new Date();
+  // Keep a non-zero fractional part so dropping precision always fails this regression.
+  if (inboundTime.getUTCMilliseconds() === 0) inboundTime.setUTCMilliseconds(1);
+  const occurredAt = inboundTime.toISOString();
   const result = await runtime.xianyuIm.handleExternalEvent(adminId, {
     accountId,
     externalConversationRef: conversation.externalConversationRef,
@@ -69,10 +74,13 @@ try {
     direction: 'inbound',
     bodyType: 'text',
     bodyText: '请问这个是什么东西？',
-    occurredAt: new Date().toISOString(),
+    occurredAt,
   });
   assert.equal(result.created, true);
-  assert.equal(result.autoReply?.run.status, 'persisted');
+  const storedInbound = await runtime.store.findMessageByExternalRef(adminId, conversationId, `pg-inbound-${suffix}.PNM`);
+  assert.equal(storedInbound?.createdAt, occurredAt, 'PostgreSQL message readback preserves milliseconds for enable-time admission');
+  assert.equal((await runtime.store.getMessage(adminId, conversationId, storedInbound.id))?.createdAt, occurredAt);
+  assert.equal(result.autoReply?.run.status, 'persisted', result.autoReply?.run.failureCode);
   assert.equal(result.autoReply?.run.senderOutcome, 'simulated');
   assert.equal(result.autoReply?.context?.product?.id, product.id);
   assert.equal(result.autoReply?.context?.product?.knowledgeBase, '说明适用范围和交付方式。');
@@ -121,6 +129,7 @@ try {
     if (accountId) await active.store.pool.query('delete from products.products where account_id=$1', [accountId]);
     if (accountId) await active.store.pool.query('delete from observability.audit_events where account_id=$1', [accountId]);
     if (accountId) await active.store.pool.query('delete from settings.auto_reply_repair_policies where account_id=$1', [accountId]);
+    if (accountId) await active.store.pool.query('delete from settings.auto_reply_agent_account_configs where account_id=$1', [accountId]);
     if (accountId) await active.store.pool.query('delete from auth.account_credentials where account_id=$1', [accountId]);
     if (accountId) await active.store.pool.query('delete from auth.account_scopes where account_id=$1', [accountId]);
     if (accountId) await active.store.pool.query('delete from accounts.accounts where id=$1', [accountId]);

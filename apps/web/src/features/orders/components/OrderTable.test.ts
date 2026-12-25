@@ -48,4 +48,47 @@ describe('OrderTable', () => {
     expect(html).toContain('<span class="orders-avatar"></span>');
     expect(html).not.toContain('<span class="orders-avatar">买</span>');
   });
+
+  it('shows coupon delivery mode, completed status, and failed auto-delivery status accurately', () => {
+    const html = renderToStaticMarkup(createElement(OrderTable, {
+      orders: [
+        { ...order, orderNo: 'O-DONE', orderStatus: 'completed', deliveryStatus: 'delivered', deliveryType: 'coupon_only' },
+        { ...order, orderNo: 'O-FAIL', orderStatus: 'open', deliveryStatus: 'pending', deliveryType: 'coupon_only', deliveryFailReason: 'DELIVERY_SEND_RESULT_UNKNOWN' },
+      ],
+      page: 1,
+      totalPages: 1,
+      total: 2,
+      onPageChange: vi.fn(),
+      onOpen: vi.fn(),
+    }));
+    expect(html).toContain('<small>卡券交付</small>');
+    expect(html).toContain('已完成');
+    expect(html).toContain('发货失败');
+    expect(html).not.toContain('待评价');
+  });
+
+  it('renders the retry delivery button only for failed orders and shows loading text while retrying', () => {
+    const html = renderToStaticMarkup(createElement(OrderTable, {
+      orders: [
+        { ...order, orderNo: 'O-DONE', orderStatus: 'completed', deliveryStatus: 'delivered', deliveryType: 'coupon_only' },
+        { ...order, orderNo: 'O-PENDING', orderStatus: 'open', deliveryStatus: 'pending', deliveryType: 'coupon_only', deliveryFailReason: undefined },
+        { ...order, orderNo: 'O-FAIL-REASON', orderStatus: 'open', deliveryStatus: 'pending', deliveryType: 'coupon_only', deliveryFailReason: 'coupon_delivery_item_unavailable' },
+        { ...order, orderNo: 'O-FAIL-RETRYING', orderStatus: 'failed', deliveryStatus: 'failed', deliveryType: 'coupon_only', deliveryFailReason: 'XIANYU_IM_NOT_READY' },
+      ],
+      page: 1,
+      totalPages: 1,
+      total: 4,
+      onPageChange: vi.fn(),
+      onOpen: vi.fn(),
+      onRetryDelivery: vi.fn(),
+      retryingOrderNos: { 'O-FAIL-RETRYING': true },
+    }));
+    expect(html).not.toContain('data-testid="order-retry-delivery-O-DONE"');
+    expect(html).not.toContain('data-testid="order-retry-delivery-O-PENDING"');
+    expect(html).toContain('data-testid="order-retry-delivery-O-FAIL-REASON"');
+    expect(html).toContain('>重试发货</button>');
+    expect(html).toContain('data-testid="order-retry-delivery-O-FAIL-RETRYING"');
+    expect(html).toContain('disabled=""');
+    expect(html).toContain('>发货中...</button>');
+  });
 });

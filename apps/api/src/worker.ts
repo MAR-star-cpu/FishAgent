@@ -73,6 +73,7 @@ const shutdown = (signal: string) => {
     await productAutomationReminderWorker.stop();
     await worker.stop();
     await runtime.modelProviderRuntime.close();
+    await runtime.accountProxy.close();
     await runtime.xianyuIm.close();
     await runtime.redisRealtime?.close();
     await runtime.verificationRecoveryBridge?.close();

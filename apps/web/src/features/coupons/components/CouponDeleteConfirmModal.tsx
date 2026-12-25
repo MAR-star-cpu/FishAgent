@@ -1,3 +1,4 @@
+import { useEscapeDismiss } from '../../../shared/ui/useEscapeDismiss';
 import type { CouponBatchVM } from '../types';
 
 export interface CouponDeleteConfirmModalProps {
@@ -13,6 +14,7 @@ export function CouponDeleteConfirmModal({ batches, submitting = false, error, o
   const batchCount = batches.length;
   const boundProductCount = boundBatches.reduce((total, batch) => total + batch.bindings.filter((binding) => binding.status === 'active').length, 0);
   const isBulk = batchCount > 1;
+  useEscapeDismiss(!submitting, onClose);
 
   return <div className="coupons-modal-backdrop coupon-delete-modal-backdrop" role="presentation" onMouseDown={(event) => { if (!submitting && event.target === event.currentTarget) onClose(); }}>
     <section className="coupons-modal card coupon-delete-modal" role="dialog" aria-modal="true" aria-labelledby="coupon-delete-title" aria-describedby="coupon-delete-description" data-testid="coupon-delete-confirm-modal">

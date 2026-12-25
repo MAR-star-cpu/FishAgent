@@ -4,6 +4,7 @@ import type { ProductPublishPreviewVM } from '../api';
 import { toDraftInput, toDraftPatch, type ProductFormErrors } from '../validation';
 import { createInitialProductPublishValues, inferProductCategory, serializeAttachments, shouldPreviewOfficialSpecifications, type ProductPublishFormValues } from '../product-publish';
 import { ProductPublishForm } from './ProductPublishForm';
+import { useEscapeDismiss } from '../../../shared/ui/useEscapeDismiss';
 import { ProductFormStateBoundary } from './ProductFormStateBoundary';
 
 export function ProductDrawer({ mode, accountId, product, error, saving, onClose, onCreate, onUpdate, onPublish, previewProduct, optimizeDescription }: { mode: 'create' | 'edit'; accountId?: string; product?: ProductVM | null; error: ProductMutationError | null; saving: boolean; onClose: () => void; onCreate: (values: ReturnType<typeof toDraftInput>) => Promise<boolean>; onUpdate: (productId: string, patch: ReturnType<typeof toDraftPatch>, version: number) => Promise<boolean>; onPublish: (values: ProductPublishFormValues) => Promise<boolean>; previewProduct: (values: Pick<ProductPublishFormValues, 'accountId' | 'title' | 'description' | 'attachments'>) => Promise<ProductPublishPreviewVM>; optimizeDescription: (input: { title: string; description: string }) => Promise<string> }) {
@@ -16,6 +17,10 @@ export function ProductDrawer({ mode, accountId, product, error, saving, onClose
   const [officialPreview, setOfficialPreview] = useState<ProductPublishPreviewVM | null>(null);
   const [previewState, setPreviewState] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
   const previewRequestId = useRef(0);
+  useEscapeDismiss(!saving, () => {
+    if (confirmationOpen) setConfirmationOpen(false);
+    else onClose();
+  });
 
   useEffect(() => { setValues(initialValues); setErrors({}); setConfirmationOpen(false); setQueueState('draft'); setOfficialPreview(null); setPreviewState('idle'); previewRequestId.current += 1; }, [initialValues]);
 

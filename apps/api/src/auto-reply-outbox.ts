@@ -4,6 +4,22 @@ import type { MessageService } from './messages.js';
 import type { AutoReplySendInput, AutoReplySender } from './auto-reply.js';
 import { digestJson } from './security.js';
 import { assertXianyuSystemUserPoolReady, isXianyuSystemUser, XIANYU_SYSTEM_USER_IGNORED } from './xianyu-system-users.js';
+import { HISTORICAL_MESSAGE_IGNORED } from './auto-reply-freshness.js';
+import {
+  CONVERSATION_BUYER_ROLE_IGNORED,
+  CONVERSATION_ROLE_UNVERIFIED,
+  evaluateSellerAutoReplyRoleGate,
+  isStoredTradeRoleFresh,
+} from './conversation-trade-role.js';
+
+const NON_RETRYABLE_POLICY_CODES = new Set<string>([
+  XIANYU_SYSTEM_USER_IGNORED,
+  CONVERSATION_BUYER_ROLE_IGNORED,
+  HISTORICAL_MESSAGE_IGNORED,
+  'AUTO_REPLY_DISABLED',
+  'PRODUCT_AUTO_REPLY_DISABLED',
+  'PRODUCT_AUTO_REPLY_BEFORE_ENABLE',
+]);
 
 export const AUTO_REPLY_SEND_OUTBOX_SCOPE = 'auto_reply_send';
 
@@ -20,6 +36,9 @@ export interface AutoReplyOutboxSenderOptions {
   workerId?: string;
   leaseMs?: number;
   retryDelayMs?: number;
+  assertAutoReplyEnabled?: (adminId: string, accountId: string, input?: AutoReplyOutboxSendInput) => Promise<void>;
+  assertMessageRecent?: (input: AutoReplyOutboxSendInput) => Promise<void>;
+  resolveConversationTradeRole?: (adminId: string, conversation: ConversationRecord) => Promise<ConversationRecord>;
 }
 
 export interface AutoReplyOutboxRecoveryResult {
@@ -37,6 +56,9 @@ export class ReliableExternalAutoReplySender implements AutoReplySender {
   private readonly workerId: string;
   private readonly leaseMs: number;
   private readonly retryDelayMs: number;
+  private readonly assertAutoReplyEnabled?: (adminId: string, accountId: string, input?: AutoReplyOutboxSendInput) => Promise<void>;
+  private readonly assertMessageRecent?: (input: AutoReplyOutboxSendInput) => Promise<void>;
+  private readonly resolveConversationTradeRole?: (adminId: string, conversation: ConversationRecord) => Promise<ConversationRecord>;
 
   constructor(
     private readonly store: Store,
@@ -47,6 +69,9 @@ export class ReliableExternalAutoReplySender implements AutoReplySender {
     this.workerId = options.workerId ?? `auto-reply-send:${process.pid}:${randomUUID()}`;
     this.leaseMs = Math.max(5_000, Math.min(options.leaseMs ?? 30_000, 300_000));
     this.retryDelayMs = Math.max(100, Math.min(options.retryDelayMs ?? 1_000, 60_000));
+    this.assertAutoReplyEnabled = options.assertAutoReplyEnabled;
+    this.assertMessageRecent = options.assertMessageRecent;
+    this.resolveConversationTradeRole = options.resolveConversationTradeRole;
   }
 
   async send(input: AutoReplyOutboxSendInput): Promise<{ outcome: 'simulated' | 'known_success' | 'known_failure' | 'unknown'; externalMessageRef?: string; outboxJobId?: string }> {
@@ -94,9 +119,10 @@ export class ReliableExternalAutoReplySender implements AutoReplySender {
       if (current.status !== 'succeeded') {
         const payload = inputForPayload(current.payload);
         try { await this.assertRecipientAllowed(payload); } catch (error) {
-          if (errorCode(error) === 'SYSTEM_USERS_CONFIG_UNAVAILABLE') continue;
-          if (errorCode(error) !== XIANYU_SYSTEM_USER_IGNORED) throw error;
-          await this.suppressRun({ ...input, reason: XIANYU_SYSTEM_USER_IGNORED });
+          const code = errorCode(error);
+          if (code === 'SYSTEM_USERS_CONFIG_UNAVAILABLE' || code === CONVERSATION_ROLE_UNVERIFIED) continue;
+          if (!NON_RETRYABLE_POLICY_CODES.has(code)) throw error;
+          await this.suppressRun({ ...input, reason: code });
           continue;
         }
         if (current.status === 'processing' && !leaseExpired(current)) continue;
@@ -136,15 +162,26 @@ export class ReliableExternalAutoReplySender implements AutoReplySender {
   }
 
   private async assertRecipientAllowed(input: AutoReplyOutboxSendInput): Promise<void> {
-    const current = await this.store.getConversation(input.adminId, input.conversation.id);
+    let current = await this.store.getConversation(input.adminId, input.conversation.id);
     if (!current || current.accountId !== input.accountId) throw new Error('CONVERSATION_NOT_FOUND');
     assertXianyuSystemUserPoolReady();
     if ([input.recipientRef, input.conversation.buyerRef, current.buyerRef].some(isXianyuSystemUser)) throw new Error(XIANYU_SYSTEM_USER_IGNORED);
+    if (!isStoredTradeRoleFresh(current, current.itemRef) && this.resolveConversationTradeRole) {
+      try {
+        current = await this.resolveConversationTradeRole(input.adminId, current);
+      } catch {
+        // Fail closed to CONVERSATION_ROLE_UNVERIFIED below if resolution is temporarily unavailable.
+      }
+    }
+    const roleGate = evaluateSellerAutoReplyRoleGate(current);
+    if (!roleGate.allowed) throw new Error(roleGate.code ?? CONVERSATION_ROLE_UNVERIFIED);
+    if (this.assertMessageRecent) await this.assertMessageRecent(input);
+    if (this.assertAutoReplyEnabled) await this.assertAutoReplyEnabled(input.adminId, input.accountId, input);
   }
 
   private async handleSendFailure(id: string, error: unknown): Promise<void> {
     const code = errorCode(error), errorDigest = digestJson({ code });
-    if (code === XIANYU_SYSTEM_USER_IGNORED) await this.store.deadLetterAutoReplyOutbox({ id, workerId: this.workerId, errorCode: code, errorDigest });
+    if (NON_RETRYABLE_POLICY_CODES.has(code)) await this.store.deadLetterAutoReplyOutbox({ id, workerId: this.workerId, errorCode: code, errorDigest });
     else await this.store.retryAutoReplyOutbox({ id, workerId: this.workerId, errorCode: code, errorDigest, availableAt: new Date(Date.now() + this.retryDelayMs).toISOString() });
   }
 }

@@ -169,7 +169,7 @@ async function run() {
   const expectedTypography = { row: '14px', head: '13px', title: '14px', titleMeta: '12px', coupons: '14px', knowledgeBase: '14px', meta: '12px', pagination: '12px', pageButton: '13px' };
   if (JSON.stringify(tableTypography) !== JSON.stringify(expectedTypography)) throw new Error(`product table typography mismatch: ${JSON.stringify(tableTypography)}`);
   const columns = await evaluate(cdp, 'Array.from(document.querySelectorAll(".products-head > span")).map((item) => item.textContent?.trim() ?? "").map((text) => text.replace(/\\s*[↑↓↕]$/, "")).filter(Boolean)');
-  const expectedColumns = ['商品标题', '价格', '关联卡券', '自动化', '知识库', '创建时间', '操作'];
+  const expectedColumns = ['商品标题', '价格', '关联卡券', '自动化', '自动回复', '知识库', '创建时间', '操作'];
   if (JSON.stringify(columns) !== JSON.stringify(expectedColumns)) throw new Error(`product columns mismatch: ${JSON.stringify(columns)}`);
   const productText = String(await evaluate(cdp, 'document.body.innerText'));
   if (!productText.includes('Chrome E2E 卡券') || !productText.includes('请用简洁中文回答买家问题。')) throw new Error('coupon or AI prompt column content missing');

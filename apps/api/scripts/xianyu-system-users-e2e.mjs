@@ -26,6 +26,7 @@ try{
   const admin=await runtime.store.createAdmin({email:'system-users-e2e@example.test',passwordHash:'fixture-only',displayName:'System users test',role:'admin'});
   const csrf=randomUUID(),session=await runtime.store.createSession({adminId:admin.id,csrfTokenHash:sha256(csrf),expiresAt:new Date(Date.now()+3600000).toISOString()});
   const account=await runtime.store.createAccount({adminId:admin.id,platform:'xianyu',sellerRef:'fixture-seller',displayName:'系统用户测试账号'});
+  await runtime.autoReplyAgentSettings.update({adminId:admin.id,accountId:account.id,expectedVersion:0,patch:{enabled:true},requestId:'system-users-enable',traceId:'system-users-enable'});
   const conversation=await runtime.store.createConversation({adminId:admin.id,accountId:account.id,buyerRef:'1400',buyerDisplayName:'闲小蜜测试通知',externalConversationRef:'fixture-conv'});
   const custom=await runtime.store.createConversation({adminId:admin.id,accountId:account.id,buyerRef:'2400',buyerDisplayName:'自定义系统用户',externalConversationRef:'custom-conv'});
   const history=[{message:{messageId:'history-system.PNM',senderUserId:'1400@goofish',createAt:Date.now(),content:{custom:{type:1,data:Buffer.from(JSON.stringify({text:{text:'系统通知历史验收'}})).toString('base64')}}}}];

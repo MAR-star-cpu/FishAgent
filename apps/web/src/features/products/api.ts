@@ -15,6 +15,7 @@ export interface ProductsApi {
   createDraft(input: ProductDraftInput, options?: { idempotencyKey?: string }): Promise<ProductVM>;
   updateDraft(productId: string, patch: ProductDraftPatch, options: { configVersion: number; idempotencyKey?: string }): Promise<ProductVM>;
   updateKnowledgeBase(productId: string, input: { accountId: string; knowledgeBase: string | null; configVersion: number; idempotencyKey?: string }): Promise<ProductVM>;
+  setAutoReplyEnabled(productId: string, input: { accountId: string; autoReplyEnabled: boolean; configVersion: number; idempotencyKey?: string }): Promise<ProductVM>;
   generateKnowledgeBaseFromConversations(productId: string, input: { accountId: string; configVersion: number; idempotencyKey?: string }): Promise<ProductKnowledgeBaseActionVM>;
   optimizeKnowledgeBase(productId: string, input: { accountId: string; configVersion: number; idempotencyKey?: string }): Promise<ProductKnowledgeBaseActionVM>;
   publishProduct(input: ProductPublishRequest, options?: { idempotencyKey?: string }): Promise<ProductPublishResultVM>;
@@ -106,6 +107,7 @@ interface ProductPayload {
   xianyuListRank?: number;
   xianyu_list_rank?: number;
   sourcePayloadDigest?: string;
+  autoReplyEnabled?: boolean;
   createdAt?: string;
   updatedAt?: string;
   couponBatches?: ProductCouponVM[];
@@ -240,6 +242,7 @@ function toProductVM(product: ProductPayload): ProductVM {
     xianyuUpdatedAt: product.xianyuUpdatedAt,
     xianyuListRank: product.xianyuListRank ?? product.xianyu_list_rank,
     sourcePayloadDigest: product.sourcePayloadDigest,
+    autoReplyEnabled: product.autoReplyEnabled !== false,
     createdAt: product.createdAt ?? product.updatedAt ?? new Date(0).toISOString(),
     updatedAt: product.updatedAt ?? new Date(0).toISOString(),
     couponBatches: product.couponBatches ?? [],
@@ -456,6 +459,19 @@ export function createProductsApi(transport: ProductsApiTransport): ProductsApi 
       });
       return toProductVM(unwrapEnvelope(payload));
     },
+    async setAutoReplyEnabled(productId, input) {
+      const patchRequest = requireTransportMethod(transport, 'patch');
+      const payload = await patchRequest<ProductPayload | ApiEnvelope<ProductPayload>>(`/api/v1/products/${encodeURIComponent(productId)}`, {
+        accountId: input.accountId,
+        autoReplyEnabled: input.autoReplyEnabled,
+      }, {
+        headers: {
+          'Idempotency-Key': input.idempotencyKey ?? idempotencyKey('product-auto-reply'),
+          'If-Match-Version': String(input.configVersion),
+        },
+      });
+      return toProductVM(unwrapEnvelope(payload));
+    },
     async generateKnowledgeBaseFromConversations(productId, input) {
       const post = requireTransportMethod(transport, 'post');
       const payload = await post<ProductKnowledgeBaseActionPayload | ApiEnvelope<ProductKnowledgeBaseActionPayload>>(`/api/v1/products/${encodeURIComponent(productId)}/knowledge-base/generate-from-conversations`, { accountId: input.accountId }, { headers: { 'Idempotency-Key': input.idempotencyKey ?? idempotencyKey('product-knowledge-base-generate'), 'If-Match-Version': String(input.configVersion) } });
@@ -610,6 +626,24 @@ export function createMockProductsApi(seed: ProductVM[] = [
       product.configVersion += 1;
       product.updatedAt = new Date().toISOString();
       return product;
+    },
+    async setAutoReplyEnabled(productId, input) {
+      const product = seed.find((item) => item.id === productId);
+      if (!product) throw new Error('PRODUCT_NOT_FOUND');
+      if (product.accountId !== input.accountId) {
+        const error = new Error('FORBIDDEN') as Error & { status?: number };
+        error.status = 403;
+        throw error;
+      }
+      if (product.configVersion !== input.configVersion) {
+        const error = new Error('PRODUCT_VERSION_CONFLICT') as Error & { status?: number };
+        error.status = 409;
+        throw error;
+      }
+      product.autoReplyEnabled = input.autoReplyEnabled;
+      product.configVersion += 1;
+      product.updatedAt = new Date().toISOString();
+      return { ...product };
     },
     async generateKnowledgeBaseFromConversations(productId) {
       const product = seed.find((item) => item.id === productId);

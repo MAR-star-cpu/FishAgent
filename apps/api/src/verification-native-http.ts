@@ -4,6 +4,7 @@ import type { VerificationRuntime } from './verification-runtime.js';
 import { VerificationError } from './verification-domain.js';
 import { verificationClientId } from './verification-realtime.js';
 import type { NativeVerificationControl } from './verification-native-candidate.js';
+import { isProxyModeEnabled } from './account-proxy-policy.js';
 
 /** Signed URLs and candidates are ephemeral: do not use the persistent
  * idempotency cache. Coordinator leases/operations provide bounded replay. */
@@ -19,6 +20,15 @@ export async function verificationNativeHttp(runtime: VerificationRuntime, ctx: 
   const clientId = verificationClientId(ctx.body.clientInstanceId);
   if (!Number.isSafeInteger(ctx.body.challengeGeneration) || Number(ctx.body.challengeGeneration) < 1) throw new VerificationError('VERIFICATION_INPUT_INVALID', 422);
   const base = { adminId: auth.admin.id, authSessionId: auth.session.id, clientId, challengeGeneration: Number(ctx.body.challengeGeneration) };
+  const existing = await runtime.coordinator.snapshot(id, auth.admin.id);
+  const proxyAccountId = existing.subject.accountId
+    ?? (existing.subject.loginSessionId ? (await runtime.store.getLoginSessionById(auth.admin.id, existing.subject.loginSessionId))?.accountId : undefined);
+  if (proxyAccountId) {
+    const proxy = await runtime.store.getAccountProxy(auth.admin.id, proxyAccountId);
+    if (isProxyModeEnabled(proxy?.mode)) {
+      throw new VerificationError('VERIFICATION_NATIVE_DISABLED_FOR_PROXY', 409);
+    }
+  }
   let data, claimFence: NativeVerificationControl | undefined;
   if (action === 'presentation') {
     const result = await runtime.coordinator.nativePresentation(id, base);

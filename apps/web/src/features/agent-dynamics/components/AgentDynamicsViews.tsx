@@ -1,6 +1,8 @@
 import type { ReactNode } from 'react';
+import { useEscapeDismiss } from '../../../shared/ui/useEscapeDismiss';
 import { AgentDynamicsDropdown } from './AgentDynamicsDropdown';
 import { SearchField } from '../../../shared/ui/SearchField';
+import { TableLoadingState } from '../../../shared/ui/TableLoadingState';
 import type {
   AgentDynamicsExceptionVM,
   AgentDynamicsDetailState,
@@ -109,10 +111,10 @@ export function RunsTable({ filters, data, onFilterChange, onOpenRun, onRetry, l
     { value: 'persistence' as const, label: '提交并落库' },
   ];
   return <section className="agent-dynamics-card agent-dynamics-runs">
-    <div className="agent-dynamics-runs-toolbar"><div><div className="agent-dynamics-panel-title">运行记录</div><div className="agent-dynamics-panel-desc">每条买家消息对应一条 Agent Run；点击记录查看完整输入、阶段和结果。</div></div><div className="agent-dynamics-filters"><AgentDynamicsDropdown value={filters.status} options={statusOptions} ariaLabel="运行状态" triggerClassName="agent-dynamics-filter" onChange={(status) => onFilterChange({ status, page: 1 })} /><AgentDynamicsDropdown value={filters.stage} options={stageOptions} ariaLabel="运行阶段" triggerClassName="agent-dynamics-filter" onChange={(stage) => onFilterChange({ stage, page: 1 })} /><SearchField aria-label="搜索买家、商品或消息" className="agent-dynamics-search" value={filters.keyword} onChange={(event) => onFilterChange({ keyword: event.target.value, page: 1 })} placeholder="搜索买家、商品或消息" /></div></div>
+    <div className="agent-dynamics-runs-toolbar"><div><div className="agent-dynamics-panel-title">运行记录</div><div className="agent-dynamics-panel-desc">每条入站消息对应一条 Agent Run；仅确认当前账号为卖家的会话允许自动回复。</div></div><div className="agent-dynamics-filters"><AgentDynamicsDropdown value={filters.status} options={statusOptions} ariaLabel="运行状态" triggerClassName="agent-dynamics-filter" onChange={(status) => onFilterChange({ status, page: 1 })} /><AgentDynamicsDropdown value={filters.stage} options={stageOptions} ariaLabel="运行阶段" triggerClassName="agent-dynamics-filter" onChange={(stage) => onFilterChange({ stage, page: 1 })} /><SearchField aria-label="搜索对方、商品或消息" className="agent-dynamics-search" value={filters.keyword} onChange={(event) => onFilterChange({ keyword: event.target.value, page: 1 })} placeholder="搜索对方、商品或消息" /></div></div>
     {error && <div className="agent-dynamics-inline-error" role="alert"><span>{error.message}</span>{error.retryable && <button type="button" className="agent-dynamics-link-btn" onClick={onRetry}>重试</button>}</div>}
-    {loading && !data ? <div className="agent-dynamics-table-state"><span className="agent-dynamics-spinner" />正在读取运行记录…</div> : data && data.items.length > 0 ? <>
-      <div className="agent-dynamics-table-scroll"><table className="agent-dynamics-run-table"><thead><tr><th>时间 / 买家</th><th>商品</th><th>意图</th><th>当前阶段</th><th>执行状态</th><th>发送 / 落库</th><th>耗时</th></tr></thead><tbody>{data.items.map((row) => <RunTableRow row={row} key={row.runId} onOpen={() => onOpenRun(row.runId)} />)}</tbody></table></div>
+    {loading && !data ? <TableLoadingState label="正在读取运行记录…" className="agent-dynamics-table-state agent-dynamics-table-state-loading" spinnerClassName="agent-dynamics-spinner" /> : data && data.items.length > 0 ? <>
+      <div className="agent-dynamics-table-scroll"><table className="agent-dynamics-run-table"><thead><tr><th>时间 / 对方</th><th>商品</th><th>意图</th><th>当前阶段</th><th>执行状态</th><th>发送 / 落库</th><th>耗时</th></tr></thead><tbody>{data.items.map((row) => <RunTableRow row={row} key={row.runId} onOpen={() => onOpenRun(row.runId)} />)}</tbody></table></div>
       <nav className="agent-dynamics-run-footer" aria-label="运行记录分页" data-testid="agent-dynamics-pagination"><span>共 {data.total.toLocaleString('zh-CN')} 条</span><div className="agent-dynamics-pagination"><button className="agent-dynamics-page-btn" type="button" onClick={() => onFilterChange({ page: data.page - 1 })} disabled={data.page <= 1}>上一页</button>{getPageItems(data.page, data.totalPages).map((item, index) => item === 'ellipsis' ? <span className="agent-dynamics-page-ellipsis" key={`ellipsis-${index}`}>…</span> : <button type="button" key={item} aria-current={item === data.page ? 'page' : undefined} className={`agent-dynamics-page-btn${item === data.page ? ' active' : ''}`} onClick={() => onFilterChange({ page: item })}>{item}</button>)}<button className="agent-dynamics-page-btn" type="button" onClick={() => onFilterChange({ page: data.page + 1 })} disabled={data.page >= data.totalPages}>下一页</button></div><span>第 {data.page} / {data.totalPages} 页</span></nav>
     </> : <div className="agent-dynamics-table-state"><strong>暂无运行记录</strong><span>当前筛选范围没有可展示的 Agent Run。</span></div>}
   </section>;
@@ -125,14 +127,23 @@ function getPageItems(page: number, totalPages: number): Array<number | 'ellipsi
   return [1, 'ellipsis', page - 1, page, page + 1, 'ellipsis', totalPages];
 }
 
+function peerRoleTag(tradeRole?: 'seller' | 'buyer' | 'unknown'): { label: string; tone: AgentDynamicsTone } | undefined {
+  if (tradeRole === 'seller') return { label: '买家', tone: 'success' };
+  if (tradeRole === 'buyer') return { label: '卖家', tone: 'warn' };
+  if (tradeRole === 'unknown') return { label: '待确认', tone: 'gray' };
+  return undefined;
+}
+
 function RunTableRow({ row, onOpen }: { row: AgentDynamicsRunRowVM; onOpen: () => void }) {
+  const roleTag = peerRoleTag(row.buyer.tradeRole);
   return <tr onClick={onOpen} tabIndex={0} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpen(); } }}>
-    <td><div className="agent-dynamics-buyer-cell"><span className="agent-dynamics-buyer-avatar">{row.buyer.avatar ?? row.buyer.name.slice(0, 1)}</span><div><div className="agent-dynamics-buyer-name">{row.buyer.name}</div><div className="agent-dynamics-buyer-msg">{row.inboundPreview}</div></div></div></td>
+    <td><div className="agent-dynamics-buyer-cell"><span className="agent-dynamics-buyer-avatar">{row.buyer.avatar ?? row.buyer.name.slice(0, 1)}</span><div><div className="agent-dynamics-buyer-name"><span>{row.buyer.name}</span>{roleTag && <StatusTag tone={roleTag.tone}>{roleTag.label}</StatusTag>}</div><div className="agent-dynamics-buyer-msg">{row.inboundPreview}</div></div></div></td>
     <td>{row.product.name}</td><td>{row.intent}</td><td><StatusTag tone={row.stage.tone}>{row.stage.label}</StatusTag></td><td><StatusTag tone={row.decision.tone}>{row.decision.label}</StatusTag></td><td><StatusTag tone={row.senderOutcome.tone}>{row.senderOutcome.label}</StatusTag></td><td className="agent-dynamics-muted">{(row.durationMs / 1000).toFixed(1)}s</td>
   </tr>;
 }
 
 export function RunDrawer({ detail, onClose, onRetry, onOpenChat }: { detail: { phase: AgentDynamicsDetailState['phase']; data: AgentDynamicsRunDetailVM | null; error: AgentDynamicsLoadError | null; }; onClose: () => void; onRetry: () => void; onOpenChat: (path?: string) => void }) {
+  useEscapeDismiss(detail.phase !== 'idle', onClose);
   return <div className={`agent-dynamics-drawer-backdrop ${detail.phase !== 'idle' ? 'open' : ''}`} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <aside className="agent-dynamics-drawer" role="dialog" aria-modal="true" aria-label="运行详情">
       {detail.phase === 'loading' ? <div className="agent-dynamics-drawer-state"><span className="agent-dynamics-spinner" />正在读取运行详情…</div> : detail.error ? <div className="agent-dynamics-drawer-state"><strong>{detail.error.message}</strong>{detail.error.retryable && <button type="button" className="agent-dynamics-btn primary" onClick={onRetry}>重试</button>}</div> : detail.data ? <RunDrawerContent detail={detail.data} onClose={onClose} onOpenChat={onOpenChat} /> : null}
@@ -141,10 +152,11 @@ export function RunDrawer({ detail, onClose, onRetry, onOpenChat }: { detail: { 
 }
 
 function RunDrawerContent({ detail, onClose, onOpenChat }: { detail: AgentDynamicsRunDetailVM; onClose: () => void; onOpenChat: (path?: string) => void }) {
+  const roleTag = peerRoleTag(detail.buyer.tradeRole);
   return <>
     <div className="agent-dynamics-drawer-head"><div><div className="agent-dynamics-drawer-kicker">Auto Reply Run</div><div className="agent-dynamics-drawer-title">{detail.decision.label === '执行失败' ? '回复失败 · 模型请求超时' : detail.decision.label === '待人工' ? '待人工 · 发货时间确认' : detail.decision.label === '处理中' ? '处理中 · 跨商品咨询' : '运行详情'}</div></div><button type="button" className="agent-dynamics-close" onClick={onClose} aria-label="关闭">×</button></div>
-    <div className="agent-dynamics-detail-grid"><DetailItem label="买家" value={detail.buyer.name} /><DetailItem label="商品" value={detail.product.name} /><DetailItem label="执行状态" value={<StatusTag tone={detail.decision.tone}>{detail.decision.label === '自动回复' ? '已完成' : detail.decision.label}</StatusTag>} /><DetailItem label="发送 / 落库" value={<StatusTag tone={detail.senderOutcome.tone}>{detail.outcomeLabel}</StatusTag>} /></div>
-    <div className="agent-dynamics-drawer-section"><div className="agent-dynamics-drawer-section-title">买家输入</div><div className="agent-dynamics-message-box">{detail.message}</div></div>
+    <div className="agent-dynamics-detail-grid"><DetailItem label={roleTag ? `对方（${roleTag.label}）` : '对方'} value={detail.buyer.name} /><DetailItem label="商品" value={detail.product.name} /><DetailItem label="执行状态" value={<StatusTag tone={detail.decision.tone}>{detail.decision.label === '自动回复' ? '已完成' : detail.decision.label}</StatusTag>} /><DetailItem label="发送 / 落库" value={<StatusTag tone={detail.senderOutcome.tone}>{detail.outcomeLabel}</StatusTag>} /></div>
+    <div className="agent-dynamics-drawer-section"><div className="agent-dynamics-drawer-section-title">入站消息</div><div className="agent-dynamics-message-box">{detail.message}</div></div>
     <div className="agent-dynamics-drawer-section"><div className="agent-dynamics-drawer-section-title">处理时间线</div><Timeline items={detail.timeline} /></div>
     <div className="agent-dynamics-drawer-section"><div className="agent-dynamics-drawer-section-title">最终回复</div><div className="agent-dynamics-reply-box">{detail.reply ?? '本次没有可展示的最终回复。'}</div></div>
     <div className="agent-dynamics-drawer-actions"><button type="button" className="agent-dynamics-btn primary" onClick={() => onOpenChat(detail.chatPath)}>打开在线聊天</button><button type="button" className="agent-dynamics-btn">标记已处理</button></div>

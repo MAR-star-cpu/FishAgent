@@ -28,6 +28,7 @@ export class XianyuProductAutomationExecutionAdapter implements ProductAutomatio
     private readonly getIm: () => XianyuImService | undefined,
     private readonly audit?: (input: { adminId: string; action: string; accountId?: string; orderNo?: string; executionKey?: string; payload?: unknown }) => Promise<unknown> | unknown,
     private readonly couponAssets?: CouponAssetService,
+    private readonly resolveFetch?: (adminId: string, accountId: string) => Promise<typeof fetch>,
   ) {}
 
   async reserveCoupon(input: Parameters<AutomationExecutionPort['reserveCoupon']>[0]): Promise<{ reservationId: string; quantity: number; noLogisticsForm?: boolean; tradeText?: string }> {
@@ -135,7 +136,7 @@ export class XianyuProductAutomationExecutionAdapter implements ProductAutomatio
         if (input.purpose !== 'delivery') await waitForDelay(resolved.delaySeconds);
         let imageIndex = 0;
         for (const imageUrl of resolved.imageUrls) {
-          const file = await this.resolveImage(adminId, batch.id, imageUrl);
+          const file = await this.resolveImage(adminId, input.accountId, batch.id, imageUrl);
           const stepKey = `${item.itemId}:image:${imageIndex}`;
           const requestId = `automation:${input.executionKey}:${stepKey}`;
           if (input.purpose === 'delivery') {
@@ -325,7 +326,7 @@ export class XianyuProductAutomationExecutionAdapter implements ProductAutomatio
     return order;
   }
 
-  private async resolveImage(adminId: string, batchId: string, imageUrl: string): Promise<{ filename: string; contentType: string; data: Buffer }> {
+  private async resolveImage(adminId: string, accountId: string, batchId: string, imageUrl: string): Promise<{ filename: string; contentType: string; data: Buffer }> {
     const assetMatch = imageUrl.match(/\/api\/v1\/coupons\/batches\/[^/]+\/assets\/([^/?#]+)/u);
     if (assetMatch && this.couponAssets) {
       const asset = await this.couponAssets.getAsset({ adminId, batchId, assetId: decodeURIComponent(assetMatch[1]) });
@@ -333,7 +334,8 @@ export class XianyuProductAutomationExecutionAdapter implements ProductAutomatio
     }
     const dataUrl = imageUrl.match(/^data:(image\/[^;]+);base64,(.+)$/u);
     if (dataUrl) return { filename: 'coupon-image', contentType: dataUrl[1], data: Buffer.from(dataUrl[2], 'base64') };
-    const response = await fetch(imageUrl, { signal: AbortSignal.timeout(15_000) });
+    const fetchImpl = this.resolveFetch ? await this.resolveFetch(adminId, accountId) : fetch;
+    const response = await fetchImpl(imageUrl, { signal: AbortSignal.timeout(15_000) });
     if (!response.ok) throw new Error(`COUPON_IMAGE_HTTP_${response.status}`);
     const contentType = response.headers.get('content-type')?.split(';')[0] || 'image/jpeg';
     return { filename: imageUrl.split('/').pop()?.split('?')[0] || 'coupon-image', contentType, data: Buffer.from(await response.arrayBuffer()) };

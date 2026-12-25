@@ -218,7 +218,7 @@ test('buyer acknowledgement after the latest AI reply is skipped without generat
       direction: 'inbound',
       bodyType: 'text',
       bodyText: '什么时候发货？',
-      occurredAt: '2026-10-05T01:00:00.000Z',
+      occurredAt: new Date(Date.now() - 2_000).toISOString(),
     });
     assert.equal(first.autoReply?.run.status, 'persisted');
 
@@ -231,7 +231,7 @@ test('buyer acknowledgement after the latest AI reply is skipped without generat
       direction: 'inbound',
       bodyType: 'text',
       bodyText: 'OK',
-      occurredAt: '2026-10-05T01:00:01.000Z',
+      occurredAt: new Date().toISOString(),
     });
 
     assert.equal(acknowledgement.autoReply?.run.status, 'skipped');
@@ -261,13 +261,13 @@ test('acknowledgement is not suppressed when a newer buyer message follows the a
 
     const first = await runtime.xianyuIm.handleExternalEvent(adminId, {
       accountId: account.id, externalConversationRef: conversation.externalConversationRef!, externalMessageRef: 'ack-follow-up-question.PNM',
-      senderRef: conversation.buyerRef, senderName: conversation.buyerDisplayName, direction: 'inbound', bodyType: 'text', bodyText: 'What is the delivery time?', occurredAt: '2026-10-05T01:00:00.000Z',
+      senderRef: conversation.buyerRef, senderName: conversation.buyerDisplayName, direction: 'inbound', bodyType: 'text', bodyText: 'What is the delivery time?', occurredAt: new Date(Date.now() - 2_000).toISOString(),
     });
     assert.equal(first.autoReply?.run.status, 'persisted');
 
     const followUp = await runtime.xianyuIm.handleExternalEvent(adminId, {
       accountId: account.id, externalConversationRef: conversation.externalConversationRef!, externalMessageRef: 'ack-follow-up-new-question.PNM',
-      senderRef: conversation.buyerRef, senderName: conversation.buyerDisplayName, direction: 'inbound', bodyType: 'text', bodyText: 'OK, and can I change the address?', occurredAt: '2026-10-05T01:00:01.000Z',
+      senderRef: conversation.buyerRef, senderName: conversation.buyerDisplayName, direction: 'inbound', bodyType: 'text', bodyText: 'OK, and can I change the address?', occurredAt: new Date().toISOString(),
     });
 
     assert.notEqual(followUp.autoReply?.run.failureCode, 'AUTO_REPLY_ACKNOWLEDGEMENT_AFTER_AGENT_REPLY');
@@ -436,6 +436,7 @@ test('xianyu listener drives product and general auto-reply chains without real 
     await runtime.store.upsertCredential({ adminId, accountId: account.id, platform: 'xianyu', cookieHeader: 'unb=seller-1', accessToken: 'access-token', deviceId: 'device-1' });
     const product = await runtime.store.createProduct({ adminId, accountId: account.id, externalProductRef: 'item-1', title: '资料包', description: '数字资料', priceMinor: 1_999, status: 'draft' });
     const productConversation = await runtime.store.createConversation({ adminId, accountId: account.id, buyerRef: 'buyer-1', buyerDisplayName: '一只橘喵喵亮晶晶', itemRef: 'item-1', itemTitle: '资料包', externalConversationRef: 'conv-product' });
+    await runtime.store.createConversation({ adminId, accountId: account.id, buyerRef: 'buyer-2', buyerDisplayName: '一只橘喵喵亮晶晶', externalConversationRef: 'conv-general' });
     const blockedConversation = await runtime.store.createConversation({ adminId, accountId: account.id, buyerRef: 'buyer-3', buyerDisplayName: '其他买家', externalConversationRef: 'conv-blocked' });
     const order = await runtime.store.createOrder({ adminId, order: { orderNo: 'ORDER-AUTO-1', accountId: account.id, buyerId: 'buyer-1', buyerName: '一只橘喵喵亮晶晶', conversationId: productConversation.id, itemId: 'item-1', itemTitle: '资料包', amountMinor: 1_999, paymentStatus: 'paid', orderStatus: 'open', deliveryStatus: 'pending', afterSalesStatus: 'none', deliveryType: 'manual' } });
     await runtime.store.createOrder({ adminId, order: { orderNo: 'ORDER-AUTO-OTHER-PAID', accountId: account.id, buyerId: 'buyer-other', itemId: 'item-1', itemTitle: '资料包', amountMinor: 1_999, paymentStatus: 'paid', orderStatus: 'open', deliveryStatus: 'pending', afterSalesStatus: 'none', deliveryType: 'manual' } });

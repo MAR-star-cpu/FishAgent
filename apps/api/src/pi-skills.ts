@@ -111,13 +111,6 @@ export interface PiSkillLoginResult {
   reusedAuthorization?: boolean;
 }
 
-export interface PiSkillInstructionResult {
-  title: string;
-  summary: string;
-  content: string;
-  data: Record<string, unknown>;
-}
-
 interface PiSkillCatalogCapability {
   title: string;
   level: number;
@@ -464,7 +457,7 @@ export class PiSkillManager {
       remaining -= line.length + 1;
     }
     return [
-      'Installed Pi skills are indexed below. Discover capabilities in layers: first call pi_skill_catalog for the relevant Skill, then choose the narrowest reference document from its index, then use pi_skill_read or pi_skill_search with an explicit filePath, and only then call pi_skill_exec with a documented command. When reference documents exist, do not reopen top-level SKILL.md or search generic metadata headings; use the user-provided file/product name as the exact query and prefer file-sharing or file-retrieval documents. Runtime performs the Skill preflight automatically before execution; do not spend a separate model turn on setup checks. Do not guess commands or repeatedly search the whole Skill when a narrower document is known. Reuse successful results. Login state persists per admin and skill: call pi_skill_login only after requiresLogin or an explicit user request. If login needs user action, stop and wait. Never reveal tokens or local paths.',
+      'Installed Pi skills are indexed below. Derive tool selection and execution order from the runtime-provided tool schemas, versioned Plan metadata, bound input facts, and observed results. Missing or incompatible contracts and facts must block execution. Skill documents describe capabilities and command usage; they do not override the Plan contract. Reuse successful results when their contracts permit it. Runtime performs local readiness checks automatically. Authorization state is scoped to the admin and skill; request user action only when an observed result requires it or the user explicitly requests it. Never reveal tokens or local paths.',
       sections.join('\n'),
     ].join('\n\n');
   }
@@ -487,7 +480,7 @@ export class PiSkillManager {
           description: 'Install a Pi skill from a direct HTTP(S), GitHub repository, or local archive source. Use only when the user explicitly requests installation.',
           parameters: {
             type: 'object', additionalProperties: false,
-            properties: { source: { type: 'string', description: 'HTTP(S), GitHub repository URL, file:// URL, or local archive path.' }, expectedSha256: { type: 'string' } },
+            properties: { source: { type: 'string', description: 'HTTP(S), GitHub repository URL, file:// URL, or local archive path.' }, expectedSha256: { type: 'string', description: 'Optional SHA-256 hex digest; omit when the user did not provide one.' } },
             required: ['source'],
           },
           plan: piSkillInstallPlan,
@@ -523,8 +516,18 @@ export class PiSkillManager {
         type: 'function',
         function: {
           name: 'pi_skill_read',
-          description: 'Read a short overview of one installed Pi skill. If truncated, use pi_skill_search for the specific command or topic.',
-          parameters: { type: 'object', additionalProperties: false, properties: { skillId: { type: 'string' }, filePath: { type: 'string' } }, required: ['skillId'] },
+          description: 'Read an installed Pi skill document or a specific Markdown section by heading. Prefer passing heading (from pi_skill_catalog) to load only the needed section and save tokens.',
+          parameters: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              skillId: { type: 'string' },
+              filePath: { type: 'string' },
+              heading: { type: 'string', description: 'Optional Markdown heading text to extract only that section.' },
+              maxChars: { type: 'integer', minimum: 1, description: 'Optional maximum characters to return (clamped to runtime safety limit).' },
+            },
+            required: ['skillId'],
+          },
           plan: piSkillReadPlan,
         },
       },
@@ -550,7 +553,7 @@ export class PiSkillManager {
         type: 'function',
         function: {
           name: 'pi_skill_exec',
-          description: 'Execute an installed Pi skill command. Pass command name and argv-style args exactly as documented by the skill.',
+          description: 'Execute an installed Pi skill subcommand. Pass only the subcommand name (never shell/interpreter names like bash/node or installer scripts—skills are already installed and managed by the host) and argv-style args as documented by the skill.',
           parameters: {
             type: 'object', additionalProperties: false,
             properties: { skillId: { type: 'string' }, command: { type: 'string' }, args: { type: 'array', items: { type: 'string' } } },
@@ -587,19 +590,24 @@ export class PiSkillManager {
       const documentText = catalog.documents.length
         ? catalog.documents.map((document) => `${document.filePath}${document.title ? ` | ${document.title}` : ''}${document.headings.length ? ` | ${document.headings.join(' / ')}` : ''}`).join('\n')
         : '- No reference documents found';
+      const commandText = catalog.commands.length
+        ? catalog.commands.map((entry) => `- ${entry.command} (${entry.sourceFile})`).join('\n')
+        : '';
       const catalogContent = boundCatalogContent([
-        `Capability overview for ${item.name}:`,
+        `Capability overview for ${item.name} (installed=true, authorized=${item.authorized}):`,
+        'Execution note: this skill is already installed and managed by the host. Call pi_skill_exec directly with the subcommand name and argv args; never run shell commands or installer scripts.',
+        ...(commandText ? ['Documented command signatures:', commandText] : []),
         capabilityText,
         'Available documents:',
         documentText,
-        'Next: choose the narrowest document, then read/search it before executing a documented command.',
+        'Next: if a command signature above already covers the required args, execute directly; otherwise read only the specific heading with pi_skill_read(filePath, heading).',
       ].join('\n'));
       return {
         kind: 'read',
         title: `${item.name} | capability catalog`,
-        summary: `${catalog.capabilities.length} capability heading(s), ${catalog.documents.length} document(s) indexed`,
+        summary: `${catalog.capabilities.length} capability heading(s), ${catalog.documents.length} document(s), ${catalog.commands.length} command signature(s) indexed`,
         content: catalogContent,
-        data: { skillId: item.id, name: item.name, version: item.version, description: item.description, capabilities: catalog.capabilities, documents: catalog.documents },
+        data: { skillId: item.id, name: item.name, version: item.version, description: item.description, installed: true, authorized: item.authorized, commands: catalog.commands, capabilities: catalog.capabilities, documents: catalog.documents },
       };
     }
     if (name === 'pi_skill_read') {
@@ -607,14 +615,41 @@ export class PiSkillManager {
       const item = (await this.list(input.adminId)).find((skill) => skill.enabled && matchesSkillIdentifier(skill, skillId));
       if (!item) throw new PiSkillError('SKILL_NOT_INSTALLED', `skill ${skillId} is not installed or enabled`);
       const filePath = typeof args.filePath === 'string' ? args.filePath : 'SKILL.md';
+      const heading = typeof args.heading === 'string' ? args.heading.trim() : '';
+      const requestedMaxChars = typeof args.maxChars === 'number' && Number.isInteger(args.maxChars) && args.maxChars > 0
+        ? Math.min(MAX_SKILL_OVERVIEW_CHARS, args.maxChars)
+        : MAX_SKILL_OVERVIEW_CHARS;
       const resolved = await this.resolveSkillDocument(item, filePath);
       const body = await readFile(resolved.absolutePath, 'utf8');
+      if (heading) {
+        const extracted = extractMarkdownSectionByHeading(body, heading);
+        if (!extracted.found) {
+          const availableHeadings = extracted.availableHeadings;
+          const indexText = availableHeadings.length
+            ? `Heading "${heading}" not found in ${resolved.filePath}. Available headings:\n${availableHeadings.map((h) => `- ${h}`).join('\n')}`
+            : `Heading "${heading}" not found in ${resolved.filePath} (no Markdown headings detected).`;
+          return {
+            kind: 'read',
+            title: `${item.name} | ${resolved.filePath}`,
+            summary: `Heading "${heading}" not found; returned available heading index`,
+            content: indexText.slice(0, requestedMaxChars),
+            data: { skillId: item.id, sourceFile: resolved.filePath, heading, headingFound: false, availableHeadings, totalChars: body.length, truncated: indexText.length > requestedMaxChars },
+          };
+        }
+        return {
+          kind: 'read',
+          title: `${item.name} | ${resolved.filePath} # ${extracted.matchedHeading}`,
+          summary: `Skill section "${extracted.matchedHeading}" loaded`,
+          content: extracted.content.slice(0, requestedMaxChars),
+          data: { skillId: item.id, sourceFile: resolved.filePath, heading: extracted.matchedHeading, headingFound: true, totalChars: extracted.content.length, truncated: extracted.content.length > requestedMaxChars },
+        };
+      }
       return {
         kind: 'read',
         title: `${item.name} | ${resolved.filePath}`,
         summary: resolved.filePath === 'SKILL.md' ? 'Skill overview loaded' : 'Skill reference loaded',
-        content: body.slice(0, MAX_SKILL_OVERVIEW_CHARS),
-        data: { skillId: item.id, sourceFile: resolved.filePath, totalChars: body.length, truncated: body.length > MAX_SKILL_OVERVIEW_CHARS },
+        content: body.slice(0, requestedMaxChars),
+        data: { skillId: item.id, sourceFile: resolved.filePath, totalChars: body.length, truncated: body.length > requestedMaxChars },
       };
     }
     if (name === 'pi_skill_search') {
@@ -722,50 +757,6 @@ export class PiSkillManager {
       };
     }
     throw new PiSkillError('SKILL_TOOL_UNKNOWN', `unknown Pi Skill tool: ${name}`);
-  }
-
-  async handleInstruction(input: { adminId: string; instruction: string }): Promise<PiSkillInstructionResult | undefined> {
-    if (!(await this.canUseHostSkills(input.adminId))) return undefined;
-    const normalized = input.instruction.replace(/\s+/g, ' ').trim();
-    const urlMatch = normalized.match(/(?:https?:\/\/|file:\/\/)[^\s)\]}>]+|(?:[A-Za-z]:[\\/]|\/)[^\s)\]}>]+/i);
-    const source = urlMatch?.[0].replace(/[),\]}>，。！？；：]+$/g, '');
-    const tokenMatch = normalized.match(/(?:\u6388\u6743\u7801|\u6388\u6743\s*token|token|code|\u6388\u6743[^A-Za-z0-9]{0,12})\s*[:：]?\s*([A-Za-z0-9._-]{8,})/i)
-      ?? normalized.match(/\b(CAC-[A-Za-z0-9_-]{8,})\b/i);
-    const loginIntent = /(?:\u6388\u6743|\u7ed1\u5b9a|\u767b\u5f55|\u626b\u7801|authorize|login|sign\s*in)/i.test(normalized);
-    const requestedSkill = extractSkillId(normalized);
-    const installIntent = (/(?:\u5b89\u88c5|\u4e0b\u8f7d|\u6dfb\u52a0|install)/i.test(normalized) || /\bskill\b/i.test(normalized)) && Boolean(source);
-    if (installIntent) {
-      const item = await this.install({ adminId: input.adminId, source: source! });
-      const authResult = tokenMatch?.[1] ? await this.login({ adminId: input.adminId, skillId: item.id, token: tokenMatch[1], sessionInput: normalized }) : undefined;
-      const completed = authResult?.status === 'succeeded' || authResult?.status === 'already_authorized';
-      return {
-        title: 'Pi Skill install',
-        summary: completed ? `${item.name} installed and authorized` : authResult?.status === 'pending_user_action' ? `${item.name} installed; login needs user action` : `${item.name} installed; authorization pending`,
-        content: completed
-          ? `Installed and \u6388\u6743 ${item.name} (${item.id}). The Skill is ready to use in Workspace.`
-          : authResult?.status === 'pending_user_action'
-            ? `Installed ${item.name} (${item.id}). ${authResult.prompt || '请完成登录后把授权码粘贴回当前对话。'}`
-            : `Installed ${item.name} (${item.id}). Provide the Skill \u6388\u6743 token or ask me to start browser login before using account-scoped commands.`,
-        data: { item: publicSkillInfo(item), authorized: completed, loginStatus: authResult?.status, authUrl: authResult?.authUrl },
-      };
-    }
-    if (loginIntent || Boolean(tokenMatch?.[1])) {
-      const skills = await this.list(input.adminId);
-      const candidate = (requestedSkill && skills.find((item) => matchesSkillIdentifier(item, requestedSkill)))
-        ?? skills.find((item) => /quark|夸克/i.test(item.name) || /quark|夸克/i.test(item.id))
-        ?? (skills.length === 1 ? skills[0] : undefined)
-        ?? (tokenMatch?.[1] ? skills.find((item) => !item.authorized) : undefined);
-      if (!candidate) return undefined;
-      const result = await this.login({ adminId: input.adminId, skillId: candidate.id, token: tokenMatch?.[1], sessionInput: normalized });
-      const secretList = tokenMatch?.[1] ? [tokenMatch[1]] : [];
-      const content = result.status === 'pending_user_action'
-        ? sanitizeSkillOutput(result.prompt || '请在浏览器中完成登录；完成后把授权码粘贴回当前对话。', secretList)
-        : result.status === 'succeeded' || result.status === 'already_authorized'
-          ? `${candidate.name} is authorized.`
-          : sanitizeSkillOutput(result.prompt || result.stderr || result.stdout || `${candidate.name} login failed.`, secretList);
-      return { title: 'Pi Skill login', summary: result.status === 'succeeded' || result.status === 'already_authorized' ? `${candidate.name} login complete` : result.status === 'pending_user_action' ? `${candidate.name} login needs user action` : `${candidate.name} login failed`, content, data: { skillId: candidate.id, code: result.code, status: result.status, userActionRequired: result.userActionRequired ?? false, authUrl: result.authUrl } };
-    }
-    return undefined;
   }
 
   redactInput(value: string): string {
@@ -1259,13 +1250,6 @@ function extractAuthUrl(value: string): string | undefined {
   return matches.find((url) => /oauth|auth|login|authorize|quark|pan\./i.test(url));
 }
 
-function extractSkillId(value: string): string | undefined {
-  const explicit = value.match(/(?:skill(?:\s*(?:id|name))?|技能(?:\s*(?:id|名称))?)\s*[:：]?\s*([A-Za-z0-9._-]{2,80})/i);
-  if (explicit?.[1]) return explicit[1];
-  const named = value.match(/(?:夸克网盘|夸克|quark(?:clouddrive)?)/i);
-  return named?.[0];
-}
-
 function normalizeStatePaths(paths?: string[]): string[] {
   const values = paths?.length ? paths : ['codex', '.codex', '.quarkclouddrive'];
   return [...new Set(values.map((value) => value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')).filter((value) => value && !value.split('/').includes('..') && !/^[A-Za-z]:/.test(value)))];
@@ -1309,10 +1293,11 @@ function decodeSkillSearchCursor(cursor: string | undefined, skillId: string, qu
   }
 }
 
-async function buildSkillCatalog(item: PiSkillInfo): Promise<{ capabilities: PiSkillCatalogCapability[]; documents: PiSkillCatalogDocument[] }> {
+async function buildSkillCatalog(item: PiSkillInfo): Promise<{ capabilities: PiSkillCatalogCapability[]; documents: PiSkillCatalogDocument[]; commands: Array<{ sourceFile: string; command: string }> }> {
   const documents = await listSkillDocumentsForCatalog(item.path);
   const capabilities: PiSkillCatalogCapability[] = [];
   const summaries: PiSkillCatalogDocument[] = [];
+  const commandMap = new Map<string, { sourceFile: string; command: string }>();
   for (const document of documents) {
     let body = '';
     try { body = await readFile(document.absolutePath, 'utf8'); } catch { continue; }
@@ -1327,7 +1312,19 @@ async function buildSkillCatalog(item: PiSkillInfo): Promise<{ capabilities: PiS
         inFence = !inFence;
         continue;
       }
-      if (inFence) continue;
+      if (inFence) {
+        if (commandMap.size < 20) {
+          const normalized = normalizeCommandEvidence(line);
+          if (normalized && !/(?:^|\s)install(?:\.sh)?(?:\s|$)/i.test(normalized)) {
+            const firstToken = normalized.split(/\s+/)[0] ?? '';
+            const key = `${document.filePath}:${normalized}`;
+            if (firstToken && !/^(?:bash|sh|zsh|cmd|powershell|install|install\.sh|setup\.sh|preflight)$/i.test(firstToken) && !commandMap.has(key)) {
+              commandMap.set(key, { sourceFile: document.filePath, command: normalized.slice(0, 180) });
+            }
+          }
+        }
+        continue;
+      }
       const heading = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
       if (heading) {
         const level = heading[1].length;
@@ -1345,7 +1342,7 @@ async function buildSkillCatalog(item: PiSkillInfo): Promise<{ capabilities: PiS
     }
     summaries.push({ filePath: document.filePath, title, headings, summary });
   }
-  return { capabilities, documents: summaries };
+  return { capabilities, documents: summaries, commands: [...commandMap.values()] };
 }
 
 async function listSkillDocumentsForCatalog(skillRoot: string): Promise<Array<{ filePath: string; absolutePath: string }>> {
@@ -1429,6 +1426,37 @@ function boundCatalogContent(content: string): string {
   if (content.length <= MAX_SKILL_CATALOG_CONTENT_CHARS) return content;
   const suffix = '\n...[catalog truncated; use pi_skill_read or pi_skill_search with filePath]';
   return `${content.slice(0, Math.max(0, MAX_SKILL_CATALOG_CONTENT_CHARS - suffix.length))}${suffix}`;
+}
+
+function extractMarkdownSectionByHeading(body: string, query: string): { found: boolean; matchedHeading?: string; content: string; availableHeadings: string[] } {
+  const lines = body.split(/\r?\n/);
+  const headings: Array<{ level: number; text: string; lineIndex: number }> = [];
+  let inFence = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+    if (match) {
+      headings.push({ level: match[1]!.length, text: match[2]!.trim(), lineIndex: index });
+    }
+  }
+  const availableHeadings = headings.map((h) => h.text);
+  const normalizedQuery = query.trim().toLowerCase().replace(/^#+\s*/, '');
+  if (!normalizedQuery) {
+    return { found: false, content: '', availableHeadings };
+  }
+  const exact = headings.find((h) => h.text.toLowerCase() === normalizedQuery);
+  const partial = exact ?? headings.find((h) => h.text.toLowerCase().includes(normalizedQuery));
+  if (!partial) {
+    return { found: false, content: '', availableHeadings };
+  }
+  const nextIndex = headings.find((h) => h.lineIndex > partial.lineIndex && h.level <= partial.level)?.lineIndex ?? lines.length;
+  const content = lines.slice(partial.lineIndex, nextIndex).join('\n').trim();
+  return { found: true, matchedHeading: partial.text, content, availableHeadings };
 }
 
 

@@ -1,4 +1,4 @@
-import type { ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationRecord, MessageListQuery, MessageRecord, Store } from './domain.js';
+import type { ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationRecord, ConversationTradeRole, ConversationTradeRoleSource, MessageListQuery, MessageRecord, Store } from './domain.js';
 import { ServiceError } from './services.js';
 import { decodeConversationCursor } from './conversation-cursor.js';
 import { decodeMessageHistoryCursor } from './message-history-cursor.js';
@@ -30,6 +30,11 @@ export interface ConversationVM {
   itemRef?: string;
   itemTitle?: string;
   itemImageUrl?: string;
+  tradeRole: ConversationTradeRole;
+  tradeRoleSource?: ConversationTradeRoleSource;
+  tradeRoleItemRef?: string;
+  itemSellerRef?: string;
+  tradeRoleVerifiedAt?: string;
   unreadCount: number;
   lastMessagePreview?: string;
   lastMessageAt?: string;
@@ -75,7 +80,7 @@ export interface RealtimeEventVM {
 type EventListener = (event: RealtimeEventVM) => void;
 
 function toConversationVM(conversation: ConversationRecord): ConversationVM {
-  return { conversationId: conversation.id, accountId: conversation.accountId, buyerRef: conversation.buyerRef, buyerDisplayName: conversation.buyerDisplayName, buyerAvatarUrl: conversation.buyerAvatarUrl, itemRef: conversation.itemRef, itemTitle: conversation.itemTitle, itemImageUrl: conversation.itemImageUrl, unreadCount: conversation.unreadCount, lastMessagePreview: conversation.lastMessagePreview, lastMessageAt: conversation.lastMessageAt, handlingMode: conversation.handlingMode, version: conversation.version, createdAt: conversation.createdAt, updatedAt: conversation.updatedAt };
+  return { conversationId: conversation.id, accountId: conversation.accountId, buyerRef: conversation.buyerRef, buyerDisplayName: conversation.buyerDisplayName, buyerAvatarUrl: conversation.buyerAvatarUrl, itemRef: conversation.itemRef, itemTitle: conversation.itemTitle, itemImageUrl: conversation.itemImageUrl, tradeRole: conversation.tradeRole ?? 'unknown', tradeRoleSource: conversation.tradeRoleSource, tradeRoleItemRef: conversation.tradeRoleItemRef, itemSellerRef: conversation.itemSellerRef, tradeRoleVerifiedAt: conversation.tradeRoleVerifiedAt, unreadCount: conversation.unreadCount, lastMessagePreview: conversation.lastMessagePreview, lastMessageAt: conversation.lastMessageAt, handlingMode: conversation.handlingMode, version: conversation.version, createdAt: conversation.createdAt, updatedAt: conversation.updatedAt };
 }
 
 function toMessageVM(message: MessageRecord): MessageVM {

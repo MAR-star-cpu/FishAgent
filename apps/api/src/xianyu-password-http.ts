@@ -14,6 +14,7 @@ export class PasswordHttpVerificationRequired extends Error {
 }
 export interface PasswordHttpOptions {
   request?: typeof fetch;
+  resolveFetch?: (input: { adminId?: string; accountId?: string }) => Promise<typeof fetch>;
   timeoutMs?: number;
   ivPollIntervalMs?:number;
   deviceFactory?:PasswordDeviceFactory;
@@ -36,7 +37,9 @@ export class XianyuPasswordHttp implements PasswordLoginTransport {
         if(outgoing.method==='POST'||new URL(url).pathname==='/iv/photoVerify/check.do')outgoing=await device.sign(outgoing);
         jar=await device.snapshot();
       }
-      const response = await (this.options.request ?? fetch)(outgoing.url, { ...init,method:outgoing.method,body:outgoing.body, redirect:'manual', signal:AbortSignal.any([input.signal,AbortSignal.timeout(this.options.timeoutMs ?? 25000)]),
+      const fetchImpl = this.options.request
+        ?? (this.options.resolveFetch ? await this.options.resolveFetch({ adminId: input.adminId, accountId: input.accountId }) : fetch);
+      const response = await fetchImpl(outgoing.url, { ...init,method:outgoing.method,body:outgoing.body, redirect:'manual', signal:AbortSignal.any([input.signal,AbortSignal.timeout(this.options.timeoutMs ?? 25000)]),
         headers:{ 'user-agent':userAgent,'accept-language':input.clientInfo?.language??'zh-CN,zh;q=0.9',referer:endpoints.home,...outgoing.headers,cookie:cookieHeaderForUrl(jar,outgoing.url,Date.now(),XIANYU_TOP_SITE) } });
       jar = applySetCookies(jar,url,setCookieValues(response.headers),Date.now(),XIANYU_TOP_SITE);
       if(device){await device.absorbResponse(outgoing.url,setCookieValues(response.headers));jar=await device.snapshot();}

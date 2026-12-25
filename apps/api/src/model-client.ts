@@ -9,12 +9,14 @@ export type ModelProviderRoutingMode = 'auto' | 'manual_primary' | 'manual_backu
 export interface ModelClientFailoverEvent { provider: ModelProviderRole; error: unknown; reason?: string; cooldownUntil?: string; }
 export interface ModelProviderCircuitSnapshot { role: ModelProviderRole; state: ModelProviderCircuitState; failureCount: number; cooldownUntil?: string; nextProbeAt?: string; generation: number; lastTransitionReason?: string; manualOnly?: boolean; backoffMs?: number; lastErrorStatus?: number; lastProbeLatencyMs?: number; constructionErrorCode?: string; }
 export interface ModelClientRuntimeSnapshot { mode: ModelProviderRoutingMode; preferredRole?: ModelProviderRole; effectiveRole?: ModelProviderRole; lastSuccessfulRole?: ModelProviderRole; lastServedAt?: string; observedAt: string; configGeneration: number; routingVersion: number; stateRevision: number; providerStates: Record<ModelProviderRole, ModelProviderCircuitSnapshot>; }
+export interface ModelProviderCircuitEvent { state: ModelProviderCircuitSnapshot; snapshot: ModelClientRuntimeSnapshot; }
 
 export interface ModelClientServiceOptions {
   primary?: ModelClient;
   backup?: ModelClient;
   onFailover?: (event: ModelClientFailoverEvent) => void | Promise<void>;
   onStateChange?: (snapshot: ModelProviderCircuitSnapshot) => void | Promise<void>;
+  onCircuitEvent?: (event: ModelProviderCircuitEvent) => void | Promise<void>;
   onFastFail?: (input: { reason: string; snapshot: ModelClientRuntimeSnapshot }) => void | Promise<void>;
   overallTimeoutMs?: number;
   configGeneration?: number;
@@ -37,6 +39,7 @@ export class ModelClientService implements ModelClient {
   private readonly backup?: ModelClient;
   private readonly onFailover?: ModelClientServiceOptions['onFailover'];
   private readonly onStateChange?: ModelClientServiceOptions['onStateChange'];
+  private readonly onCircuitEvent?: ModelClientServiceOptions['onCircuitEvent'];
   private readonly onFastFail?: ModelClientServiceOptions['onFastFail'];
   private readonly overallTimeoutMs: number;
   private readonly now: () => number;
@@ -54,6 +57,7 @@ export class ModelClientService implements ModelClient {
     this.backup = options.backup;
     this.onFailover = options.onFailover;
     this.onStateChange = options.onStateChange;
+    this.onCircuitEvent = options.onCircuitEvent;
     this.onFastFail = options.onFastFail;
     this.overallTimeoutMs = Math.max(1_000, Math.trunc(options.overallTimeoutMs ?? DEFAULT_OVERALL_TIMEOUT_MS));
     this.now = options.now ?? Date.now;
@@ -193,7 +197,7 @@ export class ModelClientService implements ModelClient {
     circuit.state = 'HALF_OPEN';
     circuit.lastTransitionReason = 'safe_probe_started';
     this.stateRevision += 1;
-    await this.emitState(circuit);
+    await this.emitState(circuit, true);
     try {
       let result: ModelProbeResult;
       try {
@@ -223,7 +227,7 @@ export class ModelClientService implements ModelClient {
         }
       }
       this.stateRevision += 1;
-      await this.emitState(circuit);
+      await this.emitState(circuit, true);
       return result;
     } finally { circuit.probeInFlight = false; }
   }
@@ -289,6 +293,7 @@ export class ModelClientService implements ModelClient {
 
   private async openCircuit(role: ModelProviderRole, error: unknown): Promise<void> {
     const circuit = this.circuits[role];
+    const previousState = circuit.state;
     circuit.state = 'OPEN';
     circuit.failureCount += 1;
     const retryAfter = error instanceof PiModelClientError ? error.retryAfterMs : undefined;
@@ -304,7 +309,7 @@ export class ModelClientService implements ModelClient {
     circuit.lastTransitionReason = errorCode(error);
     circuit.lastErrorStatus = status;
     this.stateRevision += 1;
-    await this.emitState(circuit);
+    await this.emitState(circuit, previousState !== circuit.state);
   }
 
   private scheduleCooldown(circuit: CircuitState, overrideMs?: number): void {
@@ -316,7 +321,16 @@ export class ModelClientService implements ModelClient {
   }
 
   private async emitFailover(event: ModelClientFailoverEvent): Promise<void> { try { await this.onFailover?.(event); } catch { /* observability must not block backup */ } }
-  private async emitState(circuit: CircuitState): Promise<void> { try { await this.onStateChange?.(snapshotOf(circuit)); } catch { /* observability must not block routing */ } }
+  private async emitState(circuit: CircuitState, circuitEvent = false): Promise<void> {
+    // Capture the event before awaiting persistence: concurrent requests may
+    // change the live circuit while the account guard or Redis is pending.
+    const state = snapshotOf(circuit);
+    const snapshot = circuitEvent ? this.getRuntimeSnapshot() : undefined;
+    try { await this.onStateChange?.(state); } catch { /* persistence must not block routing or audit */ }
+    if (snapshot) {
+      try { await this.onCircuitEvent?.({ state, snapshot }); } catch { /* observability must not block routing */ }
+    }
+  }
   private async emitFastFail(reason: string): Promise<void> { try { await this.onFastFail?.({ reason, snapshot: this.getRuntimeSnapshot() }); } catch { /* observability must not block routing */ } }
 }
 

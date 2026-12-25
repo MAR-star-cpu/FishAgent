@@ -60,9 +60,31 @@ describe('AccountTable', () => {
     expect(html).toContain('<span role="columnheader">操作</span>');
     expect(html).toContain('data-testid="account-switch"');
     expect(html).toContain('>切换</button>');
+    expect(html).toContain('data-testid="account-proxy"');
+    expect(html).toContain('>代理</button>');
     expect(html).toContain('>授权</button>');
     expect(html).toContain('data-testid="account-delete"');
     expect(html).toContain('>删除</button>');
+  });
+
+  it('renders a proxy badge in the connection column when proxy mode is enabled', () => {
+    const html = renderToStaticMarkup(createElement(AccountTable, {
+      accounts: [{
+        ...account,
+        proxy: { mode: 'proxy', protocol: 'socks5h', host: '100.64.0.11', port: 10808, status: 'active', lastExitIp: '198.51.100.9' },
+      }],
+      activeAccountId: account.id,
+      page: 1,
+      total: 1,
+      totalPages: 1,
+      onPageChange: vi.fn(),
+      onReauthorize: vi.fn(),
+      onSwitch: vi.fn(),
+      onDelete: vi.fn(),
+      onConfigureProxy: vi.fn(),
+    }));
+    expect(html).toContain('data-testid="account-proxy-badge"');
+    expect(html).toContain('代理 · 198.51.100.9');
   });
 
   it('keeps the product-style three-part pagination summary', () => {

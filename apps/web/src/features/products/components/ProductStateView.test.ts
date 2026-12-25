@@ -4,6 +4,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { ProductListStateView } from './ProductStateView';
 
 describe('ProductListStateView', () => {
+  it('renders the unified centered spinner loading state instead of skeletons', () => {
+    const html = renderToStaticMarkup(createElement(ProductListStateView, { phase: 'loading', error: null, onRetry: vi.fn() }));
+
+    expect(html).toContain('table-loading-state');
+    expect(html).toContain('products-state-loading');
+    expect(html).toContain('table-loading-spinner');
+    expect(html).toContain('正在加载商品列表…');
+    expect(html).not.toContain('products-skeleton');
+  });
+
   it('renders the empty state in the shared full-height state container', () => {
     const html = renderToStaticMarkup(createElement(ProductListStateView, { phase: 'empty', error: null, onRetry: vi.fn() }));
 

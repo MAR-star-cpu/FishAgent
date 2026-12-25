@@ -17,6 +17,7 @@ import type { XianyuReadRequest } from './xianyu-verification-request.js';
 import { presentNativeXianyuChallengeFrame } from './xianyu-native-challenge-frame.js';
 import { isNativeXianyuMtopChallenge } from './xianyu-challenge-presentation.js';
 import { nativeVerificationCandidate } from './verification-native-candidate.js';
+import type { ChromiumProxyLaunchConfig } from './account-proxy-bridge.js';
 
 export type XianyuVerificationBrowserMode = 'disabled' | 'launch';
 
@@ -34,6 +35,10 @@ export interface XianyuVerificationBrowserOptions {
   userAgent?: string;
   /** Injectable boundary for unit tests and future browser implementations. */
   browserFactory?: XianyuVerificationBrowserFactory;
+  /** Resolve per-account Chromium proxy settings (and ephemeral loopback bridge if needed). */
+  prepareBrowserProxy?: (input: { adminId?: string; accountId?: string; loginSessionId?: string }) => Promise<ChromiumProxyLaunchConfig>;
+  /** Check whether an account/session enforces proxy isolation (disables client-browser native verification). */
+  isProxyEnabled?: (input: { adminId?: string; accountId?: string; loginSessionId?: string }) => Promise<boolean>;
 }
 
 export interface XianyuVerificationBrowserResult {
@@ -84,6 +89,8 @@ export class XianyuVerificationBrowser {
   private readonly userAgent?: string;
   private readonly verificationRuntime?: VerificationRuntime;
   private readonly browserFactory: XianyuVerificationBrowserFactory;
+  private readonly prepareBrowserProxy?: XianyuVerificationBrowserOptions['prepareBrowserProxy'];
+  private readonly isProxyEnabled?: XianyuVerificationBrowserOptions['isProxyEnabled'];
 
   constructor(options: XianyuVerificationBrowserOptions = {}) {
     this.verificationRuntime = options.verificationRuntime;
@@ -99,6 +106,8 @@ export class XianyuVerificationBrowser {
     this.userAgent = options.userAgent?.trim() || process.env.XIANYU_BROWSER_USER_AGENT?.trim()
       || (this.sliderMode === 'auto' ? undefined : XIANYU_USER_AGENT);
     this.browserFactory = options.browserFactory ?? createPatchrightVerificationBrowserFactory();
+    this.prepareBrowserProxy = options.prepareBrowserProxy;
+    this.isProxyEnabled = options.isProxyEnabled;
   }
 
   get enabled(): boolean { return this.mode !== 'disabled'; }
@@ -180,6 +189,16 @@ export class XianyuVerificationBrowser {
     const useHeadless = shouldUseHeadlessVerificationBrowser(this.sliderMode, this.headless);
     const hideWindow = shouldHideVerificationWindow(this.sliderMode, useHeadless, allowManualFallback);
     const releaseProfileLock = await acquireXianyuVerificationProfileLock(profileDir, maxWaitMs);
+    const proxyScope = {
+      adminId: input.verificationSubject?.adminId,
+      accountId: input.verificationSubject?.accountId,
+      loginSessionId: input.verificationSubject?.loginSessionId,
+    };
+    const browserProxy = this.prepareBrowserProxy
+      ? await this.prepareBrowserProxy(proxyScope)
+      : { proxy: undefined, extraArgs: [], close: async () => undefined };
+    const proxyEnabled = Boolean(browserProxy.proxy)
+      || (this.isProxyEnabled ? await this.isProxyEnabled(proxyScope) : false);
     try {
       const context = await this.browserFactory.launchPersistentContext({
         profileDir,
@@ -188,6 +207,8 @@ export class XianyuVerificationBrowser {
         executablePath: this.executablePath,
         userAgent: input.userAgent===undefined ? this.userAgent : xianyuSessionUserAgent(input.userAgent),
         ...(this.sliderMode === 'auto' ? { sliderStrategy: 'ydisks' as const } : {}),
+        ...(browserProxy.proxy ? { proxy: browserProxy.proxy } : {}),
+        ...(browserProxy.extraArgs.length > 0 ? { extraArgs: browserProxy.extraArgs } : {}),
       });
       try {
         await context.addInitScript({ content: buildAutomationEvasionScript() });
@@ -202,7 +223,10 @@ export class XianyuVerificationBrowser {
         const solveChallenge = async (verificationUrl: string): Promise<void> => {
           assertVerificationUrl(verificationUrl);
           const priorSnapshot = mapCookies(await context.cookies());
-          const useNativeFrontend = input.verificationSubject && this.verificationRuntime?.eligible(input.verificationSubject)
+          // When per-account proxy isolation is active, disable client-browser native
+          // verification so all verification traffic stays strictly inside the server's
+          // proxied remote browser and never leaks the admin's local computer IP.
+          const useNativeFrontend = !proxyEnabled && input.verificationSubject && this.verificationRuntime?.eligible(input.verificationSubject)
             && this.verificationRuntime.config.xianyuVerificationNativeEnabled === true && isNativeXianyuMtopChallenge(verificationUrl);
           try {
             const embedded = !useNativeFrontend && input.verificationSubject && this.verificationRuntime?.eligible(input.verificationSubject)
@@ -305,6 +329,7 @@ export class XianyuVerificationBrowser {
         await context.close().catch(() => undefined);
       }
     } finally {
+      await browserProxy.close().catch(() => undefined);
       await releaseProfileLock();
     }
   }

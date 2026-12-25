@@ -226,11 +226,11 @@ async function run() {
   await waitFor(async () => String(await evaluate(cdp, 'document.body.innerText')).includes('待发货'), 'pending delivery rows');
   if (await evaluate(cdp, 'Array.from(document.querySelectorAll("[data-order-no]")).some((row) => row.textContent?.includes("待付款"))')) throw new Error('pending delivery includes unpaid orders');
 
-  const reviewFilterMark = cdp.events.length;
-  if (!await evaluate(cdp, setSelectScript('订单状态', 'pending_review'))) throw new Error('pending review filter missing');
-  await waitFor(async () => apiEvent(cdp.events.slice(reviewFilterMark), 'GET', '/api/v1/orders', (url) => url.searchParams.get('paymentStatus') === 'paid' && url.searchParams.get('orderStatus') === 'completed' && url.searchParams.get('deliveryStatus') === 'delivered' && url.searchParams.get('afterSalesStatus') === 'none'), 'pending review request');
-  await waitFor(async () => String(await evaluate(cdp, 'document.body.innerText')).includes('待评价'), 'pending review rows');
-  if (await evaluate(cdp, 'Array.from(document.querySelectorAll("[data-order-no]")).some((row) => row.textContent?.includes("待发货") || row.textContent?.includes("待收货"))')) throw new Error('pending review includes non-review orders');
+  const completedFilterMark = cdp.events.length;
+  if (!await evaluate(cdp, setSelectScript('订单状态', 'completed'))) throw new Error('completed filter missing');
+  await waitFor(async () => apiEvent(cdp.events.slice(completedFilterMark), 'GET', '/api/v1/orders', (url) => url.searchParams.get('paymentStatus') === 'paid' && url.searchParams.get('orderStatus') === 'completed' && url.searchParams.get('deliveryStatus') === 'delivered' && url.searchParams.get('afterSalesStatus') === 'none'), 'completed request');
+  await waitFor(async () => String(await evaluate(cdp, 'document.body.innerText')).includes('已完成'), 'completed rows');
+  if (await evaluate(cdp, 'Array.from(document.querySelectorAll("[data-order-no]")).some((row) => row.textContent?.includes("待发货") || row.textContent?.includes("待收货"))')) throw new Error('completed includes non-completed orders');
 
   const statusResetMark = cdp.events.length;
   if (!await evaluate(cdp, setSelectScript('订单状态', 'all'))) throw new Error('order status reset missing');

@@ -1,4 +1,4 @@
-import { isRecoverableAutomationSkip } from './product-automation-execution-policy.js';
+import { isRecoverableAutomationSkip, isRecoverableManualRetryFailure } from './product-automation-execution-policy.js';
 import type {
   OrderRecord,
   ProductAutomationConfig,
@@ -231,7 +231,7 @@ export interface ExecutionLedgerEntry { fingerprint: string; result: AutomationE
 
 export interface AutomationExecutionLedger {
   get(key: string): ExecutionLedgerEntry | undefined | Promise<ExecutionLedgerEntry | undefined>;
-  claim(input: { key: string; fingerprint: string; ownerToken: string; leaseUntil: string; allowManualReviewRecovery?: boolean }): { claimed: boolean; entry?: ExecutionLedgerEntry; running?: boolean } | Promise<{ claimed: boolean; entry?: ExecutionLedgerEntry; running?: boolean }>;
+  claim(input: { key: string; fingerprint: string; ownerToken: string; leaseUntil: string; allowManualReviewRecovery?: boolean; allowFailureRecovery?: boolean }): { claimed: boolean; entry?: ExecutionLedgerEntry; running?: boolean } | Promise<{ claimed: boolean; entry?: ExecutionLedgerEntry; running?: boolean }>;
   complete(input: { key: string; ownerToken: string; result: AutomationExecutionResult; retryable: boolean }): void | Promise<void>;
   renew(input: { key: string; ownerToken: string; leaseUntil: string }): boolean | Promise<boolean>;
 }
@@ -239,18 +239,19 @@ export interface AutomationExecutionLedger {
 export class InMemoryAutomationExecutionLedger implements AutomationExecutionLedger {
   private readonly entries = new Map<string, { entry: ExecutionLedgerEntry; ownerToken?: string; status: 'running' | 'completed'; leaseUntil?: string }>();
   get(key: string): ExecutionLedgerEntry | undefined { return this.entries.get(key)?.status === 'completed' ? structuredClone(this.entries.get(key)!.entry) : undefined; }
-  claim(input: { key: string; fingerprint: string; ownerToken: string; leaseUntil: string; allowManualReviewRecovery?: boolean }): { claimed: boolean; entry?: ExecutionLedgerEntry; running?: boolean } {
+  claim(input: { key: string; fingerprint: string; ownerToken: string; leaseUntil: string; allowManualReviewRecovery?: boolean; allowFailureRecovery?: boolean }): { claimed: boolean; entry?: ExecutionLedgerEntry; running?: boolean } {
     const current = this.entries.get(input.key);
     if (!current) {
       this.entries.set(input.key, { status: 'running', ownerToken: input.ownerToken, leaseUntil: input.leaseUntil, entry: { fingerprint: input.fingerprint, result: skipped(input.key, 'running'), retryable: false, attemptCount: 1, updatedAt: new Date().toISOString() } });
       return { claimed: true };
     }
     const recoverManualReview = Boolean(input.allowManualReviewRecovery && current.status === 'completed' && current.entry.result.status === 'manual_review');
+    const recoverFailure = Boolean(input.allowFailureRecovery && current.status === 'completed' && isRecoverableManualRetryFailure(current.entry.result));
     const recoverSkipped = current.status === 'completed' && isRecoverableAutomationSkip(current.entry.result);
-    if (current.entry.fingerprint !== input.fingerprint && !(current.status === 'completed' && current.entry.retryable) && !recoverManualReview && !recoverSkipped) throw new ServiceError(409, 'IDEMPOTENCY_CONFLICT', 'automation execution key reused with different input');
-    if (current.status === 'completed' && (current.entry.retryable || recoverManualReview || recoverSkipped)) current.entry.fingerprint = input.fingerprint;
+    if (current.entry.fingerprint !== input.fingerprint && !(current.status === 'completed' && current.entry.retryable) && !recoverManualReview && !recoverFailure && !recoverSkipped) throw new ServiceError(409, 'IDEMPOTENCY_CONFLICT', 'automation execution key reused with different input');
+    if (current.status === 'completed' && (current.entry.retryable || recoverManualReview || recoverFailure || recoverSkipped)) current.entry.fingerprint = input.fingerprint;
     const expired = current.status === 'running' && (!current.leaseUntil || Date.parse(current.leaseUntil) <= Date.now());
-    if ((current.status === 'completed' && (current.entry.retryable || recoverManualReview || recoverSkipped)) || expired) {
+    if ((current.status === 'completed' && (current.entry.retryable || recoverManualReview || recoverFailure || recoverSkipped)) || expired) {
       current.status = 'running';
       current.ownerToken = input.ownerToken;
       current.leaseUntil = input.leaseUntil;
@@ -284,8 +285,8 @@ export class PersistentAutomationExecutionLedger implements AutomationExecutionL
     if (!record || record.status !== 'completed' || !record.result) return undefined;
     return { fingerprint: record.fingerprint, result: record.result as AutomationExecutionResult, retryable: record.retryable, attemptCount: record.attemptCount, updatedAt: record.updatedAt };
   }
-  async claim(input: { key: string; fingerprint: string; ownerToken: string; leaseUntil: string; allowManualReviewRecovery?: boolean }): Promise<{ claimed: boolean; entry?: ExecutionLedgerEntry; running?: boolean }> {
-    const result = await this.store.claimAutomationExecution({ executionKey: input.key, fingerprint: input.fingerprint, ownerToken: input.ownerToken, leaseUntil: input.leaseUntil, allowManualReviewRecovery: input.allowManualReviewRecovery });
+  async claim(input: { key: string; fingerprint: string; ownerToken: string; leaseUntil: string; allowManualReviewRecovery?: boolean; allowFailureRecovery?: boolean }): Promise<{ claimed: boolean; entry?: ExecutionLedgerEntry; running?: boolean }> {
+    const result = await this.store.claimAutomationExecution({ executionKey: input.key, fingerprint: input.fingerprint, ownerToken: input.ownerToken, leaseUntil: input.leaseUntil, allowManualReviewRecovery: input.allowManualReviewRecovery, allowFailureRecovery: input.allowFailureRecovery });
     if (result.claimed) return { claimed: true };
     const record = result.record;
     if (record.status === 'completed' && record.result) return { claimed: false, entry: { fingerprint: record.fingerprint, result: record.result as AutomationExecutionResult, retryable: record.retryable, attemptCount: record.attemptCount, updatedAt: record.updatedAt } };
@@ -304,22 +305,25 @@ export class AutomationWorkflowService {
   private readonly inFlight = new Map<string, { fingerprint: string; promise: Promise<AutomationExecutionResult> }>();
   constructor(private readonly port: AutomationExecutionPort, private readonly ledger: AutomationExecutionLedger = new InMemoryAutomationExecutionLedger()) {}
 
-  async handlePaymentPaid(input: { adminId?: string; config: ProductAutomationConfig; order: AutomationOrderSnapshot; eventId: string }): Promise<AutomationExecutionResult> {
+  async handlePaymentPaid(input: { adminId?: string; config: ProductAutomationConfig; order: AutomationOrderSnapshot; eventId: string; manualRetry?: boolean }): Promise<AutomationExecutionResult> {
     const rule = input.config.paidAutoDelivery;
     const key = `paid_auto_delivery:${input.order.accountId}:${input.order.orderNo}`;
     if (!rule.enabled) return skipped(key, 'rule_disabled');
     const existing = await this.ledger.get(key);
+    if (existing?.result.status === 'succeeded') return existing.result;
     const recoverShipmentOnly = Boolean(existing?.result.status === 'manual_review' && existing.result.reason?.startsWith('shipment_confirmation_') && existing.result.externalRef && rule.autoConfirm && input.order.deliveryStatus !== 'delivered');
     return this.once(key, { orderNo: input.order.orderNo, rule }, async () => {
       if (recoverShipmentOnly) {
         const confirmed = await this.port.confirmShipment({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, executionKey: key });
         if (confirmed.status === 'unknown') {
-          await this.port.markManualReview({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, executionKey: key, reason: confirmed.errorCode ?? 'shipment_confirmation_unknown' });
-          return { status: 'manual_review', executionKey: key, reason: confirmed.errorCode ?? 'shipment_confirmation_unknown', externalRef: existing?.result.externalRef };
+          const reason = shipmentConfirmationReason('unknown', confirmed.errorCode);
+          await this.port.markManualReview({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, executionKey: key, reason });
+          return { status: 'manual_review', executionKey: key, reason, externalRef: existing?.result.externalRef };
         }
         if (confirmed.status === 'failed') {
-          await this.port.markManualReview({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, executionKey: key, reason: confirmed.errorCode ?? 'shipment_confirmation_failed' });
-          return { status: 'manual_review', executionKey: key, reason: confirmed.errorCode ?? 'shipment_confirmation_failed', externalRef: existing?.result.externalRef };
+          const reason = shipmentConfirmationReason('failed', confirmed.errorCode);
+          await this.port.markManualReview({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, executionKey: key, reason });
+          return { status: 'manual_review', executionKey: key, reason, externalRef: existing?.result.externalRef };
         }
         return { status: 'succeeded', executionKey: key, externalRef: confirmed.externalRef ?? existing?.result.externalRef };
       }
@@ -365,15 +369,17 @@ export class AutomationWorkflowService {
       }
       const confirmed = await this.port.confirmShipment({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, executionKey: key, noLogisticsForm: reservation.noLogisticsForm, tradeText: reservation.tradeText });
       if (confirmed.status === 'unknown') {
+        const reason = shipmentConfirmationReason('unknown', confirmed.errorCode);
         await this.port.markManualReview({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, executionKey: key, reason: 'shipment_confirmation_unknown' });
-        return { status: 'manual_review', executionKey: key, reason: confirmed.errorCode ?? 'shipment_confirmation_unknown', externalRef: sent.externalRef };
+        return { status: 'manual_review', executionKey: key, reason, externalRef: sent.externalRef };
       }
       if (confirmed.status === 'failed') {
-        await this.port.markManualReview({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, executionKey: key, reason: confirmed.errorCode ?? 'shipment_confirmation_failed' });
-        return { status: 'manual_review', executionKey: key, reason: confirmed.errorCode ?? 'shipment_confirmation_failed', externalRef: sent.externalRef };
+        const reason = shipmentConfirmationReason('failed', confirmed.errorCode);
+        await this.port.markManualReview({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, executionKey: key, reason });
+        return { status: 'manual_review', executionKey: key, reason, externalRef: sent.externalRef };
       }
       return { status: 'succeeded', executionKey: key, externalRef: confirmed.externalRef ?? sent.externalRef };
-    }, { maxAttempts: rule.maxAttempts, retryBackoffSeconds: rule.retryBackoffSeconds, allowManualReviewRecovery: recoverShipmentOnly });
+    }, { maxAttempts: rule.maxAttempts, retryBackoffSeconds: rule.retryBackoffSeconds, allowManualReviewRecovery: recoverShipmentOnly, allowFailureRecovery: Boolean(input.manualRetry) && !recoverShipmentOnly, bypassRetryPolicy: Boolean(input.manualRetry) });
   }
 
   async handleUnpaidReprice(input: { adminId?: string; config: ProductAutomationConfig; order: AutomationOrderSnapshot; eventId: string }): Promise<AutomationExecutionResult> {
@@ -473,7 +479,7 @@ export class AutomationWorkflowService {
     });
   }
 
-  private async once(key: string, value: unknown, handler: (isRetry: boolean) => Promise<AutomationExecutionResult>, policy: { maxAttempts?: number; retryBackoffSeconds?: number; allowManualReviewRecovery?: boolean } = {}): Promise<AutomationExecutionResult> {
+  private async once(key: string, value: unknown, handler: (isRetry: boolean) => Promise<AutomationExecutionResult>, policy: { maxAttempts?: number; retryBackoffSeconds?: number; allowManualReviewRecovery?: boolean; allowFailureRecovery?: boolean; bypassRetryPolicy?: boolean } = {}): Promise<AutomationExecutionResult> {
     const fingerprint = digestJson(value);
     const running = this.inFlight.get(key);
     if (running) {
@@ -484,22 +490,23 @@ export class AutomationWorkflowService {
     const isRetry = Boolean(existing?.retryable);
     const recoverSkipped = isRecoverableAutomationSkip(existing?.result);
     const recoverManualReview = Boolean(policy.allowManualReviewRecovery && existing?.result.status === 'manual_review');
+    const recoverFailure = Boolean(policy.allowFailureRecovery && existing && isRecoverableManualRetryFailure(existing.result));
     if (existing) {
-      if (existing.fingerprint !== fingerprint && !existing.retryable && !recoverManualReview && !recoverSkipped) throw new ServiceError(409, 'IDEMPOTENCY_CONFLICT', 'automation execution key reused with different input');
-      if (!existing.retryable && !recoverManualReview && !recoverSkipped) return existing.result;
-      if (!recoverSkipped && existing.result.reason !== 'XIANYU_IM_NOT_READY' && existing.result.reason !== 'DELIVERY_VERIFIED_PARTIAL_RESUME' && (policy.maxAttempts ?? 5) <= existing.attemptCount) return { status: 'manual_review', executionKey: key, reason: 'retry_exhausted' };
+      if (existing.fingerprint !== fingerprint && !existing.retryable && !recoverManualReview && !recoverFailure && !recoverSkipped) throw new ServiceError(409, 'IDEMPOTENCY_CONFLICT', 'automation execution key reused with different input');
+      if (!existing.retryable && !recoverManualReview && !recoverFailure && !recoverSkipped) return existing.result;
+      if (!policy.bypassRetryPolicy && !recoverSkipped && existing.result.reason !== 'XIANYU_IM_NOT_READY' && existing.result.reason !== 'DELIVERY_VERIFIED_PARTIAL_RESUME' && (policy.maxAttempts ?? 5) <= existing.attemptCount) return { status: 'manual_review', executionKey: key, reason: 'retry_exhausted' };
       const backoffMs = Math.max(0, policy.retryBackoffSeconds ?? 0) * 1000;
-      if (!recoverSkipped && existing.result.reason !== 'DELIVERY_VERIFIED_PARTIAL_RESUME' && backoffMs > 0 && Date.parse(existing.updatedAt) + backoffMs > Date.now()) return existing.result;
+      if (!policy.bypassRetryPolicy && !recoverSkipped && existing.result.reason !== 'DELIVERY_VERIFIED_PARTIAL_RESUME' && backoffMs > 0 && Date.parse(existing.updatedAt) + backoffMs > Date.now()) return existing.result;
     }
     const ownerToken = createId();
     const promise = (async () => {
-      let claim = await this.ledger.claim({ key, fingerprint, ownerToken, leaseUntil: new Date(Date.now() + 120_000).toISOString(), allowManualReviewRecovery: recoverManualReview });
+      let claim = await this.ledger.claim({ key, fingerprint, ownerToken, leaseUntil: new Date(Date.now() + 120_000).toISOString(), allowManualReviewRecovery: recoverManualReview, allowFailureRecovery: recoverFailure });
       if (!claim.claimed) {
         if (claim.entry) return claim.entry.result;
         const deadline = Date.now() + 125_000;
         while (Date.now() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 50));
-          claim = await this.ledger.claim({ key, fingerprint, ownerToken, leaseUntil: new Date(Date.now() + 120_000).toISOString(), allowManualReviewRecovery: recoverManualReview });
+          claim = await this.ledger.claim({ key, fingerprint, ownerToken, leaseUntil: new Date(Date.now() + 120_000).toISOString(), allowManualReviewRecovery: recoverManualReview, allowFailureRecovery: recoverFailure });
           if (claim.claimed) break;
           if (claim.entry) return claim.entry.result;
         }
@@ -535,6 +542,14 @@ export class AutomationWorkflowService {
       if (current?.promise === promise) this.inFlight.delete(key);
     }
   }
+}
+
+function shipmentConfirmationReason(kind: 'failed' | 'unknown', errorCode?: string): string {
+  const prefix = kind === 'unknown' ? 'shipment_confirmation_unknown' : 'shipment_confirmation_failed';
+  const normalized = errorCode?.trim();
+  if (!normalized) return prefix;
+  if (normalized.startsWith('shipment_confirmation_')) return normalized;
+  return `${prefix}:${normalized}`;
 }
 
 function parseVersion(value: unknown): number {

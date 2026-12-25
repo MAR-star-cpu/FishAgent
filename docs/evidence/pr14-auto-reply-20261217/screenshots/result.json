@@ -1,0 +1,50 @@
+{
+  "baseline": false,
+  "path": "Chrome/CDP -> React -> API -> PostgreSQL -> reload DOM",
+  "results": [
+    {
+      "viewport": "1440x900",
+      "productSaveAndReload": true,
+      "productKeyboardSpace": true,
+      "productErrorPreservesDatabase": true,
+      "sharedErrorToast": true,
+      "repeatedErrorToast": true,
+      "retryClearsErrorToast": true,
+      "injectedSaveFailure": {
+        "httpStatus": 503,
+        "code": "EVIDENCE_SAVE_FAILED"
+      },
+      "retrySaveAndReload": true,
+      "accountSaveAndReload": true,
+      "productDoesNotChangeMaster": true,
+      "masterDoesNotChangeProduct": true,
+      "couponNoVisibleSwitchText": true,
+      "couponSaveAndReload": true,
+      "couponKeyboardSpace": true,
+      "closedCouponDisabled": true
+    },
+    {
+      "viewport": "390x844",
+      "productSaveAndReload": true,
+      "productKeyboardSpace": true,
+      "productErrorPreservesDatabase": true,
+      "sharedErrorToast": true,
+      "repeatedErrorToast": true,
+      "retryClearsErrorToast": true,
+      "injectedSaveFailure": {
+        "httpStatus": 503,
+        "code": "EVIDENCE_SAVE_FAILED"
+      },
+      "retrySaveAndReload": true,
+      "accountSaveAndReload": true,
+      "productDoesNotChangeMaster": true,
+      "masterDoesNotChangeProduct": true,
+      "couponNoVisibleSwitchText": true,
+      "couponSaveAndReload": true,
+      "couponKeyboardSpace": true,
+      "closedCouponDisabled": true
+    }
+  ],
+  "productionData": false,
+  "runtimeErrors": []
+}

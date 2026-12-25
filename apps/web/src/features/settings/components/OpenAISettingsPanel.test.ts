@@ -70,4 +70,10 @@ describe('OpenAI settings model controls', () => {
     expect(apiKeyIndex).toBeGreaterThan(baseUrlIndex);
     expect(modelIndex).toBeGreaterThan(apiKeyIndex);
   });
+
+  it('uses the project confirmation modal instead of native window.confirm for OPEN routing switches', () => {
+    const source = readFileSync(join(settingsDir, 'OpenAISettingsPanel.tsx'), 'utf8');
+    expect(source).not.toContain('window.confirm');
+    expect(source).toContain('OpenAIRoutingConfirmModal');
+  });
 });

@@ -1081,7 +1081,7 @@ test('Pi runtime keeps the product id through compaction and advances to the wri
       };
     },
   } as unknown as WorkspaceCommandOrchestrator;
-  const runtime = new PiRuntimeAdapter(store, model, { workspaceCommands: commandTool, model: 'test' });
+  const runtime = new PiRuntimeAdapter(store, model, { workspaceCommands: commandTool, model: 'test', maxContextChars: 24_000 });
   try {
     runtime.enqueue({ adminId: admin.id, sessionId: session.id, run: created.run, steps: created.steps });
     const terminal = new Set(['waiting_confirmation', 'succeeded', 'failed', 'cancelled', 'expired']);
@@ -1119,7 +1119,7 @@ test('Pi runtime stops varying Skill queries on semantic no-progress and preserv
     getModelTools: () => [],
     executeModelTool: async () => ({ kind: 'read' as const, title: 'Skill search', summary: 'No Skill instruction matches', content: 'No matches', data: { status: 'succeeded', matches: 0 } }),
   };
-  const runtime = new PiRuntimeAdapter(store, model, { workspaceCommands: { getModelTools: () => [], executeModelTool: async () => undefined } as never, skillManager: skillManager as never, model: 'test' });
+  const runtime = new PiRuntimeAdapter(store, model, { workspaceCommands: { getModelTools: () => [], executeModelTool: async () => undefined } as never, skillManager: skillManager as never, model: 'test', skillNoProgressLimit: 8 });
   try {
     await store.appendRunEvent({ runId: created.run.id, eventType: 'workspace.skill.progress', payload: { phase: 'discovery', discoveryCalls: 7, executionCalls: 0, noProgressCount: 7, evidenceFingerprint: 'pi_skill_search:no-match', suggestedTool: 'pi_skill_exec' } });
     runtime.enqueue({ adminId: admin.id, sessionId: session.id, run: created.run, steps: created.steps, resumeFromFailure: true });
@@ -1155,7 +1155,7 @@ test('Pi runtime bounds a 38-query Skill search loop before any execution', asyn
     getModelTools: () => [],
     executeModelTool: async () => ({ kind: 'read' as const, title: 'Skill search', summary: 'No Skill instruction matches', content: 'No matches', data: { status: 'succeeded', matches: 0 } }),
   };
-  const runtime = new PiRuntimeAdapter(store, model, { workspaceCommands: { getModelTools: () => [], executeModelTool: async () => undefined } as never, skillManager: skillManager as never, model: 'test' });
+  const runtime = new PiRuntimeAdapter(store, model, { workspaceCommands: { getModelTools: () => [], executeModelTool: async () => undefined } as never, skillManager: skillManager as never, model: 'test', skillNoProgressLimit: 8 });
   try {
     runtime.enqueue({ adminId: admin.id, sessionId: session.id, run: created.run, steps: created.steps });
     const deadline = Date.now() + 2_000;
@@ -1572,4 +1572,86 @@ test('Pi runtime closes a Skill login run after pending user action', async () =
   assert.ok(events.some((event) => event.eventType === 'workspace.skill.lifecycle' && event.payload.status === 'pending_user_action'));
   assert.ok(events.some((event) => event.eventType === 'run.succeeded' && String(event.payload.content).includes('授权码')));
   runtime.stop();
+});
+
+test('Autonomous mode keeps all tools available and lets the Agent own plan advancement across multi-call steps', async () => {
+  const store = new MemoryStore();
+  const admin = await store.createAdmin({ email: 'autonomous-agent@example.com', passwordHash: 'hash', displayName: 'Autonomous Agent' });
+  const account = await store.createAccount({ adminId: admin.id, platform: 'xianyu', sellerRef: 'autonomous-agent' });
+  const session = await store.createAgentSession({ adminId: admin.id, accountId: account.id, title: 'Autonomous Agent' });
+  const created = await store.createRun({ adminId: admin.id, accountId: account.id, sessionId: session.id, instruction: '分享文件并创建卡券' });
+  const observedToolCounts: number[] = [];
+  let streamRound = 0;
+  const executedArgs: string[][] = [];
+  const model: ModelClient = {
+    async complete() {
+      throw new Error('autonomous mode should not run brittle upfront static planner');
+    },
+    async stream(req) {
+      streamRound += 1;
+      observedToolCounts.push((req.tools ?? []).length);
+      if (streamRound === 1) {
+        return {
+          content: '',
+          model: 'exec-model',
+          toolCalls: [
+            { id: 'plan-1', type: 'function', function: { name: 'workspace_plan', arguments: JSON.stringify({ goal: '分享文件并创建卡券', steps: [{ id: 's1', title: '生成分享链接', status: 'in_progress' }, { id: 's2', title: '准备卡券确认', status: 'pending' }] }) } },
+            { id: 'help-1', type: 'function', function: { name: 'pi_skill_exec', arguments: JSON.stringify({ skillId: 'quarkclouddrive', command: 'share', args: ['--help'] }) } },
+          ],
+        };
+      }
+      if (streamRound === 2) {
+        return {
+          content: '',
+          model: 'exec-model',
+          toolCalls: [
+            { id: 'share-1', type: 'function', function: { name: 'pi_skill_exec', arguments: JSON.stringify({ skillId: 'quarkclouddrive', command: 'share', args: ['fid-123'] }) } },
+          ],
+        };
+      }
+      if (streamRound === 3) {
+        return {
+          content: '',
+          model: 'exec-model',
+          toolCalls: [
+            { id: 'plan-2', type: 'function', function: { name: 'workspace_plan', arguments: JSON.stringify({ goal: '分享文件并创建卡券', steps: [{ id: 's1', title: '生成分享链接', status: 'completed', evidence: 'https://pan.quark.cn/s/test' }, { id: 's2', title: '准备卡券确认', status: 'completed' }] }) } },
+          ],
+        };
+      }
+      return { content: '分享链接已创建：https://pan.quark.cn/s/test', model: 'exec-model' };
+    },
+  };
+  const commands = {
+    getModelTools: () => [
+      tool('workspace_platform_read', 'structured read', { type: 'object', properties: { resource: { type: 'string' } }, required: ['resource'] }),
+      tool('pi_skill_exec', 'exec skill', { type: 'object', properties: { skillId: { type: 'string' }, command: { type: 'string' }, args: { type: 'array', items: { type: 'string' } } }, required: ['skillId', 'command'] }),
+    ],
+    executeModelTool: async (_name: string, args: { args?: string[] }) => {
+      executedArgs.push(args.args ?? []);
+      if (args.args?.includes('--help')) {
+        return { kind: 'read' as const, title: 'share help', summary: 'help', content: 'Usage: share [fids...]', data: { code: 0, status: 'succeeded' } };
+      }
+      return { kind: 'read' as const, title: 'share result', summary: 'shared', content: 'https://pan.quark.cn/s/test', data: { code: 0, status: 'succeeded', parsed: { url: 'https://pan.quark.cn/s/test' } } };
+    },
+  } as unknown as WorkspaceCommandOrchestrator;
+  const runtime = new PiRuntimeAdapter(store, model, { workspaceCommands: commands, model: 'exec-model', planExecutionMode: 'autonomous' });
+  try {
+    runtime.enqueue({ adminId: admin.id, sessionId: session.id, run: created.run, steps: created.steps });
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      const bundle = await store.getRun(admin.id, created.run.id);
+      if (bundle?.run.status === 'succeeded' || bundle?.run.status === 'failed') break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const bundle = await store.getRun(admin.id, created.run.id);
+    assert.equal(bundle?.run.status, 'succeeded', `expected succeeded, got ${bundle?.run.status} (${bundle?.run.errorCode})`);
+    assert.deepEqual(executedArgs, [['--help'], ['fid-123']]);
+    // All tools (2 command tools + workspace_plan = 3) remain available on every round
+    assert.equal(observedToolCounts.every((count) => count === 3), true);
+    const events = await store.listRunEvents(admin.id, created.run.id, 0);
+    assert.ok(events.some((event) => event.eventType === 'workspace.plan.created'));
+    assert.ok(events.some((event) => event.eventType === 'workspace.plan.updated'));
+  } finally {
+    runtime.stop();
+  }
 });
