@@ -5,6 +5,7 @@ import { resolveAutoReplyAgentConfig, type AutoReplyAgentRuntimeConfig } from '.
 import { DEFAULT_PI_PROVIDER, DEFAULT_PI_WIRE_API, type ModelWireApi } from './pi-runtime.js';
 import { resolveProductAutomationLiveConfig, type ProductAutomationExecutionMode } from './product-automation-live-gate.js';
 import { resolveAutoReplyRepairMode, type AutoReplyRepairMode } from './auto-reply-repair-config.js';
+import { DEFAULT_CREDENTIAL_ENCRYPTION_KEY } from './credential-crypto.js';
 import type { XianyuVerificationBrowserMode } from './xianyu-verification-browser.js';
 import type { XianyuSliderMode } from './xianyu-slider-solver.js';
 
@@ -12,6 +13,7 @@ export type AgentRuntimeMode = 'pi' | 'in-process';
 export type AutoReplySendMode = 'simulate' | 'live';
 
 export interface AppConfig {
+  nodeEnv: string;
   host: string;
   port: number;
   databaseUrl?: string;
@@ -47,6 +49,10 @@ export interface AppConfig {
   /** Shared buyer allowlist used by Auto Reply and product automation. */
   autoReplyAgent?: AutoReplyAgentRuntimeConfig;
   credentialEncryptionKey: string;
+  /** True when CREDENTIAL_ENCRYPTION_KEY was explicitly set (non-empty). */
+  credentialEncryptionKeyConfigured: boolean;
+  /** True when the legacy default-key dual-read fallback is enabled (stage 1). */
+  credentialLegacyFallbackEnabled: boolean;
   imOwnerSecret?: string;
   objectStorageEndpoint: string;
   objectStoragePublicEndpoint?: string;
@@ -97,6 +103,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       ? 'pi'
       : 'in-process';
   return {
+    nodeEnv: env.NODE_ENV?.trim().toLowerCase() || 'development',
     host: env.HOST ?? '0.0.0.0',
     port: Number(env.PORT ?? 8080),
     databaseUrl: env.DATABASE_URL ?? DEFAULT_DATABASE_URL,
@@ -129,7 +136,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     modelTimeoutMs: positiveNumber(env.MODEL_TIMEOUT_MS, 60_000),
     piSkillRoot: resolve(env.PI_SKILL_ROOT?.trim() || resolve(homedir(), '.pi', 'skills')),
     autoReplyModelEnabled: asBoolean(env.AUTO_REPLY_MODEL_ENABLED, Boolean(modelApiKey && modelBaseUrl && modelName)),
-    credentialEncryptionKey: env.CREDENTIAL_ENCRYPTION_KEY?.trim() || 'development-only-credential-key-change-me',
+    credentialEncryptionKey: env.CREDENTIAL_ENCRYPTION_KEY?.trim() || DEFAULT_CREDENTIAL_ENCRYPTION_KEY,
+    credentialEncryptionKeyConfigured: Boolean(env.CREDENTIAL_ENCRYPTION_KEY?.trim()),
+    credentialLegacyFallbackEnabled: env.CREDENTIAL_LEGACY_FALLBACK_ENABLED?.trim().toLowerCase() !== 'false',
     imOwnerSecret: env.XIANYU_IM_OWNER_SECRET?.trim() || undefined,
     objectStorageEndpoint: env.OBJECT_STORAGE_ENDPOINT?.trim() || 'http://127.0.0.1:19000',
     objectStoragePublicEndpoint: env.OBJECT_STORAGE_PUBLIC_ENDPOINT?.trim() || undefined,
@@ -150,6 +159,37 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     productAutomationExecutionMode: productAutomationLive.executionMode,
     productAutomationLiveConfirmed: productAutomationLive.liveConfirmed,
   };
+}
+
+export const PRODUCTION_CREDENTIAL_KEY_ERROR =
+  'CREDENTIAL_ENCRYPTION_KEY is not configured for production: set a private random value of at least 32 characters in the environment (see .env.example). The public default key must never be used in production.';
+export const PRODUCTION_IM_OWNER_SECRET_ERROR =
+  'XIANYU_IM_OWNER_SECRET is not configured for production: set a private random value of at least 32 characters in the environment (see .env.example). The IM owner RPC must not run unauthenticated in production.';
+
+/**
+ * Stage-1 production guard (P0-1 / D-01, D-03). Refuses to run in production
+ * with the public default credential key or without an IM owner secret.
+ * Development / test environments keep the previous behaviour so local
+ * development and the test suite are not affected. Callers must exit(1)
+ * when this throws at process startup.
+ */
+export function validateProductionConfig(config: AppConfig): void {
+  if (config.nodeEnv !== 'production') return;
+  if (!config.credentialEncryptionKeyConfigured || config.credentialEncryptionKey === DEFAULT_CREDENTIAL_ENCRYPTION_KEY) {
+    throw new Error(PRODUCTION_CREDENTIAL_KEY_ERROR);
+  }
+  if (!config.imOwnerSecret) throw new Error(PRODUCTION_IM_OWNER_SECRET_ERROR);
+}
+
+/**
+ * Resolves the IM owner RPC secret. An explicitly configured
+ * XIANYU_IM_OWNER_SECRET always wins. In development it falls back to the
+ * credential encryption key (the previous behaviour, deterministic across
+ * the API and worker processes). In production there is no fallback:
+ * validateProductionConfig rejects a missing secret before this is used.
+ */
+export function resolveImOwnerSecret(config: AppConfig): string {
+  return config.imOwnerSecret ?? config.credentialEncryptionKey;
 }
 
 function normalizeWireApi(value: string | undefined): ModelWireApi {

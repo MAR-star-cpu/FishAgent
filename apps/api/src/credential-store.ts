@@ -1,5 +1,5 @@
 import type { CredentialRefRecord, CredentialRefStatus, Store } from './domain.js';
-import { credentialFingerprint, decryptCredentialValue, encryptCredentialValue } from './credential-crypto.js';
+import { credentialFingerprint, decryptCredentialValueWithLegacyFallback, encryptCredentialValue, isLegacyCredentialCiphertext, reencryptCredentialValue } from './credential-crypto.js';
 import { ServiceError } from './services.js';
 
 type Audit = (input: { actorId: string; action: string; targetRef?: string; requestId: string; traceId: string; payload: unknown; accountId?: string }) => Promise<string>;
@@ -7,7 +7,7 @@ type Audit = (input: { actorId: string; action: string; targetRef?: string; requ
 export interface CredentialRefView extends CredentialRefRecord {}
 
 export class ApiKeyCredentialService {
-  constructor(private readonly store: Store, private readonly encryptionKey: string, private readonly audit: Audit) {}
+  constructor(private readonly store: Store, private readonly encryptionKey: string, private readonly audit: Audit, private readonly legacyFallbackEnabled = true) {}
 
   async list(input: { adminId: string; accountId: string }): Promise<CredentialRefView[]> {
     this.requireAccountId(input.accountId);
@@ -25,7 +25,23 @@ export class ApiKeyCredentialService {
     if (!stored || stored.ref.accountId !== input.accountId) throw new ServiceError(404, 'NOT_FOUND', 'credential not found');
     if (stored.ref.status !== 'active') throw new ServiceError(409, 'CREDENTIAL_NOT_ACTIVE', '该凭证未启用，无法读取模型列表');
     try {
-      return { ref: stored.ref, apiKey: decryptCredentialValue(stored.secretCiphertext, this.encryptionKey) };
+      const apiKey = decryptCredentialValueWithLegacyFallback(stored.secretCiphertext, this.encryptionKey, this.legacyFallbackEnabled);
+      // Stage-1 dual-read migration: a legacy (v1 / default-key) ciphertext
+      // that still decrypts is re-encrypted to v2 under the configured key
+      // on read, so the next read no longer needs the fallback. A failed
+      // write-back must never break the read itself.
+      if (isLegacyCredentialCiphertext(stored.secretCiphertext)) {
+        try {
+          const reencrypted = reencryptCredentialValue(stored.secretCiphertext, this.encryptionKey, this.legacyFallbackEnabled);
+          if (reencrypted) {
+            await this.store.updateCredentialRefCiphertext({ adminId: input.adminId, credentialId: stored.ref.id, expectedVersion: stored.ref.version, secretCiphertext: reencrypted });
+            await this.audit({ actorId: input.adminId, action: 'credential_ref.reencrypted', targetRef: stored.ref.id, requestId: 'credential-reencrypt', traceId: 'credential-reencrypt', payload: { fromVersion: 'v1', toVersion: 'v2' }, accountId: input.accountId });
+          }
+        } catch (error) {
+          console.warn(JSON.stringify({ component: 'credential-store', event: 'reencrypt_failed', credentialId: stored.ref.id, errorCode: error instanceof Error ? error.message : String(error) }));
+        }
+      }
+      return { ref: stored.ref, apiKey };
     } catch {
       throw new ServiceError(500, 'CREDENTIAL_SECRET_INVALID', '凭证密文无法解密');
     }

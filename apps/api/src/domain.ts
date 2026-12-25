@@ -1508,6 +1508,8 @@ export interface Store {
   createCredentialRef(input: { adminId: string; accountId: string; provider: string; alias: string; label?: string; secretCiphertext: string; fingerprint: string; metadata?: Record<string, string> }): Promise<CredentialRefRecord>;
   updateCredentialRef(input: { adminId: string; credentialId: string; expectedVersion: number; provider?: string; alias?: string; label?: string; metadata?: Record<string, string> }): Promise<CredentialRefRecord | undefined>;
   rotateCredentialRef(input: { adminId: string; credentialId: string; expectedVersion: number; secretCiphertext: string; fingerprint: string }): Promise<CredentialRefRecord | undefined>;
+  /** Re-encrypts an existing credential secret in place (key migration only). Bumps key_version/version, never changes the secret itself. */
+  updateCredentialRefCiphertext(input: { adminId: string; credentialId: string; expectedVersion: number; secretCiphertext: string }): Promise<CredentialRefRecord | undefined>;
   updateCredentialRefStatus(input: { adminId: string; credentialId: string; expectedVersion: number; status: CredentialRefStatus }): Promise<CredentialRefRecord | undefined>;
   getModelProviderConfigGeneration(adminId: string, accountId: string): Promise<number | undefined>;
   bumpModelProviderConfigGeneration(input: { adminId: string; accountId: string }): Promise<number | undefined>;

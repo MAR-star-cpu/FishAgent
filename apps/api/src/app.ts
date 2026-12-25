@@ -11,7 +11,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { realtimeSessionAccess } from './realtime-session-access.js';
-import { loadConfig, type AppConfig } from './config.js';
+import { loadConfig, resolveImOwnerSecret, validateProductionConfig, type AppConfig } from './config.js';
 import { mergeAutoReplyAgentRuntimeConfig, resolveAutoReplyAgentConfig } from './auto-reply-agent-config.js';
 import type { AuthContext } from './services.js';
 import { AccountService, AuthService, InviteService, CouponService, CredentialService, OrderService, ProductService, ProductSyncService, ServiceError, idempotent } from './services.js';
@@ -23,10 +23,12 @@ import { XianyuQrLoginAdapter, type XianyuQrPublicSession } from './xianyu-qr-lo
 import { XianyuVerificationBrowser } from './xianyu-verification-browser.js';
 import type { XianyuVerificationBrowserFactory } from './xianyu-browser-port.js';
 import { XianyuMtopClient } from './xianyu-mtop.js';
+import { MtopRateLimitCircuit } from './mtop-rate-limit.js';
 import { metadataWithCookieSnapshot } from './xianyu-cookie-jar.js';
 import { XianyuImService } from './xianyu-im-service.js';
 import { XianyuVerificationRecoveryBridge } from './xianyu-verification-recovery-bridge.js';
 import { IM_OWNER_RPC_PATH, XianyuImOwnerClient, XianyuImOwnerServer } from './xianyu-im-owner-rpc.js';
+import { RateLimiter, RedisRateLimitStore, classifyRateLimitTier, rateLimitKey } from './rate-limit.js';
 import { MessageRealtimeHub, MessageService } from './messages.js';
 import { RedisConversationEventBridge } from './messages-realtime.js';
 import { decodeMessageHistoryCursor, encodeMessageHistoryCursor } from './message-history-cursor.js';
@@ -101,6 +103,7 @@ export interface AppRuntime {
   redisRealtime?: RedisConversationEventBridge;
   verificationRecoveryBridge?: XianyuVerificationRecoveryBridge;
   imOwnerServer?: XianyuImOwnerServer;
+  rateLimiter: RateLimiter;
   workspace: WorkspaceService;
   piSkills: PiSkillManager;
   workspaceCommands: WorkspaceCommandOrchestrator;
@@ -132,6 +135,10 @@ export interface CreateAppOptions {
 }
 
 export function createApp(config: AppConfig = loadConfig(), options: CreateAppOptions = {}): AppRuntime {
+  // P0-1 / D-01 + D-03: production must not start with the public default
+  // credential key or without an IM owner secret. Development/test configs
+  // are unaffected (validateProductionConfig is a no-op outside production).
+  validateProductionConfig(config);
   const store = createStore(config);
   const objectStorage: ObjectStorage = config.allowInMemory
     ? new MemoryObjectStorage()
@@ -145,7 +152,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   const piSkills = new PiSkillManager({ rootDir: config.piSkillRoot, canUseHostSkills: async (adminId) => { const actor = await store.findAdminById(adminId); return actor?.role === 'admin' && actor.status === 'active'; } });
   const autoReplyModelClient = config.autoReplyModelEnabled === false ? undefined : modelClient;
   const auth = new AuthService(store, config);
-  const invites = new InviteService(store, config.credentialEncryptionKey)
+  const invites = new InviteService(store, config.credentialEncryptionKey, config.credentialLegacyFallbackEnabled)
   const accounts = new AccountService(store, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
@@ -178,7 +185,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   });
   let xianyu: XianyuMtopClient;
   let xianyuIm!: XianyuImService;
-  const imOwnerSecret = config.imOwnerSecret ?? config.credentialEncryptionKey;
+  const imOwnerSecret = resolveImOwnerSecret(config);
   const imOwnerClient = options.imOwnerUrl
     ? new XianyuImOwnerClient(options.imOwnerUrl, imOwnerSecret, config.xianyuVerificationBrowserMaxWaitMs * 2 + 60_000)
     : undefined;
@@ -226,16 +233,16 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
     return auditId;
   });
-  const apiKeyCredentials = new ApiKeyCredentialService(store, config.credentialEncryptionKey || 'development-only-credential-key-change-me', async (input) => {
+  const apiKeyCredentials = new ApiKeyCredentialService(store, config.credentialEncryptionKey, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
     return auditId;
-  });
-  const openaiSettings = new OpenAISettingsService(store, apiKeyCredentials, config.credentialEncryptionKey || 'development-only-credential-key-change-me', async (input) => {
+  }, config.credentialLegacyFallbackEnabled);
+  const openaiSettings = new OpenAISettingsService(store, apiKeyCredentials, config.credentialEncryptionKey, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
     return auditId;
-  }, fetch, config.modelWireApi);
+  }, fetch, config.modelWireApi, config.credentialLegacyFallbackEnabled);
   const modelProviderRuntime = new ModelProviderRuntimePool({
     withAccountGuard: (accountId, work) => store.withAccountWriteGuard(accountId, work),
     accountAvailable: (adminId, accountId) => store.hasAccountScope(adminId, accountId),
@@ -431,6 +438,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     },
   });
   xianyu = new XianyuMtopClient({
+    rateLimitCircuit: new MtopRateLimitCircuit(),
     loadCredential: async (adminId, accountId) => store.getCredential(adminId, accountId),
     saveCookie: async (adminId, accountId, cookieHeader, metadata, expected) => {
       if (!expected?.id) throw new ServiceError(409, 'XIANYU_VERIFICATION_CREDENTIAL_CHANGED', '凭证已变化，请重试');
@@ -513,7 +521,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   const passwordOwner = options.verificationRecoveryOwner !== false && !imOwnerClient;
   const passwordLogin = new PasswordLoginService(store, auth, accounts, credentials,
     new PasswordLoginVault(options.passwordRepository ?? (store instanceof PostgresStore
-      ? new PostgresPasswordLoginRepository(store.pool) : new MemoryPasswordLoginRepository()), config.credentialEncryptionKey),
+      ? new PostgresPasswordLoginRepository(store.pool) : new MemoryPasswordLoginRepository()), config.credentialEncryptionKey, config.credentialLegacyFallbackEnabled),
     options.passwordTransport ?? new XianyuPasswordHttp({deviceFactory:new OfficialPasswordDeviceFactory({root:config.xianyuVerificationBrowserUserDataDir,executablePath:config.xianyuVerificationBrowserExecutablePath})}), {
       enabled: passwordOwner && config.xianyuPasswordLoginEnabled !== false && (config.xianyuQrMode === 'real' || !!options.passwordTransport),
       hydrate: (adminId, accountId, unb) => hydrateAccountProfile({ accounts, xianyu, adminId, accountId, fallbackSellerRef: unb, requestId: 'password-login', traceId: 'password-login' }),
@@ -574,9 +582,15 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     return resolveAccountModelClient(adminId, accountId);
   }, adminId => auth.assertActorAccess(adminId));
 
+  // D-04: Redis-backed counters when Redis is configured, in-process
+  // memory counters otherwise. The limiter never degrades to no limiting.
+  const rateLimiter = new RateLimiter(
+    config.redisUrl && !config.allowInMemory ? new RedisRateLimitStore(config.redisUrl) : undefined,
+    (error) => console.warn(JSON.stringify({ component: 'rate-limit', event: 'redis_unavailable', errorCode: error instanceof Error ? error.message : String(error) })),
+  );
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm,
+    config, store, auth, invites, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm, rateLimiter,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -598,6 +612,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
       await closeHttpServer(runtime.server);
       await redisRealtime?.close();
       await verificationRecoveryBridge?.close();
+      await rateLimiter.close();
       await xianyuIm.close();
       const close = (store as Store & { close?: () => Promise<void> }).close;
       if (close) await close.call(store);
@@ -627,6 +642,12 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     if (context) void attachConversationSocket(runtime, socket, request, context);
   });
   return runtime;
+}
+
+function clientIp(request: IncomingMessage): string {
+  const forwarded = String(request.headers['x-forwarded-for'] ?? '').split(',')[0]?.trim();
+  if (forwarded) return forwarded;
+  return request.socket?.remoteAddress ?? 'unknown';
 }
 
 async function closeHttpServer(server: Server): Promise<void> {
@@ -799,6 +820,24 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
     }
     if (method === 'OPTIONS') { response.statusCode = 204; response.end(); return; }
     if (method !== 'GET' && method !== 'HEAD') ctx.body = await readBody(request);
+    // D-04: rate limit every API route (health/readiness excluded) before
+    // any auth or business logic runs. 429 carries Retry-After.
+    if (ctx.path.startsWith('/api/')) {
+      const tier = classifyRateLimitTier(method, ctx.path);
+      const sessionId = ctx.cookies.session_id;
+      const accountId = [ctx.body.accountId, ctx.body.account, ctx.body.email, ctx.query.accountId].find((value): value is string => typeof value === 'string' && Boolean(value.trim()));
+      const decision = await runtime.rateLimiter.check(tier, rateLimitKey(tier, {
+        ip: clientIp(request),
+        sessionHash: sessionId ? createHash('sha256').update(sessionId).digest('hex').slice(0, 16) : undefined,
+        accountId,
+      }));
+      if (!decision.allowed) {
+        response.setHeader('Retry-After', String(decision.retryAfterSeconds));
+        const limited = failure(ctx, 429, 'RATE_LIMITED', `操作太频繁，${decision.retryAfterSeconds} 秒后重试`, { retryAfterSeconds: decision.retryAfterSeconds, limit: decision.limit });
+        writeJson(response, limited.statusCode, limited.body);
+        return;
+      }
+    }
     const result = await dispatch(runtime, ctx, response);
     if (result) writeJson(response, result.statusCode, result.body);
   } catch (error) {

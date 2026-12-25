@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { createApp } from './app.js';
-import { loadConfig } from './config.js';
+import { loadConfig, validateProductionConfig } from './config.js';
 import { InboundInboxWorker } from './inbound-inbox-worker.js';
 import { RecordRetentionWorker } from './record-retention-worker.js';
 import { RECORD_RETENTION_DAYS } from './record-retention-policy.js';
@@ -9,6 +9,12 @@ import { ProductAutomationReminderWorker } from './product-automation-reminder-w
 import { AccountRiskAlertWorker } from './account-risk-alert-worker.js';
 
 const config = loadConfig();
+try {
+  validateProductionConfig(config);
+} catch (error) {
+  console.error(`refusing to start worker in production: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
 const runtime = createApp(config, { verificationRecoveryOwner: false,
   imOwnerUrl: process.env.XIANYU_IM_OWNER_URL?.trim() || `http://127.0.0.1:${config.port}` });
 const workerId = `inbound-inbox:${process.pid}:${crypto.randomUUID()}`;
