@@ -1,7 +1,7 @@
-import { createElement } from 'react';
+import { createElement, type ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { OrderTable } from './OrderTable';
+import { OrderRowCancelButton, OrderTable } from './OrderTable';
 import type { OrderVM } from '../types';
 
 const order = {
@@ -116,6 +116,10 @@ describe('OrderTable', () => {
     expect(html).toContain('title="订单已发货"');
     expect(html).toContain('title="订单已发货，不可取消本地发货记录"');
     expect(html).toContain('title="仅取消本地发货记录，不影响闲鱼订单状态"');
+    // Stage 3 D-07 / review B-1: the row cancel starts unarmed — no confirm
+    // UI is visible until the operator clicks "取消发货" once.
+    expect(html).not.toContain('order-cancel-delivery-confirm-');
+    expect(html).not.toContain('确认取消');
     // 2 disabled row buttons (deliver + cancel on the delivered order) + 2 disabled pagination buttons on the single page.
     expect((html.match(/disabled=""/g) ?? []).length).toBe(4);
   });
@@ -135,5 +139,66 @@ describe('OrderTable', () => {
     expect(html).toContain('data-testid="order-deliver-O-PENDING"');
     expect(html).toContain('>发货中...</button>');
     expect(html).toContain('>取消发货</button>');
+  });
+});
+
+// Stage 3 D-07 / review B-1: the row cancel button needs two clicks — the
+// first click only arms the confirm state, the confirm click fires the
+// cancel action. This workspace's unit tests run in a node environment with
+// no DOM, so clicks are simulated by calling the hook-free presentational
+// OrderRowCancelButton directly and invoking the rendered buttons' onClick
+// handlers (the same callbacks React wires to the real buttons).
+type ButtonElement = ReactElement<{ children?: unknown; onClick: () => void }>;
+
+function collectButtons(element: ReactElement): ButtonElement[] {
+  const found: ButtonElement[] = [];
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(visit); return; }
+    const el = node as ReactElement<{ children?: unknown }>;
+    if (el.type === 'button') found.push(el as ButtonElement);
+    visit(el.props?.children);
+  };
+  visit(element);
+  return found;
+}
+
+describe('OrderRowCancelButton (stage 3 D-07, review B-1)', () => {
+  it('first click only arms the confirm state and never calls the cancel action; confirm calls it', () => {
+    const onArm = vi.fn();
+    const onConfirm = vi.fn();
+    const onDisarm = vi.fn();
+
+    const unarmed = OrderRowCancelButton({ orderNo: 'O-PENDING', armed: false, onArm, onConfirm, onDisarm });
+    const unarmedButtons = collectButtons(unarmed);
+    expect(unarmedButtons).toHaveLength(1);
+    expect(unarmedButtons[0].props.children).toBe('取消发货');
+    unarmedButtons[0].props.onClick();
+    expect(onArm).toHaveBeenCalledTimes(1);
+    expect(onConfirm).not.toHaveBeenCalled();
+
+    const armed = OrderRowCancelButton({ orderNo: 'O-PENDING', armed: true, onArm, onConfirm, onDisarm });
+    const armedHtml = renderToStaticMarkup(armed);
+    expect(armedHtml).toContain('仅取消本地发货记录，不影响闲鱼订单状态，确认取消？');
+    expect(armedHtml).toContain('data-testid="order-cancel-delivery-confirm-O-PENDING"');
+    expect(armedHtml).toContain('>确认取消</button>');
+    expect(armedHtml).toContain('>返回</button>');
+    const armedButtons = collectButtons(armed);
+    expect(armedButtons).toHaveLength(2);
+    expect(armedButtons[0].props.children).toBe('确认取消');
+    armedButtons[0].props.onClick();
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(armedButtons[1].props.children).toBe('返回');
+    armedButtons[1].props.onClick();
+    expect(onDisarm).toHaveBeenCalledTimes(1);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the cancelling state in both the armed and unarmed forms', () => {
+    const unarmed = renderToStaticMarkup(OrderRowCancelButton({ orderNo: 'O-PENDING', cancelling: true, armed: false, onArm: vi.fn(), onConfirm: vi.fn(), onDisarm: vi.fn() }));
+    expect(unarmed).toContain('>取消中...</button>');
+    const armed = renderToStaticMarkup(OrderRowCancelButton({ orderNo: 'O-PENDING', cancelling: true, armed: true, onArm: vi.fn(), onConfirm: vi.fn(), onDisarm: vi.fn() }));
+    expect(armed).toContain('>取消中...</button>');
+    expect(armed).toContain('disabled=""');
   });
 });
