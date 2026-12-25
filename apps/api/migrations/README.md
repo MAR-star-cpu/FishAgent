@@ -54,6 +54,7 @@
 - DELETE 只阻止表继续增长并让空间进入 PostgreSQL 可复用池，不保证立即缩小数据卷；既有 backlog 清理后，低峰执行 `VACUUM (ANALYZE) messages.auto_reply_inbound_quarantine`，需要立即归还文件空间时再单独评估 `VACUUM FULL`/`pg_repack`。
 - 发布验收至少检查：worker 日志出现 `recordRetentionDays=3`，两表过期条数清零，`pg_stat_user_tables.n_dead_tup` 未持续失控。
 - 071 将已核验发货恢复证据回填到 `orders.delivery_send_steps.recovery_verified_at`；072–074 单独在线创建审计时间索引和两表唯一去重索引，残留无效索引由迁移器重建。必须先停止旧 API/Worker、完成迁移，再启动新进程和清存量；清理审计后不可回滚至依赖 audit 判断恢复保护的旧版本。详见 [运维说明](../../../docs/operations/record-retention.md)。
+- 077 为 `messages.conversations` 与 `messages.messages` 增加软删除字段（`deleted_at` / `deleted_reason`，取值为 `user_deleted` / `remote_missing` / `recalled` / `retention`），为会话增加远端缺失追踪字段（`missing_since` / `missing_count`），并把 `messages.events` 的类型约束扩展为包含 `chat.message.deleted` / `chat.conversation.deleted`。API 只做软删除、不真删数据；新消息到达会恢复被软删除的会话及其历史。回滚时先停用新读流量、保留字段用于审计，确认无旧版本依赖后再按 contract → switch → verify 处理，不直接删除消息历史。
 
 迁移执行顺序以完整文件名的字典序为准，数字前缀在历史目录中允许重复（例如 `031_auto_reply_*` 与 `031_product_automation.sql`）；新增迁移应优先使用唯一前缀，并确保 SQL 幂等且依赖在完整文件名顺序下成立。
 

@@ -5,7 +5,7 @@ import { purgeMemoryRepairAccount } from './auto-reply-repair-repository.js';
 import { purgeMemoryAccount } from './account-purge-memory.js';
 import type { AccountDeletionCleanup } from './account-purge-postgres.js';
 import { inviteAccessStatus } from './invite-access.js';
-import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, DeliveryStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductPatch, ProductRecord, ProductStatus, SessionRecord, Store, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord } from './domain.js';
+import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, DeliveryStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductPatch, ProductRecord, ProductStatus, SessionRecord, Store, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord } from './domain.js';
 import { autoReplyStageForStatus } from './domain.js';
 import type { AccountVerificationRisk, CredentialRefreshUpdate, VerificationRecoveryRequest } from './domain.js';
 import { projectAutoReplyRun } from './auto-reply-activity-projection.js';
@@ -1191,7 +1191,7 @@ export class MemoryStore implements Store {
     const limit = Math.min(100, Math.max(1, query.limit ?? 50));
     const cursor = query.cursor ? decodeConversationCursor(query.cursor) : undefined;
     const filtered = [...this.conversations.values()]
-      .filter((item) => scoped.has(item.accountId) && (!query.accountId || item.accountId === query.accountId))
+      .filter((item) => !item.deletedAt && scoped.has(item.accountId) && (!query.accountId || item.accountId === query.accountId))
       .sort((left, right) => conversationSortKey(right).localeCompare(conversationSortKey(left)) || right.id.localeCompare(left.id));
     const candidates = filtered.filter((item) => !cursor || isAfterConversationCursor(conversationSortKey(item), item.id, cursor));
     const page = candidates.slice(0, limit);
@@ -1204,7 +1204,7 @@ export class MemoryStore implements Store {
     if (!scopedAccountIds.has(query.accountId)) return { items: [] };
     const limit = Math.min(50, Math.max(1, query.limit ?? 20));
     const items = [...this.conversations.values()]
-      .filter((conversation) => conversation.accountId === query.accountId && conversation.buyerRef === query.buyerRef)
+      .filter((conversation) => !conversation.deletedAt && conversation.accountId === query.accountId && conversation.buyerRef === query.buyerRef)
       .sort((left, right) => conversationSortKey(right).localeCompare(conversationSortKey(left)) || right.id.localeCompare(left.id))
       .slice(0, limit);
     return { items: items.map(toAutoReplyConversationContext) };
@@ -1212,16 +1212,93 @@ export class MemoryStore implements Store {
 
   async getConversation(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
     const conversation = this.conversations.get(conversationId);
-    if (!conversation || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
+    if (!conversation || conversation.deletedAt || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
     return { ...conversation };
+  }
+
+  private async getConversationIncludingDeleted(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
+    const conversation = this.conversations.get(conversationId);
+    if (!conversation || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
+    return conversation;
+  }
+
+  private restoreConversation(conversation: ConversationRecord): boolean {
+    if (!conversation.deletedAt) return false;
+    conversation.deletedAt = undefined;
+    conversation.deletedReason = undefined;
+    conversation.missingSince = undefined;
+    conversation.missingCount = 0;
+    conversation.version += 1;
+    return true;
   }
 
   async markConversationRead(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
     const conversation = this.conversations.get(conversationId);
-    if (!conversation || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
+    if (!conversation || conversation.deletedAt || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
     conversation.unreadCount = 0;
     conversation.version += 1;
     return { ...conversation };
+  }
+
+  private appendConversationEvent(conversation: ConversationRecord, type: ConversationEventRecord['type'], traceId: string): ConversationEventRecord {
+    const cursor = (this.conversationCursors.get(conversation.id) ?? 0) + 1;
+    this.conversationCursors.set(conversation.id, cursor);
+    const event: ConversationEventRecord = { eventId: createId(), conversationId: conversation.id, accountId: conversation.accountId, cursor, type, occurredAt: new Date().toISOString(), traceId, payload: { conversation: { ...conversation } } };
+    this.conversationEvents.get(conversation.id)?.push(event);
+    return { ...event, payload: { ...event.payload } };
+  }
+
+  async softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined> {
+    const conversation = this.conversations.get(conversationId);
+    if (!conversation || conversation.deletedAt || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
+    // Only the conversation row is soft-deleted. Its messages stay intact so
+    // a later inbound message restores the full history with it.
+    conversation.deletedAt = new Date().toISOString();
+    conversation.deletedReason = reason;
+    conversation.missingSince = undefined;
+    conversation.missingCount = 0;
+    conversation.version += 1;
+    const event = this.appendConversationEvent(conversation, 'chat.conversation.deleted', `soft-delete:${conversation.id}`);
+    return { conversation: { ...conversation }, event };
+  }
+
+  async markConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
+    const conversation = this.conversations.get(conversationId);
+    if (!conversation || conversation.deletedAt || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
+    conversation.missingCount = (conversation.missingCount ?? 0) + 1;
+    conversation.missingSince ??= new Date().toISOString();
+    return { ...conversation };
+  }
+
+  async clearConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
+    const conversation = this.conversations.get(conversationId);
+    if (!conversation || conversation.deletedAt || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
+    if (!conversation.missingSince && (conversation.missingCount ?? 0) === 0) return undefined;
+    conversation.missingSince = undefined;
+    conversation.missingCount = 0;
+    return { ...conversation };
+  }
+
+  async listConversationExternalRefs(adminId: string, accountId: string): Promise<Array<{ conversationId: string; externalConversationRef: string; missingSince?: string; missingCount: number }>> {
+    if (!(await this.hasAccountScope(adminId, accountId))) return [];
+    return [...this.conversations.values()]
+      .filter((item) => !item.deletedAt && item.accountId === accountId && item.externalConversationRef)
+      .sort((left, right) => conversationSortKey(right).localeCompare(conversationSortKey(left)) || right.id.localeCompare(left.id))
+      .map((item) => ({ conversationId: item.id, externalConversationRef: item.externalConversationRef!, missingSince: item.missingSince, missingCount: item.missingCount ?? 0 }));
+  }
+
+  async softDeleteMessagesNotIn(adminId: string, conversationId: string, externalRefsKept: string[], reason: ConversationDeletedReason): Promise<number> {
+    const conversation = await this.getConversation(adminId, conversationId);
+    if (!conversation) return 0;
+    const kept = new Set(externalRefsKept);
+    let count = 0;
+    for (const message of this.messages.values()) {
+      if (message.conversationId !== conversationId || message.deletedAt || !message.externalMessageRef || kept.has(message.externalMessageRef)) continue;
+      message.deletedAt = new Date().toISOString();
+      message.deletedReason = reason;
+      count += 1;
+    }
+    return count;
   }
 
   async findConversationByExternalRef(adminId: string, accountId: string, externalConversationRef: string): Promise<ConversationRecord | undefined> {
@@ -1241,6 +1318,13 @@ export class MemoryStore implements Store {
       current.itemRef = input.itemRef ?? current.itemRef;
       current.itemTitle = input.itemTitle ?? current.itemTitle;
       current.itemImageUrl = input.itemImageUrl ?? current.itemImageUrl;
+      // The remote list is authoritative about existence: a conversation the
+      // sync previously marked remote_missing reappears here. A conversation
+      // the operator hid manually (user_deleted) stays hidden; only a new
+      // message restores it (see createMessage).
+      current.missingSince = undefined;
+      current.missingCount = 0;
+      if (current.deletedReason === 'remote_missing') { current.deletedAt = undefined; current.deletedReason = undefined; }
       if (input.unreadCount !== undefined) current.unreadCount = Math.max(0, Math.trunc(input.unreadCount));
       if (input.lastMessageAt && (!current.lastMessageAt || input.lastMessageAt >= current.lastMessageAt)) {
         current.lastMessagePreview = input.lastMessagePreview ?? current.lastMessagePreview;
@@ -1268,7 +1352,7 @@ export class MemoryStore implements Store {
     const latestCursor = this.conversationCursors.get(conversationId) ?? 0;
     const cursor = query.cursor ?? latestCursor;
     const items = [...this.messages.values()]
-      .filter((item) => item.conversationId === conversationId)
+      .filter((item) => !item.deletedAt && item.conversationId === conversationId)
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
     const history = decodeMessageHistoryCursor(query.beforeCursor);
     const olderItems = history?.beforeCreatedAt
@@ -1287,18 +1371,18 @@ export class MemoryStore implements Store {
     const product = await this.getProduct(adminId, productId);
     if (!product) return [];
     const refs = new Set([product.id, product.externalProductRef].filter((value): value is string => Boolean(value?.trim())));
-    const conversations = [...this.conversations.values()].filter((conversation) => conversation.accountId === product.accountId && (refs.has(conversation.itemRef ?? '') || [...this.messages.values()].some((message) => message.conversationId === conversation.id && refs.has(message.productRef ?? ''))));
+    const conversations = [...this.conversations.values()].filter((conversation) => !conversation.deletedAt && conversation.accountId === product.accountId && (refs.has(conversation.itemRef ?? '') || [...this.messages.values()].some((message) => !message.deletedAt && message.conversationId === conversation.id && refs.has(message.productRef ?? ''))));
     return conversations.flatMap((conversation) => [...this.messages.values()]
-      .filter((message) => message.conversationId === conversation.id)
+      .filter((message) => !message.deletedAt && message.conversationId === conversation.id)
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id))
       .map((message) => ({ conversationId: conversation.id, conversationItemRef: conversation.itemRef, conversationItemTitle: conversation.itemTitle, message: { ...message, riskFlags: [...message.riskFlags] } })));
   }
   async listAutoReplyMessages(adminId: string, conversationId: string, query: AutoReplyMessageListQuery): Promise<AutoReplyMessageListResult> {
     const conversation = this.conversations.get(conversationId);
-    if (!conversation || !(await this.hasAccountScope(adminId, conversation.accountId))) return { items: [], hasMoreHistory: false };
+    if (!conversation || conversation.deletedAt || !(await this.hasAccountScope(adminId, conversation.accountId))) return { items: [], hasMoreHistory: false };
     const limit = Math.min(50, Math.max(1, query.limit ?? 20));
     const items = [...this.messages.values()]
-      .filter((message) => message.conversationId === conversationId)
+      .filter((message) => !message.deletedAt && message.conversationId === conversationId)
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id));
     const hasMoreHistory = items.length > limit;
     return { items: items.slice(0, limit).reverse().map(toAutoReplyMessageContext), hasMoreHistory };
@@ -1358,7 +1442,7 @@ export class MemoryStore implements Store {
   async createConversation(input: { adminId: string; accountId: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; externalConversationRef?: string }): Promise<ConversationRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const now = new Date().toISOString();
-    const conversation: ConversationRecord = { id: createId(), accountId: input.accountId, externalConversationRef: input.externalConversationRef, buyerRef: input.buyerRef, buyerDisplayName: input.buyerDisplayName, buyerAvatarUrl: input.buyerAvatarUrl, itemRef: input.itemRef, itemTitle: input.itemTitle, itemImageUrl: input.itemImageUrl, unreadCount: 0, handlingMode: 'ai', version: 1, createdAt: now, updatedAt: now };
+    const conversation: ConversationRecord = { id: createId(), accountId: input.accountId, externalConversationRef: input.externalConversationRef, buyerRef: input.buyerRef, buyerDisplayName: input.buyerDisplayName, buyerAvatarUrl: input.buyerAvatarUrl, itemRef: input.itemRef, itemTitle: input.itemTitle, itemImageUrl: input.itemImageUrl, unreadCount: 0, handlingMode: 'ai', version: 1, missingCount: 0, createdAt: now, updatedAt: now };
     this.conversations.set(conversation.id, conversation);
     this.conversationEvents.set(conversation.id, []);
     this.conversationCursors.set(conversation.id, 0);
@@ -1366,8 +1450,11 @@ export class MemoryStore implements Store {
   }
 
   async createMessage(input: { adminId: string; conversationId: string; direction: MessageRecord['direction']; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; bodyText?: string; bodyRef?: string; externalMessageRef?: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; orderRef?: string; productRef?: string; riskFlags?: string[]; createdAt?: string; traceId?: string }): Promise<{ message: MessageRecord; event: ConversationEventRecord }> {
-    const conversation = this.conversations.get(input.conversationId);
-    if (!conversation || !(await this.hasAccountScope(input.adminId, conversation.accountId))) throw new Error('CONVERSATION_NOT_FOUND');
+    const conversation = await this.getConversationIncludingDeleted(input.adminId, input.conversationId);
+    if (!conversation) throw new Error('CONVERSATION_NOT_FOUND');
+    // A new message for a soft-deleted conversation restores it (with its
+    // history, which soft-delete deliberately leaves intact).
+    this.restoreConversation(conversation);
     if (input.externalMessageRef) {
       const refs = new Set([input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter((value): value is string => Boolean(value)));
       const existing = [...this.messages.values()].find((item) => item.conversationId === input.conversationId && (refs.has(item.externalMessageRef ?? '') || [...refs].some((ref) => this.inboundMessageAliases.get(`${conversation.accountId}:${input.conversationId}:${ref}`) === item.id)));

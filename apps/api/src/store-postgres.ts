@@ -7,7 +7,7 @@ import { Pool, type PoolClient } from 'pg';
 import { beginPostgresCredentialLogin, writePostgresCredential, type ExplicitCredentialWrite } from './credential-generation-postgres.js';
 import type { AccountVerificationRisk, CredentialRefreshUpdate, VerificationRecoveryRequest } from './domain.js';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AgentSessionRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAssetRecord, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductPatch, ProductRecord, ProductSkuRecord, ProductStatus, RunEventRecord, RunRecord, RunStatus, SessionRecord, StepRecord, StepStatus, Store, WorkspaceConfirmationRecord, WorkspaceMessageRecord, WorkspaceMessageType, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord } from './domain.js';
+import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AgentSessionRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAssetRecord, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductPatch, ProductRecord, ProductSkuRecord, ProductStatus, RunEventRecord, RunRecord, RunStatus, SessionRecord, StepRecord, StepStatus, Store, WorkspaceConfirmationRecord, WorkspaceMessageRecord, WorkspaceMessageType, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord } from './domain.js';
 import { autoReplyStageForStatus } from './domain.js';
 import { projectAutoReplyRun } from './auto-reply-activity-projection.js';
 import { createId, digestJson } from './security.js';
@@ -1599,7 +1599,7 @@ export class PostgresStore implements Store {
 
   async listConversations(adminId: string, query: ConversationListQuery): Promise<ConversationListResult> {
     const params: unknown[] = [adminId];
-    const conditions = ["exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))"];
+    const conditions = ["c.deleted_at is null", "exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))"];
     if (query.accountId) { params.push(query.accountId); conditions.push(`c.account_id=$${params.length}`); }
     const cursor = query.cursor ? decodeConversationCursor(query.cursor) : undefined;
     if (cursor) {
@@ -1621,20 +1621,79 @@ export class PostgresStore implements Store {
     const limit = Math.min(50, Math.max(1, query.limit ?? 20));
     const result = await this.pool.query(`select c.id,c.item_ref,c.item_title
       from messages.conversations c
-      where c.account_id=$2 and c.buyer_ref=$3
+      where c.account_id=$2 and c.buyer_ref=$3 and c.deleted_at is null
         and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))
       order by coalesce(c.last_message_at,c.updated_at) desc, c.id desc limit $4`, [adminId, query.accountId, query.buyerRef, limit]);
     return { items: result.rows.map((row) => this.toAutoReplyConversation(row)) };
   }
 
   async getConversation(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
+    const result = await this.pool.query("select c.* from messages.conversations c where c.id=$1 and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))", [conversationId, adminId]);
+    return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
+  }
+
+  /** Same scope check as getConversation, but also returns soft-deleted rows: message import/restore needs to see them. Never used for API reads. */
+  private async getConversationIncludingDeleted(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
     const result = await this.pool.query("select c.* from messages.conversations c where c.id=$1 and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))", [conversationId, adminId]);
     return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
   }
 
+  /** Clear the soft-delete markers of a conversation (a new message arrived). Returns false when the row was not soft-deleted. */
+  private async restoreConversation(adminId: string, conversationId: string): Promise<boolean> {
+    const result = await this.pool.query("update messages.conversations c set deleted_at=null,deleted_reason=null,missing_since=null,missing_count=0,version=c.version+1,updated_at=now() where c.id=$1 and c.deleted_at is not null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))", [conversationId, adminId]);
+    return (result.rowCount ?? 0) > 0;
+  }
+
   async markConversationRead(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
-    const result = await this.pool.query("update messages.conversations c set unread_count=0, version=c.version+1 where c.id=$1 and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning c.*", [conversationId, adminId]);
+    const result = await this.pool.query("update messages.conversations c set unread_count=0, version=c.version+1 where c.id=$1 and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning c.*", [conversationId, adminId]);
     return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
+  }
+
+  private async appendConversationEvent(client: PoolClient, conversation: ConversationRecord, type: ConversationEventRecord['type'], traceId: string): Promise<ConversationEventRecord> {
+    await client.query('select pg_advisory_xact_lock(hashtext($1))', [conversation.id]);
+    const cursorResult = await client.query('select coalesce(max(cursor),0)::bigint + 1 as cursor from messages.events where conversation_id=$1', [conversation.id]);
+    const cursor = Number(cursorResult.rows[0]?.cursor ?? 1);
+    const event: ConversationEventRecord = { eventId: createId(), conversationId: conversation.id, accountId: conversation.accountId, cursor, type, occurredAt: new Date().toISOString(), traceId, payload: { conversation } };
+    const eventResult = await client.query('insert into messages.events (event_id,conversation_id,account_id,cursor,type,occurred_at,trace_id,payload_json) values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb) returning *', [event.eventId, event.conversationId, event.accountId, event.cursor, event.type, event.occurredAt, event.traceId, JSON.stringify(event.payload)]);
+    return this.toConversationEvent(eventResult.rows[0]);
+  }
+
+  async softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const found = await client.query("select c.* from messages.conversations c where c.id=$1 and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) for update", [conversationId, adminId]);
+      if (!found.rows[0]) { await client.query('rollback'); return undefined; }
+      // Only the conversation row is soft-deleted. Its messages stay intact so
+      // a later inbound message restores the full history with it.
+      const updated = await client.query("update messages.conversations set deleted_at=now(),deleted_reason=$2,missing_since=null,missing_count=0,version=version+1,updated_at=now() where id=$1 returning *", [conversationId, reason]);
+      const conversation = this.toConversation(updated.rows[0]);
+      const event = await this.appendConversationEvent(client, conversation, 'chat.conversation.deleted', `soft-delete:${conversation.id}`);
+      await client.query('commit');
+      return { conversation, event };
+    } catch (error) { await client.query('rollback'); throw error; } finally { client.release(); }
+  }
+
+  async markConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
+    const result = await this.pool.query("update messages.conversations c set missing_count=c.missing_count+1,missing_since=coalesce(c.missing_since,now()),updated_at=now() where c.id=$1 and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning c.*", [conversationId, adminId]);
+    return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
+  }
+
+  async clearConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
+    const result = await this.pool.query("update messages.conversations c set missing_since=null,missing_count=0 where c.id=$1 and c.deleted_at is null and (c.missing_since is not null or c.missing_count<>0) and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning c.*", [conversationId, adminId]);
+    return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
+  }
+
+  async listConversationExternalRefs(adminId: string, accountId: string): Promise<Array<{ conversationId: string; externalConversationRef: string; missingSince?: string; missingCount: number }>> {
+    const result = await this.pool.query("select c.id,c.external_conversation_ref,c.missing_since,c.missing_count from messages.conversations c where c.account_id=$2 and c.external_conversation_ref is not null and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) order by c.updated_at desc", [adminId, accountId]);
+    return result.rows.map((row) => ({ conversationId: String(row.id), externalConversationRef: String(row.external_conversation_ref), missingSince: iso(row.missing_since), missingCount: Number(row.missing_count ?? 0) }));
+  }
+
+  async softDeleteMessagesNotIn(adminId: string, conversationId: string, externalRefsKept: string[], reason: ConversationDeletedReason): Promise<number> {
+    const conversation = await this.getConversation(adminId, conversationId);
+    if (!conversation) return 0;
+    const result = await this.pool.query("update messages.messages set deleted_at=now(),deleted_reason=$3 where conversation_id=$1 and deleted_at is null and external_message_ref is not null and not (external_message_ref = any($2::text[]))", [conversationId, externalRefsKept, reason]);
+    return result.rowCount ?? 0;
   }
 
   async findConversationByExternalRef(adminId: string, accountId: string, externalConversationRef: string): Promise<ConversationRecord | undefined> {
@@ -1644,7 +1703,7 @@ export class PostgresStore implements Store {
 
   async upsertExternalConversation(input: { adminId: string; accountId: string; externalConversationRef: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; unreadCount?: number; lastMessagePreview?: string; lastMessageAt?: string }): Promise<ConversationRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
-    const result = await this.pool.query("insert into messages.conversations (id,account_id,external_conversation_ref,buyer_ref,buyer_display_name,buyer_avatar_url,item_ref,item_title,item_image_url,unread_count,last_message_preview,last_message_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) on conflict (account_id,external_conversation_ref) where external_conversation_ref is not null do update set buyer_ref=excluded.buyer_ref,buyer_display_name=coalesce(excluded.buyer_display_name,messages.conversations.buyer_display_name),buyer_avatar_url=coalesce(excluded.buyer_avatar_url,messages.conversations.buyer_avatar_url),item_ref=coalesce(excluded.item_ref,messages.conversations.item_ref),item_title=coalesce(excluded.item_title,messages.conversations.item_title),item_image_url=coalesce(excluded.item_image_url,messages.conversations.item_image_url),unread_count=coalesce(excluded.unread_count,messages.conversations.unread_count),last_message_preview=case when excluded.last_message_at is not null and (messages.conversations.last_message_at is null or excluded.last_message_at>=messages.conversations.last_message_at) then coalesce(excluded.last_message_preview,messages.conversations.last_message_preview) else messages.conversations.last_message_preview end,last_message_at=case when excluded.last_message_at is not null and (messages.conversations.last_message_at is null or excluded.last_message_at>=messages.conversations.last_message_at) then excluded.last_message_at else messages.conversations.last_message_at end,version=messages.conversations.version+1,updated_at=greatest(messages.conversations.updated_at, coalesce(excluded.last_message_at, messages.conversations.updated_at)) returning *", [createId(), input.accountId, input.externalConversationRef, input.buyerRef, input.buyerDisplayName ?? null, input.buyerAvatarUrl ?? null, input.itemRef ?? null, input.itemTitle ?? null, input.itemImageUrl ?? null, input.unreadCount ?? 0, input.lastMessagePreview ?? null, input.lastMessageAt ?? null]);
+    const result = await this.pool.query("insert into messages.conversations (id,account_id,external_conversation_ref,buyer_ref,buyer_display_name,buyer_avatar_url,item_ref,item_title,item_image_url,unread_count,last_message_preview,last_message_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) on conflict (account_id,external_conversation_ref) where external_conversation_ref is not null do update set buyer_ref=excluded.buyer_ref,buyer_display_name=coalesce(excluded.buyer_display_name,messages.conversations.buyer_display_name),buyer_avatar_url=coalesce(excluded.buyer_avatar_url,messages.conversations.buyer_avatar_url),item_ref=coalesce(excluded.item_ref,messages.conversations.item_ref),item_title=coalesce(excluded.item_title,messages.conversations.item_title),item_image_url=coalesce(excluded.item_image_url,messages.conversations.item_image_url),unread_count=coalesce(excluded.unread_count,messages.conversations.unread_count),last_message_preview=case when excluded.last_message_at is not null and (messages.conversations.last_message_at is null or excluded.last_message_at>=messages.conversations.last_message_at) then coalesce(excluded.last_message_preview,messages.conversations.last_message_preview) else messages.conversations.last_message_preview end,last_message_at=case when excluded.last_message_at is not null and (messages.conversations.last_message_at is null or excluded.last_message_at>=messages.conversations.last_message_at) then excluded.last_message_at else messages.conversations.last_message_at end,missing_since=null,missing_count=0,deleted_at=case when messages.conversations.deleted_reason='remote_missing' then null else messages.conversations.deleted_at end,deleted_reason=case when messages.conversations.deleted_reason='remote_missing' then null else messages.conversations.deleted_reason end,version=messages.conversations.version+1,updated_at=greatest(messages.conversations.updated_at, coalesce(excluded.last_message_at, messages.conversations.updated_at)) returning *", [createId(), input.accountId, input.externalConversationRef, input.buyerRef, input.buyerDisplayName ?? null, input.buyerAvatarUrl ?? null, input.itemRef ?? null, input.itemTitle ?? null, input.itemImageUrl ?? null, input.unreadCount ?? 0, input.lastMessagePreview ?? null, input.lastMessageAt ?? null]);
     return this.toConversation(result.rows[0]);
   }
 
@@ -1676,7 +1735,7 @@ export class PostgresStore implements Store {
     }
     params.push(fetchLimit);
     const latestEventCursor = "(select max(e2.cursor) from messages.events e2 where e2.conversation_id=m.conversation_id and (e2.payload_json->'message'->>'id')=m.id::text)";
-    const rows = await this.pool.query(`select m.*, ${latestEventCursor} as event_cursor from messages.messages m where m.conversation_id=$1${cursorClause} order by ${orderClause} limit $${params.length}`, params);
+    const rows = await this.pool.query(`select m.*, ${latestEventCursor} as event_cursor from messages.messages m where m.conversation_id=$1 and m.deleted_at is null${cursorClause} order by ${orderClause} limit $${params.length}`, params);
     const hasMoreHistory = query.cursor === undefined && rows.rows.length > limit;
     const pageRows = hasMoreHistory ? rows.rows.slice(0, limit) : rows.rows;
     if (query.cursor === undefined) pageRows.reverse();
@@ -1690,6 +1749,7 @@ export class PostgresStore implements Store {
       join messages.conversations c on c.id=m.conversation_id
       join products.products p on p.id=$2::uuid and p.account_id=c.account_id
       where exists (select 1 from auth.account_scopes scope where scope.account_id=p.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))
+        and c.deleted_at is null and m.deleted_at is null
         and (c.item_ref=p.id::text or c.item_ref=p.external_product_ref or m.product_ref=p.id::text or m.product_ref=p.external_product_ref)
       order by m.created_at asc, m.id asc`, [adminId, productId]);
     return result.rows.map((row) => ({ conversationId: String(row.conversation_id), conversationItemRef: row.conversation_item_ref ? String(row.conversation_item_ref) : undefined, conversationItemTitle: row.conversation_item_title ? String(row.conversation_item_title) : undefined, message: this.toMessage(row) }));
@@ -1698,9 +1758,9 @@ export class PostgresStore implements Store {
     const limit = Math.min(50, Math.max(1, query.limit ?? 20));
     const result = await this.pool.query(`select m.id,m.direction,m.sender_role,m.body_type,m.body_text,m.body_ref
       from messages.messages m
-      where m.conversation_id=$2
+      where m.conversation_id=$2 and m.deleted_at is null
         and exists (select 1 from messages.conversations c join auth.account_scopes scope on scope.account_id=c.account_id
-          where c.id=m.conversation_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))
+          where c.id=m.conversation_id and c.deleted_at is null and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))
       order by m.created_at desc, m.id desc limit $3`, [adminId, conversationId, limit + 1]);
     const hasMoreHistory = result.rows.length > limit;
     const rows = result.rows.slice(0, limit).reverse();
@@ -1770,8 +1830,11 @@ export class PostgresStore implements Store {
   }
 
   async createMessage(input: { adminId: string; conversationId: string; direction: MessageRecord['direction']; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; bodyText?: string; bodyRef?: string; externalMessageRef?: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; orderRef?: string; productRef?: string; riskFlags?: string[]; createdAt?: string; traceId?: string }): Promise<{ message: MessageRecord; event: ConversationEventRecord }> {
-    const conversation = await this.getConversation(input.adminId, input.conversationId);
+    const conversation = await this.getConversationIncludingDeleted(input.adminId, input.conversationId);
     if (!conversation) throw new Error('CONVERSATION_NOT_FOUND');
+    // A new message for a soft-deleted conversation restores it (with its
+    // history, which soft-delete deliberately leaves intact).
+    if (conversation.deletedAt) await this.restoreConversation(input.adminId, input.conversationId);
     if (input.externalMessageRef || (input.externalMessageRefAliases?.length ?? 0) > 0) {
       const refs = [input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter((value): value is string => Boolean(value));
       const existing = await this.pool.query('select m.* from messages.messages m left join messages.message_external_ref_aliases a on a.message_id=m.id where m.conversation_id=$1 and (m.external_message_ref = any($2::text[]) or a.external_message_ref = any($2::text[])) limit 1', [input.conversationId, refs]);
@@ -2732,8 +2795,8 @@ export class PostgresStore implements Store {
     };
   }
 
-  private toConversation(row: Row): ConversationRecord { return { id: String(row.id), accountId: String(row.account_id), externalConversationRef: row.external_conversation_ref ? String(row.external_conversation_ref) : undefined, buyerRef: String(row.buyer_ref), buyerDisplayName: row.buyer_display_name ? String(row.buyer_display_name) : undefined, buyerAvatarUrl: row.buyer_avatar_url ? String(row.buyer_avatar_url) : undefined, itemRef: row.item_ref ? String(row.item_ref) : undefined, itemTitle: row.item_title ? String(row.item_title) : undefined, itemImageUrl: row.item_image_url ? String(row.item_image_url) : undefined, unreadCount: Number(row.unread_count ?? 0), lastMessagePreview: row.last_message_preview ? String(row.last_message_preview) : undefined, lastMessageAt: iso(row.last_message_at), handlingMode: row.handling_mode as ConversationRecord['handlingMode'], version: Number(row.version ?? 1), createdAt: dateIso(row.created_at), updatedAt: dateIso(row.updated_at) }; }
-  private toMessage(row: Row): MessageRecord { const riskFlags = Array.isArray(row.risk_flags) ? row.risk_flags.map(String) : []; return { id: String(row.id), conversationId: String(row.conversation_id), accountId: String(row.account_id), direction: row.direction as MessageRecord['direction'], senderRole: row.sender_role as MessageRecord['senderRole'], bodyType: row.body_type as MessageRecord['bodyType'], bodyText: row.body_text ? String(row.body_text) : undefined, bodyRef: row.body_ref ? String(row.body_ref) : undefined, redactionState: row.redaction_state as MessageRecord['redactionState'], status: row.status as MessageRecord['status'], readStatus: Number(row.read_status ?? 0) === 2 ? 2 : 0, readAt: iso(row.read_at), externalMessageRef: row.external_message_ref ? String(row.external_message_ref) : undefined, source: row.source as MessageRecord['source'], orderRef: row.order_ref ? String(row.order_ref) : undefined, productRef: row.product_ref ? String(row.product_ref) : undefined, riskFlags, handlingMode: row.handling_mode as MessageRecord['handlingMode'], createdAt: new Date(String(row.created_at)).toISOString() }; }
+  private toConversation(row: Row): ConversationRecord { return { id: String(row.id), accountId: String(row.account_id), externalConversationRef: row.external_conversation_ref ? String(row.external_conversation_ref) : undefined, buyerRef: String(row.buyer_ref), buyerDisplayName: row.buyer_display_name ? String(row.buyer_display_name) : undefined, buyerAvatarUrl: row.buyer_avatar_url ? String(row.buyer_avatar_url) : undefined, itemRef: row.item_ref ? String(row.item_ref) : undefined, itemTitle: row.item_title ? String(row.item_title) : undefined, itemImageUrl: row.item_image_url ? String(row.item_image_url) : undefined, unreadCount: Number(row.unread_count ?? 0), lastMessagePreview: row.last_message_preview ? String(row.last_message_preview) : undefined, lastMessageAt: iso(row.last_message_at), handlingMode: row.handling_mode as ConversationRecord['handlingMode'], version: Number(row.version ?? 1), deletedAt: iso(row.deleted_at), deletedReason: row.deleted_reason ? String(row.deleted_reason) as ConversationRecord['deletedReason'] : undefined, missingSince: iso(row.missing_since), missingCount: row.missing_count === null || row.missing_count === undefined ? undefined : Number(row.missing_count), createdAt: dateIso(row.created_at), updatedAt: dateIso(row.updated_at) }; }
+  private toMessage(row: Row): MessageRecord { const riskFlags = Array.isArray(row.risk_flags) ? row.risk_flags.map(String) : []; return { id: String(row.id), conversationId: String(row.conversation_id), accountId: String(row.account_id), direction: row.direction as MessageRecord['direction'], senderRole: row.sender_role as MessageRecord['senderRole'], bodyType: row.body_type as MessageRecord['bodyType'], bodyText: row.body_text ? String(row.body_text) : undefined, bodyRef: row.body_ref ? String(row.body_ref) : undefined, redactionState: row.redaction_state as MessageRecord['redactionState'], status: row.status as MessageRecord['status'], readStatus: Number(row.read_status ?? 0) === 2 ? 2 : 0, readAt: iso(row.read_at), deletedAt: iso(row.deleted_at), deletedReason: row.deleted_reason ? String(row.deleted_reason) as MessageRecord['deletedReason'] : undefined, externalMessageRef: row.external_message_ref ? String(row.external_message_ref) : undefined, source: row.source as MessageRecord['source'], orderRef: row.order_ref ? String(row.order_ref) : undefined, productRef: row.product_ref ? String(row.product_ref) : undefined, riskFlags, handlingMode: row.handling_mode as MessageRecord['handlingMode'], createdAt: new Date(String(row.created_at)).toISOString() }; }
   private toAutoReplyRun(row: Row): AutoReplyRunRecord {
     const riskFlags = Array.isArray(row.risk_flags) ? row.risk_flags.map(String) : [];
     const orderRefs = Array.isArray(row.order_refs) ? row.order_refs.map(String) : [];

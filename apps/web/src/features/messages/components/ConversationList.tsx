@@ -31,29 +31,33 @@ function normalizeAvatarUrl(value?: string): string | undefined {
   return normalized.startsWith('//') ? `https:${normalized}` : normalized;
 }
 
-export function ConversationList({ conversations, activeConversationId, onSelect, hasMore, loadingMore, onLoadMore }: {
+export function ConversationList({ conversations, activeConversationId, onSelect, onDelete, hasMore, loadingMore, onLoadMore }: {
   conversations: ConversationVM[];
   activeConversationId?: string;
   onSelect: (conversationId: string) => void;
+  onDelete?: (conversation: ConversationVM) => void;
   hasMore?: boolean;
   loadingMore?: boolean;
   onLoadMore?: () => void;
 }) {
   return <div className="messages-conversation-scroll" aria-label="会话列表">
     <div className="messages-conversation-list">
-      {conversations.map((conversation) => <button key={conversation.conversationId} type="button" data-conversation-id={conversation.conversationId} className={conversation.conversationId === activeConversationId ? 'active' : ''} onClick={() => onSelect(conversation.conversationId)}>
-        <ConversationAvatar conversation={conversation} />
-        <span className="messages-conversation-copy">
-          <strong>{conversationDisplayName(conversation)}</strong>
-          <small>{conversation.lastMessagePreview || '暂无消息'}</small>
-          <em>{conversation.itemTitle || '未关联商品'}</em>
-        </span>
-        <span className="messages-conversation-meta">
-          <small>{formatTime(conversation.lastMessageAt)}</small>
-          {conversation.unreadCount > 0 && <b aria-label={`${conversation.unreadCount} 条未读`}>{conversation.unreadCount > 99 ? '99+' : conversation.unreadCount}</b>}
-          {conversation.itemImageUrl && <img className="messages-conversation-item" src={conversation.itemImageUrl} alt={conversation.itemTitle || '商品缩略图'} />}
-        </span>
-      </button>)}
+      {conversations.map((conversation) => <div key={conversation.conversationId} className="messages-conversation-row">
+        <button type="button" data-conversation-id={conversation.conversationId} className={`messages-conversation-select${conversation.conversationId === activeConversationId ? ' active' : ''}`} onClick={() => onSelect(conversation.conversationId)}>
+          <ConversationAvatar conversation={conversation} />
+          <span className="messages-conversation-copy">
+            <strong>{conversationDisplayName(conversation)}</strong>
+            <small>{conversation.lastMessagePreview || '暂无消息'}</small>
+            <em>{conversation.itemTitle || '未关联商品'}</em>
+          </span>
+          <span className="messages-conversation-meta">
+            <small>{formatTime(conversation.lastMessageAt)}</small>
+            {conversation.unreadCount > 0 && <b aria-label={`${conversation.unreadCount} 条未读`}>{conversation.unreadCount > 99 ? '99+' : conversation.unreadCount}</b>}
+            {conversation.itemImageUrl && <img className="messages-conversation-item" src={conversation.itemImageUrl} alt={conversation.itemTitle || '商品缩略图'} />}
+          </span>
+        </button>
+        {onDelete && <button type="button" className="messages-conversation-delete" aria-label={`删除与${conversationDisplayName(conversation)}的会话`} title="删除会话（仅在平台隐藏记录，不影响闲鱼 App）" onClick={() => onDelete(conversation)}>×</button>}
+      </div>)}
     </div>
     {hasMore && <button className="messages-load-more" type="button" onClick={onLoadMore} disabled={loadingMore} aria-label={loadingMore ? '正在加载更多会话' : '加载更多会话'}>{loadingMore ? <><span className="messages-inline-spinner" aria-hidden="true" /><span>加载中</span></> : '加载更多会话'}</button>}
   </div>;

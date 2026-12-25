@@ -23,6 +23,8 @@ import { xianyuSessionUserAgent } from './xianyu-browser-identity.js';
 interface ExternalPage {
   hasMore: boolean;
   nextCursor?: number;
+  /** External conversation refs seen on the remote list (all pages). Absent on the owner-RPC path only if the owner runs an older build. */
+  externalConversationRefs?: string[];
 }
 
 /** This attempt failed before any outbound message was submitted. */
@@ -90,6 +92,7 @@ export class XianyuImService {
     let cursor = startCursor;
     let hasMore = false;
     let nextCursor: number | undefined;
+    const externalConversationRefs: string[] = [];
     const maxPages = startCursor === undefined ? 20 : 1;
     for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
       const page = await this.withAccountFailure(adminId, accountId, () => client.listConversations(cursor, limit), 'im_read');
@@ -109,13 +112,13 @@ export class XianyuImService {
         enrichedEntries.push(...resolved);
       }
       const enrichedByRef = new Map(enrichedEntries);
-      for (const parsed of parsedItems) await this.store.upsertExternalConversation({ adminId, accountId, ...(enrichedByRef.get(parsed.externalConversationRef) ?? parsed) });
+      for (const parsed of parsedItems) { externalConversationRefs.push(parsed.externalConversationRef); await this.store.upsertExternalConversation({ adminId, accountId, ...(enrichedByRef.get(parsed.externalConversationRef) ?? parsed) }); }
       hasMore = Boolean(page.hasMore);
       nextCursor = numeric(page.nextCursor);
       if (!hasMore || nextCursor === undefined || nextCursor === cursor) break;
       cursor = nextCursor;
     }
-    return { hasMore, nextCursor };
+    return { hasMore, nextCursor, externalConversationRefs };
   }
 
   async listMessages(adminId: string, accountId: string, conversationId: string, startCursor?: number, limit = 100): Promise<ExternalPage> {

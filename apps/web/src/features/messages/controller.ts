@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createMessagesApi, type MessagesApi } from './api';
 import { applyRealtimeEvent, markConversationRead, mergeConversation, mergeTimelineMessages, reconcileConversations } from './model';
-import type { MessagesError, MessagesState, RealtimeEvent, RealtimePhase } from './types';
+import type { MessagesError, MessagesState, RealtimeEvent, RealtimePhase, SyncDeletedConversationsResult } from './types';
 
 const defaultApi = createMessagesApi({ get: async () => { throw new Error('messages api unavailable'); } });
 export const MESSAGE_SEND_TIMEOUT_MS = 40_000;
@@ -35,7 +35,7 @@ export function normalizeError(error: unknown): MessagesError {
   return { code: 'UNKNOWN', message: error instanceof Error ? error.message : '消息加载失败，请重试。', retryable: true };
 }
 
-export interface MessagesController { state: MessagesState; setActiveConversation: (conversationId?: string) => void; reload: (options?: { preserveData?: boolean; refreshExternal?: boolean }) => Promise<void>; loadMoreConversations: () => Promise<void>; loadMoreMessages: () => Promise<void>; retryRealtime: () => void; sendMessage: (text: string) => Promise<void>; sendImage: (file: File) => Promise<void>; }
+export interface MessagesController { state: MessagesState; setActiveConversation: (conversationId?: string) => void; reload: (options?: { preserveData?: boolean; refreshExternal?: boolean }) => Promise<void>; loadMoreConversations: () => Promise<void>; loadMoreMessages: () => Promise<void>; retryRealtime: () => void; deleteConversation: (conversationId: string) => Promise<void>; syncDeletedConversations: () => Promise<SyncDeletedConversationsResult>; sendMessage: (text: string) => Promise<void>; sendImage: (file: File) => Promise<void>; }
 
 /**
  * A socket can emit `close` after a replacement socket has already opened.
@@ -105,12 +105,17 @@ export function useMessagesController(options: { api?: MessagesApi; accountId?: 
         if (event.accountId !== accountId || event.conversationId !== conversationId) return;
         if (seenEventIdsRef.current.has(event.eventId)) return;
         seenEventIdsRef.current = new Set(seenEventIdsRef.current).add(event.eventId);
+        const deletedActiveConversation = event.type === 'chat.conversation.deleted' && activeIdRef.current === event.conversationId;
         setState((previous) => {
           const merged = applyRealtimeEvent({ conversations: previous.conversations, messages: previous.messages, cursor: previous.cursor, seenEventIds: new Set<string>() }, event);
           cursorRef.current = merged.cursor;
-          const conversations = previous.activeConversationId ? markConversationRead(merged.conversations, previous.activeConversationId) : merged.conversations;
-          return { ...previous, conversations, messages: merged.messages, cursor: merged.cursor, realtimePhase: event.type === 'chat.connection.changed' && event.payload.status === 'connected' ? 'connected' : previous.realtimePhase, error: null };
+          const conversations = previous.activeConversationId && !deletedActiveConversation ? markConversationRead(merged.conversations, previous.activeConversationId) : merged.conversations;
+          return { ...previous, conversations, messages: deletedActiveConversation ? [] : merged.messages, cursor: merged.cursor, activeConversationId: deletedActiveConversation ? undefined : previous.activeConversationId, timelinePhase: deletedActiveConversation ? 'idle' : previous.timelinePhase, realtimePhase: deletedActiveConversation ? 'closed' : event.type === 'chat.connection.changed' && event.payload.status === 'connected' ? 'connected' : previous.realtimePhase, error: null };
         });
+        if (deletedActiveConversation) {
+          activeIdRef.current = undefined;
+          closeRealtime();
+        }
       },
       onError: () => {
         if (!socketGenerationRef.current!.isCurrent(generation)) return;
@@ -333,6 +338,31 @@ export function useMessagesController(options: { api?: MessagesApi; accountId?: 
   const setActiveConversation = useCallback((conversationId?: string) => { activeIdRef.current = conversationId; setState((previous) => ({ ...previous, conversations: conversationId ? markConversationRead(previous.conversations, conversationId) : previous.conversations, activeConversationId: conversationId, messages: [], cursor: 0, hasMoreHistory: false, loadingMoreHistory: false, historyCursor: undefined, timelinePhase: conversationId ? 'loading' : 'idle', realtimePhase: 'closed', error: null })); if (conversationId) void loadTimeline(conversationId); else closeRealtime(); }, [closeRealtime, loadTimeline]);
   const retryRealtime = useCallback(() => { if (state.activeConversationId) { reconnectAttempt.current = 0; connectRealtime(state.activeConversationId, cursorRef.current); } }, [connectRealtime, state.activeConversationId]);
 
+  const deleteConversation = useCallback(async (conversationId: string) => {
+    if (!accountId || !api.deleteConversation) throw new Error('messages delete api unavailable');
+    await api.deleteConversation({ accountId, conversationId });
+    const wasActive = activeIdRef.current === conversationId;
+    if (wasActive) {
+      activeIdRef.current = undefined;
+      closeRealtime();
+    }
+    setState((previous) => ({
+      ...previous,
+      conversations: previous.conversations.filter((item) => item.conversationId !== conversationId),
+      listPhase: previous.conversations.length <= 1 && !previous.hasMore ? 'empty' : previous.listPhase,
+      ...(wasActive ? { activeConversationId: undefined, messages: [], cursor: 0, hasMoreHistory: false, historyCursor: undefined, timelinePhase: 'idle' as const, realtimePhase: 'closed' as const } : {}),
+    }));
+  }, [accountId, api, closeRealtime]);
+
+  const syncDeletedConversations = useCallback(async (): Promise<SyncDeletedConversationsResult> => {
+    if (!accountId || !api.syncDeletedConversations) throw new Error('messages sync api unavailable');
+    const result = await api.syncDeletedConversations({ accountId });
+    // The sync just refreshed the remote index; reload the local list without
+    // another external round-trip so the hidden conversations disappear.
+    await reload({ refreshExternal: false });
+    return result;
+  }, [accountId, api, reload]);
+
   const sendMessage = useCallback(async (text: string) => {
     const conversationId = state.activeConversationId;
     if (!accountId || !conversationId || !text.trim()) return;
@@ -361,7 +391,7 @@ export function useMessagesController(options: { api?: MessagesApi; accountId?: 
     }
   }, [accountId, api, state.activeConversationId]);
 
-  return { state, setActiveConversation, reload, loadMoreConversations, loadMoreMessages, retryRealtime, sendMessage, sendImage };
+  return { state, setActiveConversation, reload, loadMoreConversations, loadMoreMessages, retryRealtime, deleteConversation, syncDeletedConversations, sendMessage, sendImage };
 }
 
 export { createMessagesApi };

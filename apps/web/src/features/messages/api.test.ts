@@ -70,6 +70,33 @@ describe('messages API media contract', () => {
     expect(capturedPath).toContain('refreshExternal=false');
   });
 
+  it('deletes a conversation through the DELETE endpoint', async () => {
+    let capturedPath = '';
+    let capturedMethod = '';
+    const api = createMessagesApi({
+      get: async <T>() => ({ data: null } as unknown as T),
+      post: async <T>() => ({ data: null } as unknown as T),
+      delete: async <T>(path: string) => { capturedPath = path; capturedMethod = 'DELETE'; return { data: { conversationId: 'c-1', accountId: 'a-1', buyerRef: 'b-1', unreadCount: 0 } } as unknown as T; },
+    });
+    const result = await api.deleteConversation?.({ accountId: 'a-1', conversationId: 'c-1' });
+    expect(result?.conversationId).toBe('c-1');
+    expect(capturedPath).toBe('/api/v1/conversations/c-1');
+    expect(capturedMethod).toBe('DELETE');
+  });
+
+  it('syncs deleted state through the sync-deleted endpoint', async () => {
+    let capturedPath = '';
+    let capturedBody: unknown;
+    const api = createMessagesApi({
+      get: async <T>() => ({ data: null } as unknown as T),
+      post: async <T>(path: string, body?: unknown) => { capturedPath = path; capturedBody = body; return { data: { accountId: 'a-1', checked: 3, missing: 1, deleted: 0, deletedConversationIds: [] } } as unknown as T; },
+    });
+    const result = await api.syncDeletedConversations?.({ accountId: 'a-1' });
+    expect(result).toEqual({ accountId: 'a-1', checked: 3, missing: 1, deleted: 0, deletedConversationIds: [] });
+    expect(capturedPath).toBe('/api/v1/conversations/sync-deleted');
+    expect(capturedBody).toEqual({ accountId: 'a-1' });
+  });
+
   it('posts a multipart image payload without forcing JSON headers', async () => {
     let capturedPath = '';
     let capturedBody: unknown;
