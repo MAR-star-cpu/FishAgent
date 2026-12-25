@@ -10,6 +10,10 @@ export interface MessagesApi {
   markConversationRead?(input: { accountId: string; conversationId: string }): Promise<ConversationVM>;
   /** Soft-delete a conversation on this platform only; the Xianyu side is untouched. */
   deleteConversation?(input: { accountId: string; conversationId: string }): Promise<ConversationVM>;
+  /** Soft-deleted conversations, newest first — the recycle bin. */
+  listDeletedConversations?(input: { accountId: string; cursor?: string; limit?: number }): Promise<{ items: ConversationVM[]; nextCursor?: string; hasMore: boolean }>;
+  /** Manually restore a soft-deleted conversation back to the list. */
+  restoreConversation?(input: { accountId: string; conversationId: string }): Promise<ConversationVM>;
   /** Compare the local index against the remote Xianyu list and soft-delete what is gone. */
   syncDeletedConversations?(input: { accountId: string }): Promise<SyncDeletedConversationsResult>;
   sendMessage(input: { accountId: string; conversationId: string; text: string; idempotencyKey: string }): Promise<MessageVM>;
@@ -44,6 +48,18 @@ export function createMessagesApi(input: { get: <T>(path: string) => Promise<T>;
       if (!input.delete) throw new Error('messages delete api unavailable');
       const payload = await input.delete<Envelope<ConversationVM>>(`/api/v1/conversations/${encodeURIComponent(query.conversationId)}`);
       if (!payload.data) throw new Error('conversation delete returned no data');
+      return payload.data;
+    },
+    async listDeletedConversations(query) {
+      const params = new URLSearchParams({ accountId: query.accountId, limit: String(query.limit ?? 50) });
+      if (query.cursor !== undefined) params.set('cursor', String(query.cursor));
+      const payload = await input.get<Envelope<{ items: ConversationVM[]; nextCursor?: string; hasMore: boolean }>>(`/api/v1/conversations/deleted?${params.toString()}`);
+      return payload.data ?? { items: [], hasMore: false };
+    },
+    async restoreConversation(query) {
+      if (!input.post) throw new Error('messages restore api unavailable');
+      const payload = await input.post<Envelope<ConversationVM>>(`/api/v1/conversations/${encodeURIComponent(query.conversationId)}/restore`, {});
+      if (!payload.data) throw new Error('conversation restore returned no data');
       return payload.data;
     },
     async syncDeletedConversations(query) {

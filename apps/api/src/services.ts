@@ -185,7 +185,7 @@ export class CouponService {
     return this.toBatchView(batch, true);
   }
 
-  async create(input: { adminId: string; accountId: string; label?: string; purpose: string; metadata?: CouponBatchMetadata; requestId: string; traceId: string }): Promise<ReturnType<CouponService['toBatchView']>> {
+  async create(input: { adminId: string; accountId: string; label?: string; purpose: string; reusable?: boolean; metadata?: CouponBatchMetadata; requestId: string; traceId: string }): Promise<ReturnType<CouponService['toBatchView']>> {
     if (!input.accountId.trim()) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required');
     if (!input.purpose.trim()) throw new ServiceError(422, 'VALIDATION_FAILED', 'purpose is required');
     if (!['text', 'data', 'api', 'image'].includes(input.purpose)) throw new ServiceError(422, 'VALIDATION_FAILED', 'invalid coupon purpose');
@@ -200,7 +200,7 @@ export class CouponService {
     } catch (error) { throw mapCouponStoreError(error); }
   }
 
-  async update(input: { adminId: string; batchId: string; patch: { label?: string; purpose?: string; status?: CouponBatchStatus; metadata?: CouponBatchMetadata }; requestId: string; traceId: string }): Promise<ReturnType<CouponService['toBatchView']>> {
+  async update(input: { adminId: string; batchId: string; patch: { label?: string; purpose?: string; status?: CouponBatchStatus; reusable?: boolean; metadata?: CouponBatchMetadata }; requestId: string; traceId: string }): Promise<ReturnType<CouponService['toBatchView']>> {
     if (input.patch.purpose && !['text', 'data', 'api', 'image'].includes(input.patch.purpose)) throw new ServiceError(422, 'VALIDATION_FAILED', 'invalid coupon purpose');
     if (input.patch.status && !['draft', 'active', 'paused', 'closed', 'voided'].includes(input.patch.status)) throw new ServiceError(422, 'VALIDATION_FAILED', 'invalid coupon batch status');
     try {
@@ -302,14 +302,14 @@ export class CouponService {
     const listMetadata = { description: metadata.description, delaySeconds: metadata.delaySeconds, useNoLogisticsForm: metadata.useNoLogisticsForm, dockable: metadata.dockable, price: metadata.price, feePayer: metadata.feePayer, minPrice: metadata.minPrice, dockVisibility: metadata.dockVisibility, multiSpec: metadata.multiSpec, specName: metadata.specName, specValue: metadata.specValue };
     const publicBatchId = this.publicBatchId(batch);
     const bindingViews = (batch.bindings ?? []).map((binding) => this.toBindingView(binding, publicBatchId));
-    const result: Record<string, unknown> = { batchId: publicBatchId, id: publicBatchId, accountId: batch.accountId, label: batch.label, purpose: batch.purpose, status: batch.status, version: batch.version, updatedAt: batch.updatedAt, createdAt: batch.createdAt, metadata: detail ? detailMetadata : listMetadata, contentPreview: { text: metadata.textContent ? metadata.textContent.slice(0, 140) : undefined, apiUrl: metadata.apiConfig?.url, imageUrls }, productBindings: bindingViews.filter((binding) => binding.status === 'active') };
+    const result: Record<string, unknown> = { batchId: publicBatchId, id: publicBatchId, accountId: batch.accountId, label: batch.label, purpose: batch.purpose, status: batch.status, version: batch.version, reusable: batch.reusable === true, availableCount: batch.availableCount, reservedCount: batch.reservedCount, consumedCount: batch.consumedCount, updatedAt: batch.updatedAt, createdAt: batch.createdAt, metadata: detail ? detailMetadata : listMetadata, contentPreview: { text: metadata.textContent ? metadata.textContent.slice(0, 140) : undefined, apiUrl: metadata.apiConfig?.url, imageUrls }, productBindings: bindingViews.filter((binding) => binding.status === 'active') };
     if (detail) result.items = items.map((item) => this.toItemView(item, publicBatchId));
     if (detail) result.bindings = bindingViews;
     return result;
   }
   private publicBatchId(batch: CouponBatchRecord): string { return batch.sequenceId ?? batch.id; }
   private toBindingView(binding: CouponBindingRecord, publicBatchId?: string): Record<string, unknown> { return { id: binding.id, bindingId: binding.id, batchId: publicBatchId ?? binding.batchId, productId: binding.productId, priority: binding.priority, status: binding.status, expiresAt: binding.expiresAt, createdAt: binding.createdAt, updatedAt: binding.updatedAt }; }
-  private toItemView(item: CouponItemRecord, publicBatchId?: string): Record<string, unknown> { return { id: item.id, batchId: publicBatchId ?? item.batchId, status: item.status, reservedUntil: item.reservedUntil, consumedAt: item.consumedAt, createdAt: item.createdAt }; }
+  private toItemView(item: CouponItemRecord, publicBatchId?: string): Record<string, unknown> { return { id: item.id, batchId: publicBatchId ?? item.batchId, status: item.status, reservedUntil: item.reservedUntil, consumedAt: item.consumedAt, consumedByReservationId: item.consumedByReservationId, consumedByOrderNo: item.consumedByOrderNo, createdAt: item.createdAt }; }
 }
 
 function mapCouponStoreError(error: unknown): ServiceError {

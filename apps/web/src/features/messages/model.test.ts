@@ -82,6 +82,14 @@ describe('messages realtime model', () => {
     expect(result.cursor).toBe(5);
   });
 
+  it('merges a conversation back on chat.conversation.restored (stage 3 D-18)', () => {
+    const other = { ...conversation, conversationId: 'c2', buyerRef: 'b2' };
+    const event: RealtimeEvent = { eventId: 'e-res', conversationId: 'c1', accountId: 'a1', cursor: 7, type: 'chat.conversation.restored', occurredAt: '2026-09-19T00:00:07.000Z', traceId: 't-res', payload: { conversation: { ...conversation, version: 3, deletedAt: undefined } } };
+    const result = applyRealtimeEvent({ conversations: [other], messages: [message], cursor: 0, seenEventIds: new Set<string>() }, event);
+    expect(result.conversations.map((item) => item.conversationId)).toEqual(['c1', 'c2']);
+    expect(result.cursor).toBe(7);
+  });
+
   it('removes a single message on chat.message.deleted', () => {
     const event: RealtimeEvent = { eventId: 'e-msg-del', conversationId: 'c1', accountId: 'a1', cursor: 6, type: 'chat.message.deleted', occurredAt: '2026-09-19T00:00:06.000Z', traceId: 't-msg-del', payload: { message } };
     const result = applyRealtimeEvent({ conversations: [conversation], messages: [message], cursor: 0, seenEventIds: new Set<string>() }, event);

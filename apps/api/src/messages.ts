@@ -40,6 +40,8 @@ export interface ConversationVM {
   lastMessageAt?: string;
   handlingMode: 'ai' | 'human';
   version: number;
+  deletedAt?: string;
+  deletedReason?: ConversationDeletedReason;
   createdAt: string;
   updatedAt: string;
 }
@@ -80,7 +82,7 @@ export interface RealtimeEventVM {
 type EventListener = (event: RealtimeEventVM) => void;
 
 function toConversationVM(conversation: ConversationRecord): ConversationVM {
-  return { conversationId: conversation.id, accountId: conversation.accountId, buyerRef: conversation.buyerRef, buyerDisplayName: conversation.buyerDisplayName, buyerAvatarUrl: conversation.buyerAvatarUrl, itemRef: conversation.itemRef, itemTitle: conversation.itemTitle, itemImageUrl: conversation.itemImageUrl, tradeRole: conversation.tradeRole ?? 'unknown', tradeRoleSource: conversation.tradeRoleSource, tradeRoleItemRef: conversation.tradeRoleItemRef, itemSellerRef: conversation.itemSellerRef, tradeRoleVerifiedAt: conversation.tradeRoleVerifiedAt, unreadCount: conversation.unreadCount, lastMessagePreview: conversation.lastMessagePreview, lastMessageAt: conversation.lastMessageAt, handlingMode: conversation.handlingMode, version: conversation.version, createdAt: conversation.createdAt, updatedAt: conversation.updatedAt };
+  return { conversationId: conversation.id, accountId: conversation.accountId, buyerRef: conversation.buyerRef, buyerDisplayName: conversation.buyerDisplayName, buyerAvatarUrl: conversation.buyerAvatarUrl, itemRef: conversation.itemRef, itemTitle: conversation.itemTitle, itemImageUrl: conversation.itemImageUrl, tradeRole: conversation.tradeRole ?? 'unknown', tradeRoleSource: conversation.tradeRoleSource, tradeRoleItemRef: conversation.tradeRoleItemRef, itemSellerRef: conversation.itemSellerRef, tradeRoleVerifiedAt: conversation.tradeRoleVerifiedAt, unreadCount: conversation.unreadCount, lastMessagePreview: conversation.lastMessagePreview, lastMessageAt: conversation.lastMessageAt, handlingMode: conversation.handlingMode, version: conversation.version, deletedAt: conversation.deletedAt, deletedReason: conversation.deletedReason, createdAt: conversation.createdAt, updatedAt: conversation.updatedAt };
 }
 
 function toMessageVM(message: MessageRecord): MessageVM {
@@ -180,6 +182,28 @@ export class MessageService {
     this.realtime.publish(deleted.event);
     try { void Promise.resolve(this.publishExternal?.(deleted.event)).catch(() => undefined); } catch { /* Redis transport must not fail a committed delete */ }
     return this.toConversationView(deleted.conversation);
+  }
+
+  /** Stage 3 D-18: list the recycle bin — soft-deleted conversations, newest deleted first. */
+  async listDeletedConversations(adminId: string, query: ConversationListQuery): Promise<{ items: ConversationVM[]; nextCursor?: string; hasMore: boolean }> {
+    const result = await this.store.listDeletedConversations(adminId, query);
+    return { ...result, items: result.items.map((conversation) => this.toConversationView(conversation)) };
+  }
+
+  /**
+   * Manually restore a soft-deleted conversation (stage 3 D-18). The row
+   * and its message history come back to the list; nothing is re-fetched
+   * from Xianyu. Symmetric with deleteConversation: audited and published
+   * as a realtime event (`chat.conversation.restored`). New inbound
+   * messages still restore a deleted conversation automatically, as before.
+   */
+  async restoreConversation(adminId: string, conversationId: string, requestId: string, traceId: string): Promise<ConversationVM> {
+    const restored = await this.store.restoreDeletedConversation(adminId, conversationId);
+    if (!restored) throw new ServiceError(404, 'NOT_FOUND', 'conversation not found or not deleted');
+    await this.audit({ actorId: adminId, action: 'conversation.restored', targetRef: conversationId, requestId, traceId, payload: { reason: 'user_restored' }, accountId: restored.conversation.accountId });
+    this.realtime.publish(restored.event);
+    try { void Promise.resolve(this.publishExternal?.(restored.event)).catch(() => undefined); } catch { /* Redis transport must not fail a committed restore */ }
+    return this.toConversationView(restored.conversation);
   }
 
   /**

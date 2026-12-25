@@ -39,6 +39,11 @@ export function MessagesPage({ api: providedApi, active = true }: { api?: Messag
   const [deleting, setDeleting] = useState(false);
   const [syncingDeleted, setSyncingDeleted] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const [recycleOpen, setRecycleOpen] = useState(false);
+  const [deletedConversations, setDeletedConversations] = useState<ConversationVM[]>([]);
+  const [deletedPhase, setDeletedPhase] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
+  const [deletedError, setDeletedError] = useState<string | null>(null);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
   const [composerSelection, setComposerSelection] = useState({ start: 0, end: 0 });
   const [composerFocused, setComposerFocused] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -188,6 +193,38 @@ export function MessagesPage({ api: providedApi, active = true }: { api?: Messag
     }
   };
 
+  const loadDeletedConversations = async () => {
+    setDeletedPhase('loading');
+    setDeletedError(null);
+    try {
+      const result = await controller.listDeletedConversations();
+      setDeletedConversations(result.items);
+      setDeletedPhase('success');
+    } catch (error) {
+      setDeletedError(error instanceof Error ? error.message : '回收站加载失败，请重试。');
+      setDeletedPhase('error');
+    }
+  };
+
+  const openRecycleBin = () => {
+    setRecycleOpen(true);
+    void loadDeletedConversations();
+  };
+
+  const handleRestoreConversation = async (conversation: ConversationVM) => {
+    if (restoringId) return;
+    setRestoringId(conversation.conversationId);
+    try {
+      await controller.restoreConversation(conversation.conversationId);
+      setNotice({ kind: 'ok', text: `已恢复与「${conversation.buyerDisplayName?.trim() || conversation.buyerRef}」的会话。` });
+      await loadDeletedConversations();
+    } catch (error) {
+      setNotice({ kind: 'error', text: error instanceof Error ? error.message : '恢复会话失败，请重试。' });
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
   const handleComposerSubmit = async () => {
     if (controller.state.sendPhase === 'submitting') return;
     const text = draft.trim();
@@ -222,6 +259,7 @@ export function MessagesPage({ api: providedApi, active = true }: { api?: Messag
           <SearchField className="messages-search" aria-label="搜索会话" placeholder="搜索用户、商品或消息" value={search} onChange={(event) => setSearch(event.target.value)} onClear={() => setSearch('')} clearable />
           <div className="messages-filter-tabs" aria-label="会话筛选"><button type="button" aria-pressed={!unreadOnly} className={!unreadOnly ? 'active' : ''} onClick={() => setUnreadOnly(false)}>全部会话</button><button type="button" aria-pressed={unreadOnly} className={unreadOnly ? 'active' : ''} onClick={() => setUnreadOnly(true)}>未读{controller.state.conversations.filter((item) => item.unreadCount > 0).length ? ` (${controller.state.conversations.filter((item) => item.unreadCount > 0).length})` : ''}</button></div>
           <button className="messages-sync-deleted" type="button" onClick={() => void handleSyncDeleted()} disabled={syncingDeleted} title="以闲鱼服务端会话列表为准比对：连续 3 次缺失或超过 24 小时未出现的会话才会在平台隐藏。手机 App 里删除的记录若服务端仍保留，不会在此隐藏。">{syncingDeleted ? '正在同步删除状态…' : '同步删除状态'}</button>
+          <button className="messages-sync-deleted" type="button" onClick={openRecycleBin} title="查看已删除的会话并手动恢复回列表；对方发来新消息时也会自动恢复。">回收站</button>
           {notice && <div className={`messages-sync-result${notice.kind === 'error' ? ' error' : ''}`} role={notice.kind === 'error' ? 'alert' : 'status'}>{notice.text}</div>}
           <div className="messages-role-filter-tabs" aria-label="身份筛选">
             <button type="button" aria-pressed={roleFilter === 'all'} className={roleFilter === 'all' ? 'active' : ''} onClick={() => setRoleFilter('all')}>全部</button>
@@ -230,12 +268,25 @@ export function MessagesPage({ api: providedApi, active = true }: { api?: Messag
             <button type="button" aria-pressed={roleFilter === 'unknown'} className={roleFilter === 'unknown' ? 'active' : ''} onClick={() => setRoleFilter('unknown')}>待确认</button>
           </div>
         </div>
+        {recycleOpen ? <section className="messages-recycle-bin" aria-label="回收站">
+          <div className="messages-recycle-bin-head"><button className="btn ghost btn-small" type="button" onClick={() => setRecycleOpen(false)}>← 返回会话列表</button><strong>回收站</strong><span>{deletedConversations.length} 个已删除</span></div>
+          {deletedPhase === 'loading' && <ConversationListState>正在加载已删除的会话…</ConversationListState>}
+          {deletedPhase === 'error' && <ConversationListState error role="alert">{deletedError}<button className="btn ghost" type="button" onClick={() => void loadDeletedConversations()}>重试</button></ConversationListState>}
+          {deletedPhase === 'success' && deletedConversations.length === 0 && <ConversationListState><strong>回收站为空</strong><span>已删除的会话会显示在这里，可手动恢复回列表。</span></ConversationListState>}
+          {deletedPhase === 'success' && deletedConversations.length > 0 && <ol className="messages-recycle-list">
+            {deletedConversations.map((conversation) => <li key={conversation.conversationId} className="messages-recycle-item" data-testid={`deleted-conversation-${conversation.conversationId}`}>
+              <div className="messages-recycle-item-info"><strong>{conversation.buyerDisplayName?.trim() || conversation.buyerRef}</strong><span>{conversation.itemTitle || '未关联商品'}</span><small>删除于 {conversation.deletedAt ? conversation.deletedAt.replace('T', ' ').replace(/\.\d{3}Z$/, '') : '—'}</small></div>
+              <button className="btn primary btn-small" type="button" disabled={restoringId === conversation.conversationId} data-testid={`restore-conversation-${conversation.conversationId}`} onClick={() => void handleRestoreConversation(conversation)}>{restoringId === conversation.conversationId ? '恢复中…' : '恢复'}</button>
+            </li>)}
+          </ol>}
+        </section> : <>
         {controller.state.listPhase === 'loading' && <ConversationListSkeleton />}
         {controller.state.listPhase === 'empty' && <ConversationListState>当前账号暂无会话。</ConversationListState>}
         {controller.state.listPhase === 'forbidden' && <ConversationListState error role="alert">无权读取该账号会话。</ConversationListState>}
         {controller.state.listPhase === 'error' && <ConversationListState error role="alert">{controller.state.error?.message}<button className="btn ghost" type="button" onClick={() => void controller.reload()}>重试</button></ConversationListState>}
         {controller.state.listPhase === 'success' && visibleConversations.length === 0 && <ConversationListState><strong>没有匹配的会话</strong><span>试试用户昵称、商品标题或最后一条消息。</span></ConversationListState>}
         {controller.state.listPhase === 'success' && visibleConversations.length > 0 && <ConversationList conversations={visibleConversations} activeConversationId={controller.state.activeConversationId} onSelect={controller.setActiveConversation} onDelete={(conversation) => setDeleteTarget(conversation)} hasMore={Boolean(search.trim() === '' && !unreadOnly && roleFilter === 'all' && controller.state.hasMore)} loadingMore={controller.state.loadingMore} onLoadMore={() => void controller.loadMoreConversations()} />}
+        </>}
       </aside>
       <main className="messages-main">
         <header className="messages-main-header">

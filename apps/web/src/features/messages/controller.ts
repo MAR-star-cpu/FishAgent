@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createMessagesApi, type MessagesApi } from './api';
 import { applyRealtimeEvent, markConversationRead, mergeConversation, mergeTimelineMessages, reconcileConversations } from './model';
-import type { MessagesError, MessagesState, RealtimeEvent, RealtimePhase, SyncDeletedConversationsResult } from './types';
+import type { ConversationVM, MessagesError, MessagesState, RealtimeEvent, RealtimePhase, SyncDeletedConversationsResult } from './types';
 
 const defaultApi = createMessagesApi({ get: async () => { throw new Error('messages api unavailable'); } });
 export const MESSAGE_SEND_TIMEOUT_MS = 40_000;
@@ -35,7 +35,7 @@ export function normalizeError(error: unknown): MessagesError {
   return { code: 'UNKNOWN', message: error instanceof Error ? error.message : '消息加载失败，请重试。', retryable: true };
 }
 
-export interface MessagesController { state: MessagesState; setActiveConversation: (conversationId?: string) => void; reload: (options?: { preserveData?: boolean; refreshExternal?: boolean }) => Promise<void>; loadMoreConversations: () => Promise<void>; loadMoreMessages: () => Promise<void>; retryRealtime: () => void; deleteConversation: (conversationId: string) => Promise<void>; syncDeletedConversations: () => Promise<SyncDeletedConversationsResult>; sendMessage: (text: string) => Promise<void>; sendImage: (file: File) => Promise<void>; }
+export interface MessagesController { state: MessagesState; setActiveConversation: (conversationId?: string) => void; reload: (options?: { preserveData?: boolean; refreshExternal?: boolean }) => Promise<void>; loadMoreConversations: () => Promise<void>; loadMoreMessages: () => Promise<void>; retryRealtime: () => void; deleteConversation: (conversationId: string) => Promise<void>; listDeletedConversations: (options?: { cursor?: string; limit?: number }) => Promise<{ items: ConversationVM[]; nextCursor?: string; hasMore: boolean }>; restoreConversation: (conversationId: string) => Promise<ConversationVM>; syncDeletedConversations: () => Promise<SyncDeletedConversationsResult>; sendMessage: (text: string) => Promise<void>; sendImage: (file: File) => Promise<void>; }
 
 /**
  * A socket can emit `close` after a replacement socket has already opened.
@@ -354,6 +354,20 @@ export function useMessagesController(options: { api?: MessagesApi; accountId?: 
     }));
   }, [accountId, api, closeRealtime]);
 
+  const listDeletedConversations = useCallback(async (options: { cursor?: string; limit?: number } = {}): Promise<{ items: ConversationVM[]; nextCursor?: string; hasMore: boolean }> => {
+    if (!accountId || !api.listDeletedConversations) throw new Error('messages recycle bin api unavailable');
+    return api.listDeletedConversations({ accountId, cursor: options.cursor, limit: options.limit });
+  }, [accountId, api]);
+
+  const restoreConversation = useCallback(async (conversationId: string): Promise<ConversationVM> => {
+    if (!accountId || !api.restoreConversation) throw new Error('messages restore api unavailable');
+    const restored = await api.restoreConversation({ accountId, conversationId });
+    // The restored row comes back to the list; reload without another
+    // external round-trip so it appears immediately.
+    await reload({ refreshExternal: false });
+    return restored;
+  }, [accountId, api, reload]);
+
   const syncDeletedConversations = useCallback(async (): Promise<SyncDeletedConversationsResult> => {
     if (!accountId || !api.syncDeletedConversations) throw new Error('messages sync api unavailable');
     const result = await api.syncDeletedConversations({ accountId });
@@ -391,7 +405,7 @@ export function useMessagesController(options: { api?: MessagesApi; accountId?: 
     }
   }, [accountId, api, state.activeConversationId]);
 
-  return { state, setActiveConversation, reload, loadMoreConversations, loadMoreMessages, retryRealtime, deleteConversation, syncDeletedConversations, sendMessage, sendImage };
+  return { state, setActiveConversation, reload, loadMoreConversations, loadMoreMessages, retryRealtime, deleteConversation, listDeletedConversations, restoreConversation, syncDeletedConversations, sendMessage, sendImage };
 }
 
 export { createMessagesApi };

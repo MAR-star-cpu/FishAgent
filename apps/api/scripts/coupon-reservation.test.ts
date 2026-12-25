@@ -15,6 +15,13 @@ function reservationInput(fixtureValue: Awaited<ReturnType<typeof fixture>>, exe
   return { adminId: fixtureValue.admin.id, accountId: fixtureValue.account.id, batchIds: [fixtureValue.batch.id], quantity, executionKey, purpose: 'delivery' as const };
 }
 
+/** Stage 3 D-06: prove the send succeeded (active guard + succeeded step) so a delivery commit is allowed. */
+async function proveSend(fixtureValue: Awaited<ReturnType<typeof fixture>>, executionKey: string, orderNo: string): Promise<void> {
+  const step = { adminId: fixtureValue.admin.id, accountId: fixtureValue.account.id, orderNo, executionKey, stepKey: 'card:text:0' };
+  assert.equal((await fixtureValue.store.beginDeliverySendStep(step)).status, 'ready');
+  assert.equal(await fixtureValue.store.completeDeliverySendStep({ ...step, externalRef: 'message-1' }), true);
+}
+
 test('coupon reservation is idempotent under concurrent same-key calls and returns delivery metadata', async () => {
   const value = await fixture(2);
   const input = reservationInput(value, 'same-key');
@@ -51,33 +58,42 @@ test('release makes inventory available and the same execution key can reopen a 
   assert.equal((await value.store.getCouponBatch(value.admin.id, value.batch.id))?.items?.filter((item) => item.status === 'reserved').length, 1);
 });
 
-test('commit is idempotent and prevents release after finalization', async () => {
+test('commit is idempotent, consumes the item, and prevents release after finalization', async () => {
   const value = await fixture(1);
   const input = reservationInput(value, 'commit-key');
   const reserved = await value.store.reserveCoupon(input);
+  await proveSend(value, input.executionKey, 'order-commit');
   const committed = await value.store.commitCouponReservation({ adminId: value.admin.id, reservationId: reserved.reservationId, executionKey: input.executionKey });
   const replay = await value.store.commitCouponReservation({ adminId: value.admin.id, reservationId: reserved.reservationId, executionKey: input.executionKey });
   assert.equal(committed.status, 'committed');
   assert.deepEqual(replay, committed);
-  const reusableBatch = await value.store.getCouponBatch(value.admin.id, value.batch.id);
-  assert.equal(reusableBatch?.status, 'active');
-  assert.equal(reusableBatch?.items?.filter((item) => item.status === 'available').length, 1);
-  assert.equal(reusableBatch?.items?.filter((item) => item.status === 'consumed').length, 0);
-  const second = await value.store.reserveCoupon(reservationInput(value, 'commit-key-second'));
-  assert.equal(second.items[0]?.content, committed.items[0]?.content);
+  const consumedBatch = await value.store.getCouponBatch(value.admin.id, value.batch.id);
+  assert.equal(consumedBatch?.status, 'active');
+  // Stage 3 D-06 commit=consume: the sent code is consumed, never reusable.
+  assert.equal(consumedBatch?.items?.filter((item) => item.status === 'available').length, 0);
+  assert.equal(consumedBatch?.items?.filter((item) => item.status === 'consumed').length, 1);
+  assert.equal(consumedBatch?.consumedCount, 1);
+  assert.equal(consumedBatch?.availableCount, 0);
+  const consumedItem = consumedBatch?.items?.[0];
+  assert.ok(consumedItem?.consumedAt);
+  assert.equal(consumedItem?.consumedByReservationId, reserved.reservationId);
+  assert.equal(consumedItem?.consumedByOrderNo, 'order-commit');
+  await assert.rejects(() => value.store.reserveCoupon(reservationInput(value, 'commit-key-second')), /COUPON_DELIVERY_ITEM_UNAVAILABLE/);
   await assert.rejects(() => value.store.releaseCouponReservation({ adminId: value.admin.id, reservationId: reserved.reservationId, executionKey: input.executionKey, reason: 'late_release' }), /COUPON_RESERVATION_FINALIZED/);
 });
 
-test('configured batch data rotates reusable rows by committed delivery count', async () => {
+test('configured batch data rotates rows across deliveries until exhausted (one-time)', async () => {
   const value = await fixture(2, 'data');
   const first = await value.store.reserveCoupon(reservationInput(value, 'data-rotation-1'));
+  await proveSend(value, 'data-rotation-1', 'order-data-1');
   await value.store.commitCouponReservation({ adminId: value.admin.id, reservationId: first.reservationId, executionKey: 'data-rotation-1' });
   const second = await value.store.reserveCoupon(reservationInput(value, 'data-rotation-2'));
+  await proveSend(value, 'data-rotation-2', 'order-data-2');
   assert.equal(first.items[0]?.content, 'coupon-1');
   assert.equal(second.items[0]?.content, 'coupon-2');
   await value.store.commitCouponReservation({ adminId: value.admin.id, reservationId: second.reservationId, executionKey: 'data-rotation-2' });
-  const third = await value.store.reserveCoupon(reservationInput(value, 'data-rotation-3'));
-  assert.equal(third.items[0]?.content, 'coupon-1');
+  // Stage 3 D-06: both rows are consumed now, so the third delivery has nothing left to reserve.
+  await assert.rejects(() => value.store.reserveCoupon(reservationInput(value, 'data-rotation-3')), /COUPON_DELIVERY_ITEM_UNAVAILABLE/);
 });
 
 test('multi-batch reservation takes the requested quantity from every selected batch', async () => {

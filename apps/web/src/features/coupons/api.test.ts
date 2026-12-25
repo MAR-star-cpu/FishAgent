@@ -105,4 +105,36 @@ describe('coupons api adapter', () => {
     expect((await mock.list()).items.map((item) => item.batchId)).toEqual(['1', '2']);
     expect((await mock.list({ status: 'voided' })).items.map((item) => item.batchId)).toEqual([]);
   });
+
+  it('maps consumed items with settlement fields and derives counts (stage 3 D-06)', async () => {
+    const get: CouponsApiTransport['get'] = async <T>() => ({ success: true, data: { ...batchPayload, reusable: false, items: [
+      { id: 'i-1', batchId: '1', maskedLabel: 'AB-••••-01', status: 'available' },
+      { id: 'i-2', batchId: '1', maskedLabel: 'AB-••••-02', status: 'reserved', reservedUntil: '2026-09-20T10:00:00Z' },
+      { id: 'i-3', batchId: '1', maskedLabel: 'AB-••••-03', status: 'consumed', consumedAt: '2026-09-20T09:00:00Z', consumedByOrderNo: 'O-9', consumedByReservationId: 'r-1' },
+    ] } } as T);
+    const api = createCouponsApi({ get, post: vi.fn(), patch: vi.fn(), delete: vi.fn() });
+    const detail = await api.getDetail('1');
+    expect(detail.reusable).toBe(false);
+    expect(detail.availableCount).toBe(1);
+    expect(detail.reservedCount).toBe(1);
+    expect(detail.consumedCount).toBe(1);
+    expect(detail.items?.[2]).toMatchObject({ status: 'consumed', consumedAt: '2026-09-20T09:00:00Z', consumedByOrderNo: 'O-9', consumedByReservationId: 'r-1' });
+  });
+
+  it('passes reusable through create and update (stage 3 D-06)', async () => {
+    const post = vi.fn(async <T>() => ({ success: true, data: { ...batchPayload, batchId: '9', reusable: true } } as T));
+    const patch = vi.fn(async <T>() => ({ success: true, data: { ...batchPayload, batchId: '9', reusable: false } } as T));
+    const api = createCouponsApi({ get: vi.fn() as unknown as CouponsApiTransport['get'], post: post as unknown as CouponsApiTransport['post'], patch: patch as unknown as CouponsApiTransport['patch'], delete: vi.fn() });
+    const created = await api.createBatch({ accountId: 'account-001', label: '通用链接', purpose: 'text', reusable: true });
+    expect(post).toHaveBeenCalledWith('/api/v1/coupons/batches', expect.objectContaining({ reusable: true }), expect.anything());
+    expect(created.reusable).toBe(true);
+    const updated = await api.updateBatch('9', { reusable: false });
+    expect(patch).toHaveBeenCalledWith('/api/v1/coupons/batches/9', expect.objectContaining({ reusable: false }), expect.anything());
+    expect(updated.reusable).toBe(false);
+    const mock = createMockCouponsApi();
+    const mockCreated = await mock.createBatch({ accountId: 'account-001', label: '通用口令', purpose: 'text', reusable: true });
+    expect(mockCreated.reusable).toBe(true);
+    const mockDefault = await mock.createBatch({ accountId: 'account-001', label: '一次性', purpose: 'text' });
+    expect(mockDefault.reusable).toBe(false);
+  });
 });

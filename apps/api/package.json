@@ -72,6 +72,7 @@
     "test:workspace-no-hardcoding": "node --import tsx --test scripts/workspace-no-hardcoding.test.ts",
     "test:model-provider-failover": "node --import tsx --test scripts/model-provider.test.ts scripts/model-provider-routing.test.ts scripts/model-provider-runtime.test.ts scripts/model-provider-probe.test.ts scripts/model-provider-audit.test.ts && npm run build && node scripts/model-provider-failover-smoke.mjs",
     "test:coupon-reservations": "node --import tsx --test scripts/coupon-reservation.test.ts",
+    "test:coupon-backfill": "node --test scripts/coupon-backfill.test.mjs",
     "test:coupon-reservations:postgres": "npm run build && node scripts/coupon-reservation-postgres-smoke.mjs",
     "optimize:seller-style-prompt": "node --import tsx scripts/optimize-seller-style-prompt.ts",
     "test:optimize:seller-style-prompt": "node --import tsx --test scripts/optimize-seller-style-prompt.test.ts scripts/seller-style-prompt-optimizer.test.ts",

@@ -65,6 +65,12 @@
 - 两个文件**都保留，不改名、不删除**：迁移器（`apps/api/scripts/migrate.mjs`）每次全量重放全部 `.sql` 文件（按完整文件名排序、无版本表），两个文件的文件名不同（`077_conversation_trade_role.sql` < `077_message_soft_delete.sql`），都会执行；两个文件的内容都是幂等的（`ADD COLUMN IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`），重放第二遍也不报错。
 - 此后所有新迁移从 **`084`** 开始编号（上游已用到 `083`），不许再用 `078`–`083`。
 
+## 084 卡密核销（阶段 3，D-06）
+
+- `084_coupon_consume.sql`：为 `coupons.coupon_batches` 增加 `reusable boolean NOT NULL DEFAULT false`（只有明确标为可复用的批次，commit 时才把条目放回 `available`；其余批次 commit 即核销）；为 `coupons.coupon_items` 增加 `consumed_by_reservation_id`（引用 `coupons.coupon_reservations`，`ON DELETE SET NULL`）与 `consumed_by_order_no`（核销账本：哪条预留、为哪个订单核销了这条码），以及 `consumed_by_order_no` 的部分索引。
+- SQL 全部幂等（`IF NOT EXISTS`），重放第二遍不报错；`reusable` 列缺失的旧库上，应用代码把缺失值按 `false` 处理，但新建批次的写入依赖该列——先跑迁移再发新版。
+- 回滚：只回退应用到旧版 commit 语义（commit 放回 `available`），保留新增列用于审计，不删除已产生的核销记录。历史已发卡密的回填不走迁移，走 `apps/api/scripts/coupon-backfill-consume.mjs`（dry-run 默认，正式执行需显式 `--execute` 并先由人工看过 dry-run 结果）。
+
 ## 029 coupon batch sequence 迁移纪律
 
 - Apply：先执行 `029_coupon_batch_sequence.sql`，再发布读取 `sequence_id` 的 API；迁移会创建全局 sequence、回填旧批次、校准下一值并建立唯一约束。

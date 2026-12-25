@@ -1,5 +1,5 @@
 export type CouponBatchStatus = 'draft' | 'active' | 'paused' | 'closed' | 'voided';
-export type CouponItemStatus = 'available' | 'reserved';
+export type CouponItemStatus = 'available' | 'reserved' | 'consumed';
 
 export interface CouponApiConfigVM { url: string; method: 'GET' | 'POST'; timeout?: number; headers?: string; params?: string; responseField?: string; }
 export interface CouponMetadataVM {
@@ -26,6 +26,9 @@ export interface CouponItemVM {
   maskedLabel?: string;
   status: CouponItemStatus;
   reservedUntil?: string;
+  consumedAt?: string;
+  consumedByOrderNo?: string;
+  consumedByReservationId?: string;
 }
 
 export interface CouponBindingVM {
@@ -51,6 +54,10 @@ export interface CouponBatchVM {
   createdAt?: string;
   metadata?: CouponMetadataVM;
   contentPreview?: { text?: string; apiUrl?: string; imageUrls?: string[] };
+  reusable?: boolean;
+  availableCount?: number;
+  reservedCount?: number;
+  consumedCount?: number;
 }
 
 export interface CouponMutationVM {
@@ -89,6 +96,7 @@ export interface CreateCouponBatchRequest {
   purpose: CouponBatchVM['purpose'];
   items?: string[];
   metadata?: CouponMetadataVM;
+  reusable?: boolean;
 }
 
 export type UpdateCouponBatchRequest = Partial<Omit<CreateCouponBatchRequest, 'items'>> & { status?: CouponBatchStatus };

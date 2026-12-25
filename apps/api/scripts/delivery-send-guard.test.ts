@@ -45,6 +45,11 @@ test('reservation binding fences stock through expiry and a second order cannot 
   try {
     assert.equal(await store.cleanupExpiredCouponReservations(), 0);
     await assert.rejects(() => store.reserveCoupon({ adminId: admin.id, accountId: account.id, batchIds: [batch.id], quantity: 1, executionKey: `paid_auto_delivery:${account.id}:order-second`, purpose: 'delivery' }), /COUPON|INSUFFICIENT|UNAVAILABLE/);
+    // Stage 3 D-06: commit needs the send proof (active guard + succeeded
+    // step), so complete the send step before committing.
+    const step = { adminId: admin.id, accountId: account.id, orderNo: 'order-first', executionKey: key, stepKey: 'card:text:0' };
+    assert.equal((await store.beginDeliverySendStep(step)).status, 'ready');
+    assert.equal(await store.completeDeliverySendStep({ ...step, externalRef: 'message-1' }), true);
     assert.equal((await store.commitCouponReservation({ adminId: admin.id, reservationId: reservation.reservationId, executionKey: key })).status, 'committed');
   } finally { Date.now = realNow; }
 });
