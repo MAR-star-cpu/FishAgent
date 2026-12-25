@@ -69,6 +69,18 @@ interface CanonicalAccountResponse {
   degradedSource?: string;
   transportStatus?: 'connecting' | 'connected' | 'disconnected' | 'failed';
   transportSeenAt?: string;
+  proxy?: {
+    mode: 'direct' | 'proxy' | 'tailscale_exit_node';
+    protocol?: 'socks5h' | 'http' | 'https';
+    host?: string;
+    port?: number;
+    exitNodeIp?: string;
+    exitNodeName?: string;
+    status: 'direct' | 'active' | 'error';
+    lastExitIp?: string;
+    lastCheckedAt?: string;
+    lastErrorCode?: string;
+  };
 }
 
 interface CanonicalAccountsPayload { items?: CanonicalAccountResponse[]; total?: number; page?: number; pageSize?: number; totalPages?: number; }
@@ -106,6 +118,7 @@ function toAccountVM(account: CanonicalAccountResponse): AccountVM {
     riskSource: account.riskSource,
     riskFirstSeenAt: account.riskFirstSeenAt,
     degradedSource: account.degradedSource,
+    ...(account.proxy ? { proxy: account.proxy } : {}),
   };
 }
 

@@ -146,3 +146,112 @@ export interface OpenAISettingsState {
   error: string | null;
   lastAction?: string;
 }
+
+export type AccountProxyMode = 'direct' | 'proxy' | 'tailscale_exit_node';
+export type AccountProxyProtocol = 'socks5h' | 'http' | 'https';
+
+export interface TailscaleExitNodePeerVM {
+  id: string;
+  hostName: string;
+  dnsName?: string;
+  ip: string;
+  ips: string[];
+  online: boolean;
+  os: string;
+  active: boolean;
+}
+
+export interface TailscaleGatewayStatusVM {
+  gatewayConfigured: boolean;
+  gatewayReachable: boolean;
+  accountId: string;
+  running: boolean;
+  backendState: string;
+  authUrl?: string;
+  selfIp?: string;
+  selfHostName?: string;
+  selectedExitNodeIp?: string;
+  selectedExitNodeName?: string;
+  activeExitNodeOnline?: boolean;
+  hasServerAuthKey: boolean;
+  exitNodes: TailscaleExitNodePeerVM[];
+  errorMessage?: string;
+}
+
+export interface AccountProxyConfigVM {
+  accountId: string;
+  mode: AccountProxyMode;
+  protocol?: AccountProxyProtocol;
+  host?: string;
+  port?: number;
+  username?: string;
+  hasPassword: boolean;
+  passwordFingerprint?: string;
+  exitNodeIp?: string;
+  exitNodeName?: string;
+  failClosed: boolean;
+  configVersion: number;
+  sharedEndpointAccountCount: number;
+  lastCheckStatus?: 'ok' | 'failed';
+  lastExitIp?: string;
+  lastLatencyMs?: number;
+  lastCheckedAt?: string;
+  lastErrorCode?: string;
+  lastErrorMessage?: string;
+  updatedAt?: string;
+}
+
+export interface AccountProxySaveInput {
+  accountId: string;
+  mode: AccountProxyMode;
+  protocol?: AccountProxyProtocol;
+  host?: string;
+  port?: number;
+  username?: string;
+  password?: string;
+  clearPassword?: boolean;
+  exitNodeIp?: string;
+  exitNodeName?: string;
+  failClosed?: boolean;
+  expectedConfigVersion?: number;
+}
+
+export interface AccountProxyTestInput {
+  accountId: string;
+  mode?: AccountProxyMode;
+  protocol?: AccountProxyProtocol;
+  host?: string;
+  port?: number;
+  username?: string;
+  password?: string;
+  clearPassword?: boolean;
+  exitNodeIp?: string;
+  exitNodeName?: string;
+  failClosed?: boolean;
+}
+
+export interface TailscaleConnectInput {
+  accountId: string;
+  authKey?: string;
+  exitNodeIp?: string;
+  exitNodeName?: string;
+}
+
+export interface AccountProxyTestResultVM {
+  ok: boolean;
+  mode: AccountProxyMode;
+  endpoint?: string;
+  exitIp?: string;
+  latencyMs: number;
+  xianyuReachable: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+  checkedAt: string;
+}
+
+export interface AccountProxySettingsState {
+  phase: SettingsLoadPhase;
+  data: AccountProxyConfigVM | null;
+  error: string | null;
+  lastAction?: string;
+}

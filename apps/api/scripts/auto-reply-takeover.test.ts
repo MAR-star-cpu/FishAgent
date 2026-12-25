@@ -224,9 +224,10 @@ test('active takeover does not skip a message arriving after an AI send when del
 test('takeover context follows conversation event order when buyer timestamps are out of order', { concurrency: false }, async () => {
   const { runtime, adminId, conversation } = await bootRuntime('takeover-event-order', 0);
   try {
-    await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'outbound', senderRole: 'agent', bodyType: 'text', bodyText: '之前的自动回复', source: 'ai', createdAt: '2026-09-26T00:00:10.000Z' });
-    const first = await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'inbound', senderRole: 'buyer', bodyType: 'text', bodyText: '时间戳偏早的第一个问题', source: 'system', externalMessageRef: 'takeover-event-order-1.PNM', createdAt: '2026-09-26T00:00:05.000Z' });
-    await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'inbound', senderRole: 'buyer', bodyType: 'text', bodyText: '时间戳偏早的第二个问题', source: 'system', externalMessageRef: 'takeover-event-order-2.PNM', createdAt: '2026-09-26T00:00:06.000Z' });
+    const baseMs = Date.now() - 20_000;
+    await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'outbound', senderRole: 'agent', bodyType: 'text', bodyText: '之前的自动回复', source: 'ai', createdAt: new Date(baseMs + 10_000).toISOString() });
+    const first = await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'inbound', senderRole: 'buyer', bodyType: 'text', bodyText: '时间戳偏早的第一个问题', source: 'system', externalMessageRef: 'takeover-event-order-1.PNM', createdAt: new Date(baseMs + 5_000).toISOString() });
+    await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'inbound', senderRole: 'buyer', bodyType: 'text', bodyText: '时间戳偏早的第二个问题', source: 'system', externalMessageRef: 'takeover-event-order-2.PNM', createdAt: new Date(baseMs + 6_000).toISOString() });
     let seenPending: string[] = [];
     const service = new AutoReplyService(runtime.store, runtime.messages, async () => 'takeover-event-order-audit', {
       sendMode: 'simulate',

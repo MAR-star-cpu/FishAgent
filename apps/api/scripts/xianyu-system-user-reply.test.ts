@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, renameSync, rmSync } from 'node:fs';
+import { once } from 'node:events';
+import WebSocket, { WebSocketServer } from 'ws';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AutoReplyService, type AutoReplyGenerator } from '../src/auto-reply.js';
 import { ReliableExternalAutoReplySender } from '../src/auto-reply-outbox.js';
 import { MessageService } from '../src/messages.js';
 import { MemoryStore } from '../src/store-memory.js';
-import { parsePushPayloadDetailed } from '../src/xianyu-im.js';
+import { XianyuImClient, parsePushPayloadDetailed } from '../src/xianyu-im.js';
 import { XianyuImService } from '../src/xianyu-im-service.js';
 
 function config() {
@@ -184,3 +186,62 @@ test('unavailable configuration rejects an AI send without marking the platform 
     assert.deepEqual(await f.store.listAccountVerificationRisks(f.admin.id, f.account.id), []);
   } finally { c.close(); }
 });
+
+for (const phase of ['service', 'wire', 'reconnect'] as const) {
+  test(`system pool atomic replacement during ${phase} admission fences the actual WebSocket write`, async () => {
+    const c = config();
+    const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    let client: XianyuImClient | undefined;
+    try {
+      await once(server, 'listening');
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      let wireAttempts = 0;
+      let accepted = 0;
+      server.on('connection', socket => socket.on('message', raw => {
+        const frame = JSON.parse(String(raw));
+        if (!frame.headers?.mid) return;
+        const sending = frame.lwp === '/r/MessageSend/sendByReceiverScope';
+        if (sending) wireAttempts++;
+        const rejectFirst = sending && phase === 'reconnect' && wireAttempts === 1;
+        if (sending && !rejectFirst) accepted++;
+        socket.send(JSON.stringify({ code: rejectFirst ? 401 : 200, headers: { mid: frame.headers.mid }, body: { messageId: `wire-${wireAttempts}.PNM` } }));
+      }));
+      const f = await fixture('2400');
+      await f.store.updateAccount(f.admin.id, f.account.id, { status: 'connected' });
+      const credential = { cookieHeader: 'unb=9000', accessToken: 'test-token', deviceId: 'test-device' };
+      client = new XianyuImClient({ accountId: f.account.id, credential, heartbeatIntervalMs: 60_000,
+        webSocketFactory: () => new WebSocket(`ws://127.0.0.1:${address.port}`),
+        refreshCredential: async () => credential,
+      });
+      const service = new XianyuImService(f.store, {} as never, f.messages);
+      const mutable = service as unknown as { ensureClient: () => Promise<XianyuImClient>; autoReplySendGate: () => Promise<void> };
+      mutable.ensureClient = async () => { await client!.connect(); return client!; };
+      let gates = 0;
+      const targetGate = phase === 'service' ? 1 : phase === 'wire' ? 2 : 3;
+      mutable.autoReplySendGate = async () => {
+        if (++gates !== targetGate) return;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        const replacement = `${c.path}.next`;
+        writeFileSync(replacement, JSON.stringify({ version: 1, userIds: ['1400', '2400'] }));
+        renameSync(replacement, c.path);
+      };
+      await assert.rejects(service.sendAutoReplyText(f.admin.id, f.account.id, f.conversation.id, 'AI', 'hot-replace', 'hot-replace'), { code: 'XIANYU_SYSTEM_USER_IGNORED' });
+      assert.equal(gates, targetGate);
+      assert.equal(accepted, 0);
+      assert.equal(wireAttempts, phase === 'reconnect' ? 1 : 0);
+      assert.equal((await f.store.getAccount(f.admin.id, f.account.id))?.status, 'connected');
+      assert.deepEqual(await f.store.listAccountVerificationRisks(f.admin.id, f.account.id), []);
+      await service.sendText(f.admin.id, f.account.id, f.conversation.id, 'manual', 'manual', 'manual');
+      assert.equal(accepted, 1, 'manual chat remains available for pooled users');
+      c.put(['1400']);
+      await service.sendAutoReplyText(f.admin.id, f.account.id, f.conversation.id, 'AI after removal', 'removed', 'removed');
+      assert.equal(accepted, 2, 'an ordinary buyer remains eligible after removal');
+    } finally {
+      await client?.disconnect();
+      for (const socket of server.clients) socket.terminate();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      c.close();
+    }
+  });
+}

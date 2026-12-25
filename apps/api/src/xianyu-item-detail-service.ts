@@ -26,6 +26,7 @@ export class XianyuItemDetailService {
     private readonly xianyu: XianyuMtopClient,
     private readonly objectStorage: ObjectStorage,
     private readonly audit: (input: { actorId: string; action: string; targetRef?: string; requestId: string; traceId: string; payload: unknown; accountId?: string }) => Promise<string>,
+    private readonly resolveFetch?: (adminId: string, accountId: string) => Promise<typeof fetch>,
   ) {}
 
   async get(input: { adminId: string; productId: string; refresh?: boolean; categoryId?: string; referer?: string; spmPre?: string; logId?: string; requestId: string; traceId: string }): Promise<XianyuItemDetailView> {
@@ -49,7 +50,7 @@ export class XianyuItemDetailService {
     }
     const summary = response.summary;
     const imageUrls = uniqueStrings(summary.imageUrls ?? []);
-    const assetResult = await this.persistImages(product.id, itemId, imageUrls);
+    const assetResult = await this.persistImages(input.adminId, product.accountId, product.id, itemId, imageUrls);
     const syncedAt = new Date().toISOString();
     const persisted = await this.store.persistXianyuItemDetail({
       adminId: input.adminId,
@@ -82,7 +83,8 @@ export class XianyuItemDetailService {
     let object = await this.objectStorage.getObject(asset.storageKey);
     if (!object && asset.sourceUrl) {
       try {
-        const downloaded = await downloadImage(asset.sourceUrl);
+        const fetchImpl = this.resolveFetch && product ? await this.resolveFetch(input.adminId, product.accountId) : fetch;
+        const downloaded = await downloadImage(asset.sourceUrl, fetchImpl);
         await this.objectStorage.putObject({ key: asset.storageKey, body: downloaded.body, contentType: downloaded.contentType });
         object = { key: asset.storageKey, body: downloaded.body, contentType: downloaded.contentType, etag: downloaded.checksum };
       } catch {
@@ -92,13 +94,14 @@ export class XianyuItemDetailService {
     return object ? { asset, object } : undefined;
   }
 
-  private async persistImages(productId: string, itemId: string, imageUrls: string[]): Promise<{ assets: Array<{ storageKey: string; mimeType: string; checksum?: string; sourceUrl: string; metadata?: Record<string, unknown>; status: 'active' | 'failed' }>; errors: Array<{ sourceUrl: string; message: string }> }> {
+  private async persistImages(adminId: string, accountId: string, productId: string, itemId: string, imageUrls: string[]): Promise<{ assets: Array<{ storageKey: string; mimeType: string; checksum?: string; sourceUrl: string; metadata?: Record<string, unknown>; status: 'active' | 'failed' }>; errors: Array<{ sourceUrl: string; message: string }> }> {
     const assets: Array<{ storageKey: string; mimeType: string; checksum?: string; sourceUrl: string; metadata?: Record<string, unknown>; status: 'active' | 'failed' }> = [];
     const errors: Array<{ sourceUrl: string; message: string }> = [];
     for (const [index, sourceUrl] of imageUrls.slice(0, 30).entries()) {
       const baseKey = `products/${productId}/xianyu/${itemId}/images/${sha256(sourceUrl).slice(0, 32)}`;
       try {
-        const downloaded = await downloadImage(sourceUrl);
+        const fetchImpl = this.resolveFetch ? await this.resolveFetch(adminId, accountId) : fetch;
+        const downloaded = await downloadImage(sourceUrl, fetchImpl);
         const extension = extensionForMime(downloaded.contentType);
         const key = `${baseKey}${extension}`;
         const uploaded = await this.objectStorage.putObject({ key, body: downloaded.body, contentType: downloaded.contentType });
@@ -141,11 +144,11 @@ function detailView(product: ProductRecord, detail: StoredDetail, cached: boolea
   return { ...detail.summary, product: detailProduct, itemId: detail.summary.itemId ?? product.externalProductRef ?? '', summary: detail.summary, rawResponse: detail.rawResponse, imageUrls: detail.imageUrls, images, assets, syncedAt: detail.syncedAt, cached, assetUploadErrors };
 }
 
-async function downloadImage(sourceUrl: string): Promise<{ body: Buffer; contentType: string; checksum: string }> {
+async function downloadImage(sourceUrl: string, fetchImpl: typeof fetch = fetch): Promise<{ body: Buffer; contentType: string; checksum: string }> {
   const parsed = new URL(sourceUrl);
   if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('IMAGE_URL_PROTOCOL_UNSUPPORTED');
   assertSafeRemoteImageHost(parsed.hostname);
-  const response = await fetch(parsed, { signal: AbortSignal.timeout(20_000), headers: { accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' } });
+  const response = await fetchImpl(parsed, { signal: AbortSignal.timeout(20_000), headers: { accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' } });
   if (!response.ok) throw new Error(`IMAGE_DOWNLOAD_FAILED:${response.status}`);
   const contentType = (response.headers.get('content-type') ?? '').split(';', 1)[0]?.trim().toLowerCase() || guessMime(sourceUrl);
   if (!contentType.startsWith('image/')) throw new Error('IMAGE_CONTENT_TYPE_INVALID');

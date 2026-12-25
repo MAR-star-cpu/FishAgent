@@ -214,6 +214,8 @@ export class PasswordLoginService {
     try {
       await this.store.updateLoginSession(entry.adminId, undefined, id, { status: 'waiting' });
       const result = await this.transport.run({ ...input, profileKey: entry.profileKey,
+        adminId: entry.adminId,
+        accountId: entry.targetAccountId,
         initialCookieSnapshot:entry.targetAccountId?cookieSnapshotFromMetadata((await this.store.getCredential(entry.adminId,entry.targetAccountId))?.metadata):undefined,
         imDeviceId:entry.targetAccountId?(await this.store.getCredential(entry.adminId,entry.targetAccountId))?.deviceId:undefined,
         onHttpVerification:url=>this.waitForHttpVerification(entry,url),

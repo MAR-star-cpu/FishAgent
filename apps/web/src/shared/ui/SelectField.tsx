@@ -75,6 +75,7 @@ export function SelectField({
   const reactId = useId().replace(/:/g, '');
   const menuId = `ui-select-menu-${reactId}`;
   const labelId = `ui-select-label-${reactId}`;
+  const triggerId = `ui-select-trigger-${reactId}`;
   const rootRef = useRef<HTMLSpanElement>(null);
   const selectRef = useRef<HTMLSelectElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -142,6 +143,7 @@ export function SelectField({
   };
 
   const handleNativeClick = (event: MouseEvent<HTMLSelectElement>) => {
+    event.preventDefault();
     externalOnClick?.(event);
     if (!disabled) {
       setHighlightedIndex(firstEnabledIndex(menuOptions, previewSelectedValue ?? selectedValue));
@@ -220,12 +222,14 @@ export function SelectField({
         onChange={handleNativeChange}
         onFocus={handleNativeFocus}
         onBlur={handleNativeBlur}
+        onMouseDown={(event) => event.preventDefault()}
         onClick={handleNativeClick}
       >
         {options.map((option) => <option key={option.value} value={option.value} disabled={option.disabled}>{option.label}</option>)}
       </select>
       <button
         ref={triggerRef}
+        id={triggerId}
         data-validation-trigger="true"
         type="button"
         className="ui-select-trigger"
@@ -255,7 +259,15 @@ export function SelectField({
         <span className="ui-select-value">{selectedOption?.label ?? ''}</span>
         <svg className="ui-select-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
       </button>
-      {menuIsOpen && menuOptions.length > 0 && <div id={menuId} className="ui-select-menu" role="listbox" aria-label={`${String(ariaLabel ?? label ?? '下拉选项')}展开菜单`} data-preview-only={previewIsOpen ? 'true' : undefined}>
+      {menuIsOpen && menuOptions.length > 0 && <div
+        id={menuId}
+        className="ui-select-menu"
+        role="listbox"
+        aria-label={`${String(ariaLabel ?? label ?? '下拉选项')}展开菜单`}
+        data-preview-only={previewIsOpen ? 'true' : undefined}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={(event) => event.preventDefault()}
+      >
         {menuOptions.map((option, index) => {
           const selected = option.value === (previewSelectedValue ?? selectedValue);
           const highlighted = index === highlightedIndex;
@@ -286,7 +298,7 @@ export function SelectField({
   const message = validation.error ? <span className="ui-field-error" id={validation.errorId}>{validation.error}</span> : hint ? <span className="ui-field-hint">{hint}</span> : validation.inForm && required ? <span className="ui-field-message-placeholder" aria-hidden="true">&nbsp;</span> : null;
   if (label === undefined) return fieldClassName ? <span className={`ui-field ${fieldClassName}`}>{field}{message}</span> : <>{field}{message}</>;
 
-  return <label className={`ui-field ${className} ${fieldClassName}`.trim()}>
+  return <label htmlFor={triggerId} className={`ui-field ${className} ${fieldClassName}`.trim()}>
     <span id={labelId} className="ui-field-label">{label}{required && <span className="ui-field-required" aria-hidden="true">*</span>}</span>
     {field}
     {message}

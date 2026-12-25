@@ -94,8 +94,10 @@ export class XianyuImOwnerServer {
       if (this.nonces.size >= 20_000) throw new ServiceError(503, 'IM_OWNER_BUSY', 'IM owner is busy');
       this.nonces.set(nonce, Date.now() + AUTH_WINDOW_MS * 2);
       const input = JSON.parse(body) as { method: Method; args: unknown[] };
+      const maxArgs = input.method === 'sendAutoReplyText' ? 7 : 6;
       if (!METHODS.includes(input.method) || !Array.isArray(input.args) || input.args.length < 2
-        || input.args.length > 6 || input.args.slice(0, 2).some(value => typeof value !== 'string' || !value || value.length > 128)) {
+        || input.args.length > maxArgs || input.args.slice(0, 2).some(value => typeof value !== 'string' || !value || value.length > 128)
+        || (input.method === 'sendAutoReplyText' && input.args.length === 7 && input.args[6] != null && (typeof input.args[6] !== 'string' || input.args[6].length > 128))) {
         throw new ServiceError(400, 'IM_OWNER_REQUEST_INVALID', 'Invalid IM operation');
       }
       // JSON arrays encode omitted optional parameters as null. Restore their

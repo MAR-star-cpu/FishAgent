@@ -1,9 +1,14 @@
 FROM node:24-bookworm-slim AS build
 WORKDIR /app
-COPY package*.json ./
-RUN npm install
-COPY tsconfig.json ./
-COPY src ./src
+# Both stages use the repository lockfile, including the validated Patchright API.
+COPY package.json package-lock.json ./
+COPY apps/api/package.json ./apps/api/package.json
+COPY apps/web/package.json ./apps/web/package.json
+# Skip the root developer lifecycle hook; containers do not manage host dev jobs.
+RUN npm ci --workspace apps/api --include-workspace-root=false --ignore-scripts
+WORKDIR /app/apps/api
+COPY apps/api/tsconfig.json ./
+COPY apps/api/src ./src
 RUN npm run build
 
 FROM node:24-bookworm-slim
@@ -22,22 +27,25 @@ RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debia
     && apt-get update \
     && apt-get install -y --no-install-recommends unzip xvfb xauth \
     && rm -rf /var/lib/apt/lists/*
-COPY package*.json ./
-RUN npm install --omit=dev
-COPY --from=build /app/dist ./dist
-COPY config ./config
-COPY THIRD_PARTY_NOTICES.md ./THIRD_PARTY_NOTICES.md
-COPY licenses ./licenses
-COPY docker-entrypoint.sh ./docker-entrypoint.sh
+COPY package.json package-lock.json ./
+COPY apps/api/package.json ./apps/api/package.json
+COPY apps/web/package.json ./apps/web/package.json
+RUN npm ci --workspace apps/api --include-workspace-root=false --ignore-scripts --omit=dev
+WORKDIR /app/apps/api
+COPY --from=build /app/apps/api/dist ./dist
+COPY apps/api/config ./config
+COPY apps/api/THIRD_PARTY_NOTICES.md ./THIRD_PARTY_NOTICES.md
+COPY apps/api/licenses ./licenses
+COPY apps/api/docker-entrypoint.sh ./docker-entrypoint.sh
 RUN sed -i 's/\r$//' ./docker-entrypoint.sh && chmod 755 ./docker-entrypoint.sh
 # Keep the idempotent migration runner and SQL files in the runtime image so
 # production deploys can migrate the existing PostgreSQL volume before the
 # API/Worker processes start serving new code.
-COPY scripts/migrate.mjs ./scripts/migrate.mjs
-COPY scripts/check-system-users.mjs ./scripts/check-system-users.mjs
-COPY scripts/verify-delivery-cutover.mjs ./scripts/verify-delivery-cutover.mjs
-COPY scripts/purge-deleted-account.mjs ./scripts/purge-deleted-account.mjs
-COPY scripts/cleanup-retained-records.mjs ./scripts/cleanup-retained-records.mjs
-COPY migrations ./migrations
+COPY apps/api/scripts/migrate.mjs ./scripts/migrate.mjs
+COPY apps/api/scripts/check-system-users.mjs ./scripts/check-system-users.mjs
+COPY apps/api/scripts/verify-delivery-cutover.mjs ./scripts/verify-delivery-cutover.mjs
+COPY apps/api/scripts/purge-deleted-account.mjs ./scripts/purge-deleted-account.mjs
+COPY apps/api/scripts/cleanup-retained-records.mjs ./scripts/cleanup-retained-records.mjs
+COPY apps/api/migrations ./migrations
 ENTRYPOINT ["./docker-entrypoint.sh"]
 CMD ["node", "dist/index.js"]

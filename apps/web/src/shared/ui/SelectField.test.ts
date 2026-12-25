@@ -30,6 +30,9 @@ describe('SelectField', () => {
     expect(html).toContain('aria-required="true"');
     expect(html).toContain('value="text"');
     expect(html).toContain('value="image"');
+    const triggerIdMatch = html.match(/id="(ui-select-trigger-[^"]+)"[^>]*class="ui-select-trigger"/);
+    expect(triggerIdMatch?.[1]).toBeTruthy();
+    expect(html).toContain(`<label for="${triggerIdMatch?.[1]}" class="ui-field">`);
   });
 
   it('renders option disabled state and preserves field hint content', () => {

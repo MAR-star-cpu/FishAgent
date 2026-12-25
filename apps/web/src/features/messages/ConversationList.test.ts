@@ -1,9 +1,28 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { ConversationListState, conversationDisplayName, conversationInitial } from './components/ConversationList';
+import { ConversationList, ConversationListState, conversationDisplayName, conversationInitial, conversationPeerRoleBadge } from './components/ConversationList';
 
 describe('conversation identity fallbacks', () => {
+  it('distinguishes peer role badges and fallback labels for seller, buyer, and unknown conversations', () => {
+    expect(conversationPeerRoleBadge('seller')).toEqual({ label: '买家', className: 'seller' });
+    expect(conversationPeerRoleBadge('buyer')).toEqual({ label: '卖家', className: 'buyer' });
+    expect(conversationPeerRoleBadge('unknown')).toEqual({ label: '待确认', className: 'unknown' });
+    expect(conversationDisplayName({ buyerDisplayName: undefined, buyerRef: '', tradeRole: 'buyer' })).toBe('未知卖家');
+    expect(conversationDisplayName({ buyerDisplayName: undefined, buyerRef: '', tradeRole: 'unknown' })).toBe('未知对方');
+
+    const html = renderToStaticMarkup(createElement(ConversationList, {
+      conversations: [
+        { conversationId: 'c-buy', accountId: 'a1', buyerRef: '2000020002', buyerDisplayName: '店铺卖家', tradeRole: 'buyer', unreadCount: 0, handlingMode: 'ai', version: 1, createdAt: '2026-12-09T00:00:00Z', updatedAt: '2026-12-09T00:00:00Z' },
+        { conversationId: 'c-unk', accountId: 'a1', buyerRef: '3000030003', buyerDisplayName: '未知商品用户', tradeRole: 'unknown', unreadCount: 0, handlingMode: 'ai', version: 1, createdAt: '2026-12-09T00:00:00Z', updatedAt: '2026-12-09T00:00:00Z' },
+      ],
+      onSelect: () => undefined,
+    }));
+    expect(html).toContain('messages-role-badge buyer');
+    expect(html).toContain('>卖家<');
+    expect(html).toContain('messages-role-badge unknown');
+    expect(html).toContain('>待确认<');
+  });
   it('trims a loaded nickname before rendering it', () => {
     expect(conversationDisplayName({ buyerDisplayName: '  买家昵称  ', buyerRef: 'buyer-1' })).toBe('买家昵称');
   });

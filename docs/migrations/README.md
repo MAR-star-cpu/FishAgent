@@ -39,3 +39,19 @@
 - Apply：`npm run db:migrate`。迁移是幂等 DDL；发布时先应用迁移再启动允许多次确认的 API。
 - Verify：`node apps/api/scripts/workspace-confirmation-postgres-smoke.mjs` 在隔离 PostgreSQL 完整迁移后，验证同一 Run/Step 第一张卡确认、第二张卡创建和最新卡回读。
 - Rollback：先停用新的多次确认写入并回退应用。已有一个 Run 多张历史卡时不可直接重建旧唯一约束；保留 049 的扩展 schema，待备份和历史数据兼容方案审定后再做 DDL 回退。
+
+## 080_product_auto_reply_enabled.sql
+
+- 归属：商品自动回复开关。前置为 `003_catalog.sql` 与既有 `products.products`。
+- 内容：为 `products.products` 增加 `auto_reply_enabled boolean not null default true`。已有商品保持开启；闲鱼同步不覆盖该列。
+- Apply：`npm run db:migrate`。脚本使用 `ADD COLUMN IF NOT EXISTS`，可重复执行。发布时先迁移再启动读取该列的 API。
+- Verify：商品开关的内存仓储回归覆盖关闭后同步仍保持关闭；PostgreSQL 在目标库执行迁移后，关闭开关并复读 `auto_reply_enabled=false`。
+- Rollback：应用先回退到不读写该列的版本。保留该列不影响旧版读写；不要在有商品数据的库上直接 `DROP COLUMN`。
+
+## 081_product_auto_reply_enabled_at.sql
+
+- 归属：商品自动回复开关的开启时刻。前置为 `080_product_auto_reply_enabled.sql`。
+- 内容：为 `products.products` 增加可空的 `auto_reply_enabled_at timestamptz`。已有商品不回填时刻。商品开关从关到开时由服务端写入；关闭时清空。闲鱼同步不覆盖该列。
+- Apply：`npm run db:migrate`。脚本使用 `ADD COLUMN IF NOT EXISTS`，可重复执行。发布时先迁移再启动读写该列的 API。
+- Verify：内存仓储回归覆盖关闭后清空时刻、再次开启时忽略客户端时刻，以及同步后时刻不变。
+- Rollback：应用先回退到不读写该列的版本。保留该列不影响旧版读写；不要在有商品数据的库上直接 `DROP COLUMN`。

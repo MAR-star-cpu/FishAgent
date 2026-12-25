@@ -174,6 +174,10 @@ describe('CouponBatchTable', () => {
     }));
 
     expect(html).toContain('role="switch"');
+    expect(html).toContain('>启用状态</span>');
+    expect(html).toContain('ui-switch');
+    expect(html).not.toContain('<em>启用</em>');
+    expect(html).not.toContain('<em>未启用</em>');
     expect(html).toContain('aria-label="一张很长的卡券名称已启用"');
     expect(html).toContain('aria-label="资料包未启用"');
     expect(html).toContain('class="coupons-preview-cell coupons-preview-images"');

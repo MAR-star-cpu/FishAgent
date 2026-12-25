@@ -29,7 +29,7 @@ test('API image installs Xvfb and Xauthority support', () => {
 });
 
 test('API image exports the runtime Chrome version before Node starts', async () => {
-  assert.match(dockerfile, /COPY docker-entrypoint\.sh \.\/docker-entrypoint\.sh/);
+  assert.match(dockerfile, /COPY apps\/api\/docker-entrypoint\.sh \.\/docker-entrypoint\.sh/);
   assert.match(dockerfile, /ENTRYPOINT \["\.\/docker-entrypoint\.sh"\]/);
   assert.match(await readFile(path.join(root, 'apps/api/docker-entrypoint.sh'), 'utf8'), /google-chrome --version/);
 });

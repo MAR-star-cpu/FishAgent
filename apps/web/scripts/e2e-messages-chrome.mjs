@@ -117,13 +117,13 @@ async function captureViewport(cdp, width, height, filename) {
 }
 
 async function disconnectBrowserRealtime(cdp) {
-  const result = await evaluate(cdp, '(() => { window.__xianyuBlockReconnect = true; const socket = window.__xianyuTestSockets?.find((candidate) => candidate.readyState === WebSocket.OPEN && String(candidate.__xianyuUrl ?? "").includes("/api/v1/conversations/") && String(candidate.__xianyuUrl ?? "").includes("/events")); if (!socket) return false; socket.close(); return true; })()');
+  const result = await evaluate(cdp, '(() => { window.__xianyuBlockReconnect = true; window.__xianyuTimelineOffline = new Promise((resolve) => { window.__xianyuResumeTimeline = resolve; }); const socket = window.__xianyuTestSockets?.find((candidate) => candidate.readyState === WebSocket.OPEN && String(candidate.__xianyuUrl ?? "").includes("/api/v1/conversations/") && String(candidate.__xianyuUrl ?? "").includes("/events")); if (!socket) return false; socket.close(); return true; })()');
   assert.equal(result, true, 'an open browser realtime socket must exist before disconnect injection');
   return 'CDP WebSocket close injection';
 }
 
 async function releaseBrowserRealtime(cdp) {
-  const result = await evaluate(cdp, '(() => { window.__xianyuBlockReconnect = false; const sockets = window.__xianyuTestSockets ?? []; const blocked = sockets.filter((candidate) => candidate.__xianyuFake && candidate.readyState === 0 && String(candidate.__xianyuUrl ?? "").includes("/api/v1/conversations/") && String(candidate.__xianyuUrl ?? "").includes("/events")); blocked.forEach((candidate) => candidate.close()); return blocked.length; })()');
+  const result = await evaluate(cdp, '(() => { window.__xianyuBlockReconnect = false; window.__xianyuResumeTimeline?.(); window.__xianyuTimelineOffline = null; const sockets = window.__xianyuTestSockets ?? []; const blocked = sockets.filter((candidate) => candidate.__xianyuFake && candidate.readyState === 0 && String(candidate.__xianyuUrl ?? "").includes("/api/v1/conversations/") && String(candidate.__xianyuUrl ?? "").includes("/events")); blocked.forEach((candidate) => candidate.close()); return blocked.length; })()');
   assert.ok(Number(result) > 0, 'a blocked reconnect socket must exist before release');
 }
 
@@ -256,7 +256,7 @@ async function run() {
           window.__xianyuBlockTimelineFetchOnce = false;
           await new Promise((resolve) => { window.__xianyuReleaseTimelineFetch = resolve; });
         }
-        return NativeFetch(...args);
+        if (url.includes("/api/v1/conversations/") && url.includes("/messages?") && window.__xianyuTimelineOffline) await window.__xianyuTimelineOffline; return NativeFetch(...args);
       };
     })();`,
   });
@@ -382,8 +382,8 @@ async function run() {
   });
   await waitFor(async () => await evaluate(cdp, 'Boolean(document.querySelector(".messages-read-state.read"))'), 'platform 40103 read receipt');
   assert.equal(await evaluate(cdp, 'getComputedStyle(document.querySelector(".messages-read-state.read")).fontSize'), '12px', 'read state must stay legible after the platform receipt');
-  const outboundAlignment = await evaluate(cdp, '(() => { const row = document.querySelector(".messages-bubble-row.outbound"); const stack = row?.querySelector(".messages-message-stack"); if (!row || !stack) return null; const rowStyle = getComputedStyle(row); const stackStyle = getComputedStyle(stack); return { flexDirection: rowStyle.flexDirection, justifyContent: rowStyle.justifyContent, textAlign: stackStyle.textAlign }; })()');
-  assert.deepEqual(outboundAlignment, { flexDirection: 'row-reverse', justifyContent: 'flex-start', textAlign: 'left' }, 'seller messages stay right-positioned while bubble text aligns left');
+  const outboundAlignment = await evaluate(cdp, '(() => { const row = document.querySelector(".messages-bubble-row.outbound"); const stack = row?.querySelector(".messages-message-stack"); if (!row || !stack) return null; const rowStyle = getComputedStyle(row); const stackStyle = getComputedStyle(stack); const r = row.getBoundingClientRect(); const s = stack.getBoundingClientRect(); return { flexDirection: rowStyle.flexDirection, rightAligned: Math.abs(r.right - s.right) < Math.abs(r.left - s.left), textAlign: stackStyle.textAlign }; })()');
+  assert.deepEqual(outboundAlignment, { flexDirection: 'row-reverse', rightAligned: true, textAlign: 'left' }, 'seller messages stay right-positioned while bubble text aligns left');
 
   assert.equal(await evaluate(cdp, 'document.querySelector("textarea[aria-label=\\"消息内容\\"]")?.getAttribute("placeholder")'), '输入回复，Enter 发送，Shift + Enter 换行，Ctrl + V 粘贴图片。');
   assert.equal(await evaluate(cdp, 'Boolean(document.querySelector(".messages-send-button")?.disabled)'), true, 'send button disabled for empty draft');
@@ -452,6 +452,8 @@ async function run() {
   await waitFor(async () => await evaluate(cdp, 'document.querySelectorAll(".messages-inline-attachment").length === 1'), 'deduplicated pasted image preview');
   await evaluate(cdp, 'document.querySelector(".messages-attachment-remove")?.click()');
   await waitFor(async () => await evaluate(cdp, 'Boolean(document.querySelector(".messages-inline-attachment")) === false'), 'remove pasted image preview');
+  await captureViewport(cdp, 1440, 900, 'messages-desktop-1440x900.png');
+  await captureViewport(cdp, 390, 844, 'messages-mobile-review-390x844.png');
   await captureViewport(cdp, 1896, 900, 'messages-desktop-1896x900.png');
 
   const offlineMethod = await disconnectBrowserRealtime(cdp);

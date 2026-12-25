@@ -42,6 +42,8 @@ export interface ProductVM {
   /** Position returned by the Xianyu seller page; lower ranks appear first. */
   xianyuListRank?: number;
   sourcePayloadDigest?: string;
+  /** False turns auto-reply off for this product. Omitted means on. */
+  autoReplyEnabled?: boolean;
   createdAt: string;
   updatedAt: string;
   couponBatches?: ProductCouponVM[];
@@ -80,6 +82,7 @@ export interface ProductDraftPatch {
   priceMinor?: number;
   knowledgeBase?: string | null;
   publishMeta?: ProductPublishMeta;
+  autoReplyEnabled?: boolean;
 }
 
 export interface ProductPublishImageMeta {

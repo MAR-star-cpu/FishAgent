@@ -21,6 +21,37 @@ const terminalStatuses = new Set<WorkspaceRunStatus>(['succeeded', 'partially_su
 const COMPOSER_MIN_HEIGHT = 48;
 const COMPOSER_MAX_HEIGHT = 120;
 
+const WORKSPACE_QUICK_TEMPLATES = [
+  {
+    id: 'full-diagnosis',
+    tag: '经营分析',
+    title: '全域运营诊断',
+    description: '汇总近 7 天销售、履约、商品自动化与客服健康度，按 P0/P1/P2 输出异常与行动建议',
+    prompt: '请对当前账号执行近 7 天全域运营诊断，分析销售趋势、履约异常、商品自动化与知识库缺口、卡券库存风险和客服自动回复表现，按优先级给出可执行优化方案。',
+  },
+  {
+    id: 'order-fulfillment',
+    tag: '履约排查',
+    title: '异常订单与发货排查',
+    description: '筛查待发货、发货失败与售后退款订单，定位失败原因并准备受控处理方案',
+    prompt: '请分析近 7 天订单与履约情况，重点排查待发货、发货失败及售后退款订单，列出异常订单号与原因，并给出下一步处理建议。',
+  },
+  {
+    id: 'product-coupon-audit',
+    tag: '商品与卡券',
+    title: '自动化与库存体检',
+    description: '检查热销商品自动发货覆盖率、知识库缺失及耗尽/低库存卡券批次',
+    prompt: '请体检当前账号的商品与卡券配置：找出热销但未开启自动发货或缺少知识库的商品，以及已耗尽或低库存的卡券批次。',
+  },
+  {
+    id: 'customer-service',
+    tag: '客服质量',
+    title: '自动回复与转人工分析',
+    description: '分析近 24 小时自动回复完成率、失败错误码分布与未读买家会话',
+    prompt: '请分析当前账号近 24 小时客服自动回复完成率、P95 耗时、失败原因分布与未读买家会话情况，给出配置优化建议。',
+  },
+] as const;
+
 export function getComposerTextareaMetrics(scrollHeight: number, minHeight = COMPOSER_MIN_HEIGHT, maxHeight = COMPOSER_MAX_HEIGHT) {
   const safeScrollHeight = Number.isFinite(scrollHeight) ? Math.max(0, scrollHeight) : 0;
   const safeMaxHeight = Math.max(minHeight, maxHeight);
@@ -65,6 +96,7 @@ export function WorkspacePage({ api }: WorkspacePageProps) {
   const [deleteTarget, setDeleteTarget] = useState<WorkspaceSessionVM | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<WorkspaceAttachment[]>([]);
   const [attachmentPreviewUrl, setAttachmentPreviewUrl] = useState<string | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
   const instructionRef = useRef<HTMLTextAreaElement>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const pendingAttachmentsRef = useRef<WorkspaceAttachment[]>([]);
@@ -105,8 +137,11 @@ export function WorkspacePage({ api }: WorkspacePageProps) {
   const historyMessages = state.messages.filter((message) => !currentRun || message.runId !== currentRun.runId);
   const messages = isDraftMode ? [] : currentRun ? [...historyMessages, ...currentRunMessages] : state.messages;
   const showConfirmation = !isDraftMode && Boolean(currentRun?.status === 'waiting_confirmation' && state.confirmation);
-  const showOutbox = !isDraftMode && Boolean(currentRun && state.outbox.length > 0);
-  const taskRunning = Boolean(currentRun && isWorkspaceRunActive(currentRun.status));
+  const latestOutbox = state.outbox[state.outbox.length - 1];
+  const showOutbox = !isDraftMode && Boolean(currentRun && latestOutbox && (latestOutbox.status !== 'succeeded' || latestOutbox.externalOutcome === 'unknown' || Boolean(formatOutboxResult(latestOutbox.result))));
+  const isWaitingConfirmation = !isDraftMode && currentRun?.status === 'waiting_confirmation';
+  const isStreamingRun = !isDraftMode && Boolean(currentRun && isWorkspaceRunActive(currentRun.status) && currentRun.status !== 'waiting_confirmation');
+  const composerBusy = state.submitting || state.actionSubmitting || state.conversationLoading;
   const hasStreamContent = messages.length > 0 || showConfirmation || showOutbox;
   const visibleMessageCount = messages.filter((message) => message.type === 'user_message' || message.type === 'final_answer').length;
   useLayoutEffect(() => {
@@ -138,7 +173,7 @@ export function WorkspacePage({ api }: WorkspacePageProps) {
   async function submitRun(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = instruction.trim();
-    if ((!text && pendingAttachments.length === 0) || state.submitting || state.conversationLoading || taskRunning || !currentAccountId || (!isDraftMode && activeSession?.status !== 'active')) return;
+    if ((!text && pendingAttachments.length === 0) || composerBusy || !currentAccountId || (!isDraftMode && activeSession?.status !== 'active')) return;
     const composedInstruction = await buildWorkspaceInstruction(text, pendingAttachments);
     const attachmentPayloads = await buildWorkspaceAttachmentPayloads(pendingAttachments);
     let sessionId = activeSession?.id;
@@ -148,7 +183,9 @@ export function WorkspacePage({ api }: WorkspacePageProps) {
       sessionId = created.id;
       setDraftMode(false);
     }
-    const run = await controller.startRun(composedInstruction, sessionId, attachmentPayloads);
+    const run = !isDraftMode && (isStreamingRun || isWaitingConfirmation)
+      ? await controller.interruptAndStartRun(composedInstruction, sessionId, attachmentPayloads)
+      : await controller.startRun(composedInstruction, sessionId, attachmentPayloads);
     if (run) {
       setInstruction('');
       setPendingAttachments((previous) => { previous.forEach((attachment) => URL.revokeObjectURL(attachment.url)); return []; });
@@ -173,7 +210,26 @@ export function WorkspacePage({ api }: WorkspacePageProps) {
               <aside className="workspace-sidebar">
                 <section className="card workspace-sessions-panel"><div className="workspace-panel-head"><div><h2>会话</h2><p>{state.sessions.length} 个工作区会话</p></div><Button variant="primary" type="button" onClick={startDraft}>新建会话</Button></div><SearchField className="workspace-search" value={search} onChange={(event) => controller.setSearch(event.target.value)} onClear={() => controller.setSearch('')} clearable placeholder="搜索会话" aria-label="搜索会话" /><div className="workspace-session-list">{state.phase === 'loading' && visibleSessions.length === 0 && <div className="workspace-list-state">正在加载会话…</div>}{state.phase !== 'loading' && visibleSessions.length === 0 && <div className="workspace-list-state">{state.sessions.length ? '没有匹配的会话' : '还没有会话，输入指令即可自动创建'}</div>}{visibleSessions.map((session) => { const sessionRunStatus = session.id === state.activeSessionId ? (currentRun?.status ?? session.runStatus) : session.runStatus; return <SessionRow key={session.id} session={session} active={!isDraftMode && session.id === state.activeSessionId} running={Boolean(sessionRunStatus && !terminalStatuses.has(sessionRunStatus))} unread={state.unreadSessionIds.includes(session.id)} busy={state.submitting} onSwitch={() => { setDraftMode(false); if (session.status === 'active') void controller.switchSession(session.id); }} onDelete={() => setDeleteTarget(session)} />; })}</div></section>
               </aside>
-              <section className={`card workspace-thread${currentRun?.status === 'waiting_confirmation' ? ' is-confirmation' : ''}`} aria-label="Workspace 对话"><header className="workspace-thread-header"><div><p className="eyebrow">连续对话</p><h2>{isDraftMode ? '新会话' : activeSessionDisplayTitle ?? '选择活跃会话'}</h2><p>{currentRun ? `${messages.length} 条消息 · Run 创建于 ${formatTime(currentRun.createdAt)}` : isDraftMode ? '输入第一条消息后，会自动创建会话并生成标题。' : '提交 Run 后，这里会展示连续的 Agent 消息流。'}</p></div><div className="workspace-thread-meta">{currentRun && <span className={`workspace-status workspace-status-${statusTone(currentRun.status)}`}>{statusLabel(currentRun.status)}</span>}<span className={`workspace-connection workspace-connection-${state.connection}`}><span />{state.connection === 'connected' ? '实时' : state.connection === 'reconnecting' ? '重连中' : state.connection === 'connecting' ? '连接中' : '离线'}</span>{currentRun && isWorkspaceRunReconnectable(currentRun.status) && (state.connection !== 'connected' || currentRun.status === 'failed') && <button className="btn ghost workspace-reconnect-button" type="button" onClick={() => void controller.reconnectRun()}>重连</button>}</div></header>{currentPlan && <WorkspacePlanCard plan={currentPlan} />}<div ref={messageStreamRef} data-testid="workspace-message-stream" className={`workspace-message-stream${hasStreamContent ? '' : ' is-empty'}`}>{!isDraftMode && state.conversationLoading ? <WorkspaceConversationLoading /> : messages.length ? <MessageStream messages={messages} expandedTrace={expandedTrace} onToggleTrace={(id) => setExpandedTrace((current) => current === id ? null : id)} /> : <WorkspaceState title={isDraftMode ? '开始一段新对话' : '等待首条 Run'} message={isDraftMode ? '在下方输入消息，系统会自动创建会话。' : activeSession ? '在下方输入一条指令，开始受控执行。' : '请从左侧选择一个活跃会话。'} compact />}{showConfirmation && <WorkspaceConfirmationCard run={currentRun!} accountName={currentAccount?.displayName ?? '闲鱼账号 A'} confirmation={state.confirmation!} actionSubmitting={state.actionSubmitting} onConfirm={() => void controller.confirmRun()} onCancel={() => void controller.cancelRun()} />}{showOutbox && <WorkspaceOutboxPanel items={state.outbox} actionSubmitting={state.actionSubmitting} onRetry={() => void controller.retryRun()} />}</div><Form className="workspace-composer workspace-composer-docked" onSubmit={submitRun}>
+              <section className={`card workspace-thread${currentRun?.status === 'waiting_confirmation' ? ' is-confirmation' : ''}`} aria-label="Workspace 对话"><header className="workspace-thread-header"><div><p className="eyebrow">连续对话</p><h2>{isDraftMode ? '新会话' : activeSessionDisplayTitle ?? '选择活跃会话'}</h2><p>{currentRun ? `${messages.length} 条消息 · Run 创建于 ${formatTime(currentRun.createdAt)}` : isDraftMode ? '输入第一条消息后，会自动创建会话并生成标题。' : '提交 Run 后，这里会展示连续的 Agent 消息流。'}</p></div><div className="workspace-thread-meta">{currentPlan && <WorkspacePlanCard plan={currentPlan} />}{currentRun && <span className={`workspace-status workspace-status-${statusTone(currentRun.status)}`}>{statusLabel(currentRun.status)}</span>}<span className={`workspace-connection workspace-connection-${state.connection}`}><span />{state.connection === 'connected' ? '实时' : state.connection === 'reconnecting' ? '重连中' : state.connection === 'connecting' ? '连接中' : '离线'}</span>{currentRun && isWorkspaceRunReconnectable(currentRun.status) && (state.connection !== 'connected' || currentRun.status === 'failed') && <button className="btn ghost workspace-reconnect-button" type="button" onClick={() => void controller.reconnectRun()}>重连</button>}</div></header>                <div ref={messageStreamRef} data-testid="workspace-message-stream" className={`workspace-message-stream${hasStreamContent ? '' : ' is-empty'}`}>{!isDraftMode && state.conversationLoading ? <WorkspaceConversationLoading /> : messages.length ? <MessageStream messages={messages} expandedTrace={expandedTrace} onToggleTrace={(id) => setExpandedTrace((current) => current === id ? null : id)} /> : <div className="workspace-empty-hub" data-testid="workspace-empty-hub"><WorkspaceState title={isDraftMode ? '开始一段新对话' : '等待首条 Run'} message={isDraftMode ? '输入指令或选择下方运营分析场景，Workspace Agent 将自主调用平台工具与 Skill 完成任务。' : activeSession ? '在下方输入一条指令，或点击运营分析模板开始受控执行。' : '请从左侧选择一个活跃会话。'} compact />{(isDraftMode || activeSession) && <div className="workspace-quick-grid" aria-label="运营分析快捷模板">{WORKSPACE_QUICK_TEMPLATES.map((tpl) => <button key={tpl.id} type="button" className="workspace-quick-card" onClick={() => { setInstruction(tpl.prompt); instructionRef.current?.focus(); }}><span className="workspace-quick-tag">{tpl.tag}</span><strong>{tpl.title}</strong><span>{tpl.description}</span></button>)}</div>}</div>}{showConfirmation && <WorkspaceConfirmationCard run={currentRun!} accountName={currentAccount?.displayName ?? '闲鱼账号 A'} confirmation={state.confirmation!} actionSubmitting={state.actionSubmitting} onConfirm={() => void controller.confirmRun()} onCancel={() => void controller.cancelRun()} />}{showOutbox && <WorkspaceOutboxPanel items={state.outbox} actionSubmitting={state.actionSubmitting} onRetry={() => void controller.retryRun()} />}</div><Form
+                className={`workspace-composer workspace-composer-docked${isDraggingFile ? ' is-dragging' : ''}`}
+                onSubmit={submitRun}
+                onDragOver={(event) => {
+                  if (event.dataTransfer?.types?.includes('Files')) {
+                    event.preventDefault();
+                    setIsDraggingFile(true);
+                  }
+                }}
+                onDragLeave={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setIsDraggingFile(false);
+                }}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  setIsDraggingFile(false);
+                  const files = Array.from(event.dataTransfer?.files ?? []);
+                  if (files.length > 0) addAttachments(files);
+                }}
+              >
+                {isDraggingFile && <div className="workspace-drop-overlay" aria-live="polite">松开鼠标即可上传图片或文档</div>}
                 {pendingAttachments.length > 0 && <div className="workspace-inline-attachments" aria-label="待发送附件">
                   {pendingAttachments.map((attachment, index) => <div key={attachment.id} className={`workspace-inline-attachment workspace-inline-attachment-${attachment.kind}`}>
                     {attachment.kind === 'image'
@@ -182,14 +238,28 @@ export function WorkspacePage({ api }: WorkspacePageProps) {
                     <button className="workspace-attachment-remove" type="button" aria-label={`移除附件 ${index + 1}`} onClick={() => removeAttachment(attachment.id)}>×</button>
                   </div>)}
                 </div>}
-                <div className="workspace-composer-editor">
-                  <textarea ref={instructionRef} value={instruction} onChange={(event) => { setInstruction(event.target.value); resizeComposerTextarea(event.currentTarget); }} onPaste={(event) => { const images = clipboardImageFiles(event.clipboardData); if (images.length === 0) return; event.preventDefault(); addAttachments(images); }} onKeyDown={(event) => { if (event.nativeEvent.isComposing) return; if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} maxLength={4000} disabled={(!isDraftMode && (!activeSession || activeSession.status !== 'active')) || state.submitting || state.conversationLoading || taskRunning} placeholder="给 Agent 发消息…" aria-label="Run 指令" />
+                <div className="workspace-composer-assist-row">
+                  <div className="workspace-composer-tools">
+                    <button type="button" className="workspace-tool-button" aria-label="上传文档和图片" title="上传图片或文档" onClick={() => attachmentInputRef.current?.click()}>+</button>
+                    <span className="workspace-upload-hint">支持上传、拖拽图片/文档或直接粘贴截图</span>
+                    <input ref={attachmentInputRef} className="workspace-file-input" type="file" accept="image/*,.pdf,.doc,.docx,.ppt,.pptx,.txt,.md,.csv,.json,.xls,.xlsx,.xml,.yaml,.yml" multiple onChange={(event) => { addAttachments(Array.from(event.target.files ?? [])); event.currentTarget.value = ''; }} />
+                  </div>
                 </div>
-                <div className="workspace-composer-foot"><div className="workspace-composer-tools"><button type="button" aria-label="上传文档和图片" onClick={() => attachmentInputRef.current?.click()}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg></button><input ref={attachmentInputRef} className="workspace-file-input" type="file" accept="image/*,.pdf,.doc,.docx,.ppt,.pptx,.txt,.md,.csv,.json,.xls,.xlsx,.xml,.yaml,.yml" multiple onChange={(event) => { addAttachments(Array.from(event.target.files ?? [])); event.currentTarget.value = ''; }} /></div><div className="workspace-composer-meta"><WorkspaceSendButton submitting={state.submitting || taskRunning} cancellable={taskRunning} onCancel={cancelCurrentRun} disabled={(!instruction.trim() && pendingAttachments.length === 0) || (!isDraftMode && (!activeSession || activeSession.status !== 'active')) || state.submitting || state.conversationLoading} /></div></div>
+                <div className="workspace-composer-editor">
+                  <textarea ref={instructionRef} value={instruction} onChange={(event) => { setInstruction(event.target.value); resizeComposerTextarea(event.currentTarget); }} onPaste={(event) => { const images = clipboardImageFiles(event.clipboardData); if (images.length === 0) return; event.preventDefault(); addAttachments(images); }} onKeyDown={(event) => { if (event.nativeEvent.isComposing) return; if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} maxLength={4000} disabled={(!isDraftMode && (!activeSession || activeSession.status !== 'active')) || composerBusy} placeholder={isWaitingConfirmation ? '输入补充或纠偏指令（发送后将取消当前待确认卡并按新指示继续）…' : isStreamingRun ? '输入纠偏或追加指令（发送后将中止当前步骤并按新指示继续）…' : '给 Agent 发消息…'} aria-label="Run 指令" />
+                </div>
+                <div className="workspace-composer-foot">
+                  <div className="workspace-composer-shortcuts">
+                    <span>{isWaitingConfirmation ? '可直接确认上方卡片，或输入消息纠偏 · Shift + Enter 换行' : isStreamingRun ? '运行中可随时发消息纠偏 · Shift + Enter 换行' : '按 Enter 发送 · Shift + Enter 换行'}</span>
+                  </div>
+                  <div className="workspace-composer-meta">
+                    {isStreamingRun && <button type="button" className="workspace-stop-button" aria-label="停止当前任务" title="停止当前任务" disabled={state.actionSubmitting} onClick={cancelCurrentRun}><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5" /></svg><span>停止</span></button>}
+                    <WorkspaceSendButton submitting={state.submitting} disabled={(!instruction.trim() && pendingAttachments.length === 0) || (!isDraftMode && (!activeSession || activeSession.status !== 'active')) || composerBusy} />
+                  </div>
+                </div>
               </Form>{attachmentPreviewUrl && <div className="workspace-image-lightbox" role="dialog" aria-modal="true" aria-label="图片预览" onClick={() => setAttachmentPreviewUrl(null)}><div className="workspace-lightbox-content" onClick={(event) => event.stopPropagation()}><button className="workspace-lightbox-close" type="button" aria-label="关闭图片预览" onClick={() => setAttachmentPreviewUrl(null)}>×</button><img src={attachmentPreviewUrl} alt="待发送图片大图预览" /></div></div>}</section>
             </div>
           </div>
-          <nav className="workspace-mobile-nav" aria-label="移动端导航"><button type="button">⌂<span>首页</span></button><button className="active" type="button">▣<span>Workspace</span></button><button type="button">✉<span>消息</span></button><button type="button">⚙<span>设置</span></button></nav>
         </div>}
     {deleteTarget && <WorkspaceDeleteSessionModal session={deleteTarget} submitting={state.submitting} onClose={() => { if (!state.submitting) setDeleteTarget(null); }} onConfirm={() => { void controller.deleteSession(deleteTarget.id).then((result) => { if (result) setDeleteTarget(null); }); }} />}
   </section>;
@@ -198,8 +268,8 @@ export function WorkspacePage({ api }: WorkspacePageProps) {
 export function WorkspaceSendButton({ submitting, disabled, cancellable = false, onCancel }: { submitting: boolean; disabled: boolean; cancellable?: boolean; onCancel?: () => void }) {
   return <button className={`workspace-send-round${submitting ? ' is-submitting' : ''}`} type={cancellable ? 'button' : 'submit'} aria-label={cancellable ? '取消当前任务' : submitting ? '提交中' : '发送'} disabled={cancellable ? false : disabled} onClick={cancellable ? onCancel : undefined}>
     {submitting
-      ? <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5" /></svg>
-      : <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 14-7-4 14-3-6-7-1Z" /><path d="m12 13 3-8" /></svg>}
+      ? <><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5" /></svg><span>{cancellable ? '停止' : '处理中'}</span></>
+      : <><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 14-7-4 14-3-6-7-1Z" /><path d="m12 13 3-8" /></svg><span>发送</span></>}
   </button>;
 }
 
@@ -232,9 +302,10 @@ export function MessageStream({ messages, expandedTrace, onToggleTrace }: { mess
 }
 
 function isVisibleWorkspaceActivity(message: WorkspaceMessageVM): boolean {
+  if (message.content.trimStart().startsWith('[WORKSPACE_PLAN]')) return false;
   if (message.type !== 'reasoning_summary') return true;
   if (message.eventType === 'reasoning.delta') return false;
-  return !['模型原生推理', '执行 Workspace 任务'].includes(message.summary ?? '') && !isLowSignalSummary(message);
+  return !['模型原生推理', '执行 Workspace 任务', '执行计划'].includes(message.summary ?? '') && !isLowSignalSummary(message);
 }
 
 function ExecutionSummaryView({ item }: { item: Extract<WorkspaceActivityItem, { kind: 'summary' }> }) {
@@ -347,33 +418,80 @@ export function WorkspaceConfirmationCard({ run, accountName, confirmation, acti
   const isCouponCreate = confirmation.action === 'coupon_create';
   const isAgentSettingsUpdate = confirmation.action === 'agent_settings_update';
   const isAutomationUpdate = confirmation.action === 'product_automation_update';
-  const title = textValue(manifest.title) ?? run.instructionSummary;
+  const isBatchWrite = confirmation.action === 'workspace_batch_write';
+  const batchItems = isBatchWrite && Array.isArray(manifest.items)
+    ? manifest.items.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
+    : [];
   const displayTitle = textValue(manifest.displayTitle);
   const displaySummary = textValue(manifest.displaySummary);
   const productTitle = textValue(manifest.productTitle) ?? inferProductTitleFromInstruction(run.instructionSummary);
   const automationChanges = readAutomationChanges(manifest.automationChanges);
   const automationPreviewReady = !isAutomationUpdate || (Boolean(productTitle) && automationChanges.length > 0);
-  const status = confirmation.status === 'active' ? '待确认' : confirmation.status === 'confirmed' ? '已确认' : confirmation.status === 'cancelled' ? '已取消' : confirmation.status === 'expired' ? '已过期' : '已拒绝';
-  const titleText = isAutomationUpdate ? productTitle ?? '商品标题获取失败' : isAgentSettingsUpdate ? '自动回复 Agent 配置' : title;
-  const detailRows = isCouponCreate
-    ? [['卡券名称', String(manifest.label ?? manifest.title ?? '未解析')], ['卡券类型', purposeLabel(String(manifest.purpose ?? ''))], ['内容状态', manifest.configured === true ? '已解析，可创建' : '未配置，确认后仍会校验'], ['正文长度', manifest.contentLength !== undefined ? `${String(manifest.contentLength)} 字符` : '—'], ['数据条数', String(manifest.itemCount ?? 0)], ...(manifest.purpose === 'api' ? [['接口地址', String(manifest.apiUrl ?? '未配置')], ['请求方法', String(manifest.apiMethod ?? 'GET')], ['超时', manifest.apiTimeout !== undefined ? `${String(manifest.apiTimeout)} 秒` : '默认'], ['请求头/参数', `${manifest.apiHeadersConfigured === true ? '已配置' : '未配置'} / ${manifest.apiParamsConfigured === true ? '已配置' : '未配置'}`], ['响应字段', String(manifest.responseField ?? '未配置')]] : []), ...(manifest.purpose === 'image' ? [['图片数量', String(manifest.imageCount ?? 0)]] : [])]
+  const detailRows = isBatchWrite
+    ? [
+        ['变更数量', `共 ${batchItems.length || Number(manifest.itemCount ?? 0)} 项受控变更（按顺序执行）`],
+        ...batchItems.map((item, idx) => [
+          `第 ${Number(item.index ?? idx + 1)} 项`,
+          `${textValue(item.title) ?? textValue(item.action) ?? '受控变更'}：${textValue(item.summary) ?? '待确认执行'}`,
+        ]),
+      ]
+    : isCouponCreate
+    ? [['卡券名称', String(manifest.label ?? manifest.title ?? '未解析')], ['卡券类型', purposeLabel(String(manifest.purpose ?? ''))], ['内容状态', manifest.configured === true ? '已解析，可创建' : '未配置，确认后仍会校验'], ['正文长度', manifest.contentLength !== undefined ? `${String(manifest.contentLength)} 字符` : '—'], ['数据条数', String(manifest.itemCount ?? 0)], ...(manifest.purpose === 'api' ? [['接口地址', String(manifest.apiUrl ?? '未配置')], ['请求方法', String(manifest.apiMethod ?? 'GET')], ['超时', manifest.apiTimeout !== undefined ? `${String(manifest.apiTimeout)} 秒` : '默认'], ['请求头/参数', `${manifest.apiHeadersConfigured === true ? '已配置' : '未配置'} / ${manifest.apiParamsConfigured === true ? '已配置' : '未配置'}`], ['响应字段', String(manifest.responseField ?? '未配置')]] : []), ...(manifest.purpose === 'image' || (typeof manifest.imageCount === 'number' && manifest.imageCount > 0) ? [['图片配置', `${String(manifest.imageCount ?? 0)} 张`]] : [])]
     : isAgentSettingsUpdate
       ? [['变更字段', Array.isArray(manifest.changedFields) ? manifest.changedFields.map((value) => agentFieldLabel(String(value))).join('、') : '未解析'], ['当前版本', `v${String(manifest.expectedVersion ?? 0)}`]]
       : isAutomationUpdate
         ? [['商品', productTitle ?? '商品标题获取失败'], ['变更规则', automationChanges.length ? automationChanges.map((change) => change.label).join('、') : humanizeRuleFields(manifest.fields)], ['变更内容', automationChanges.length ? automationChanges.map((change) => `${change.label}：${change.before} → ${change.after}`).join('\n') : '未生成可确认的前后状态预览'], ['当前版本', manifest.expectedConfigVersion !== undefined ? `v${String(manifest.expectedConfigVersion)}` : '版本信息获取失败']]
         : buildReadableConfirmationRows(confirmation.action, manifest, displaySummary);
-  const beforeText = isAutomationUpdate
-    ? automationChanges.length ? automationChanges.map((change) => `${change.label}：${change.before}`).join('\n') : '未生成当前配置预览，暂不能确认'
-    : `${status}\n${titleText}`;
-  const afterText = isAutomationUpdate
-    ? automationChanges.length ? automationChanges.map((change) => `${change.label}：${change.after}`).join('\n') : '未生成目标配置预览，暂不能确认'
-    : isCouponCreate ? '创建卡券批次\n服务端按以上参数写入' : isAgentSettingsUpdate ? '更新 Agent 配置\nPrompt 原文不会显示在 Workspace' : '确认后进入执行队列\n由服务端回传结果';
-  const heading = isAutomationUpdate ? '商品自动化规则变更 · 需要管理员确认' : isCouponCreate ? '新增卡券 · 需要管理员确认' : isAgentSettingsUpdate ? '修改配置 · 需要管理员确认' : `${displayTitle ?? '外部动作'} · 需要管理员确认`;
-  const description = isAutomationUpdate
-    ? automationPreviewReady ? `${displaySummary ?? `将在 ${accountName} 下更新商品“${productTitle}”的自动化规则`}。确认后会立即保存并生效。` : `系统未获取到商品“${productTitle ?? '当前请求中的商品'}”的完整自动化配置，暂不能确认，避免误改。请重新生成审核预览。`
-    : isCouponCreate ? `确认后会在 ${accountName} 下创建卡券批次，卡券正文不会显示在审核卡片中。` : isAgentSettingsUpdate ? `确认后会更新 ${accountName} 的自动回复 Agent 配置，Prompt 原文和凭证不会显示。` : `${displaySummary ?? '该动作会改变当前账号的对外状态'}。确认后由服务端继续执行。`;
-  const riskLabel = isAutomationUpdate ? '中风险 · 商品设置' : isCouponCreate ? '中风险 · 卡券写入' : isAgentSettingsUpdate ? '中风险 · 配置写入' : '中风险 · 外部写入';
-  return <section className="workspace-confirmation-card" data-testid="workspace-confirmation-card"><div className="workspace-confirmation-head"><div><h3>{heading}</h3><p>{description}</p></div><span>{riskLabel}</span></div><div className="workspace-confirmation-params" data-testid="workspace-confirmation-params">{detailRows.map(([key, value]) => <div key={key}><small>{key}</small><strong>{value}</strong></div>)}</div><div className="workspace-confirmation-diff"><div><small>当前状态</small><strong>{beforeText}</strong></div><div><small>确认后</small><strong>{afterText}</strong></div></div><div className="workspace-confirmation-meta">确认有效期至 {formatTime(confirmation.expiresAt)}</div><div className="workspace-confirmation-actions"><button className="btn ghost" type="button" onClick={onCancel} disabled={actionSubmitting || confirmation.status !== 'active'} data-testid="workspace-confirm-cancel">取消动作</button><button className="btn warning" type="button" onClick={onConfirm} disabled={actionSubmitting || confirmation.status !== 'active' || !automationPreviewReady} data-testid="workspace-confirm-continue">{actionSubmitting ? '提交中…' : '确认继续'}</button></div></section>;
+  const heading = isBatchWrite ? (displayTitle ?? `批量变更确认（${batchItems.length || Number(manifest.itemCount ?? 0)} 项）`) : isAutomationUpdate ? '商品自动化规则变更 · 需要管理员确认' : isCouponCreate ? '新建卡券批次' : isAgentSettingsUpdate ? '更新自动回复配置' : (displayTitle ?? '确认写入操作');
+  const description = isBatchWrite
+    ? `确认后将在「${accountName}」下按顺序一次性执行以下 ${batchItems.length || Number(manifest.itemCount ?? 0)} 项受控变更，敏感正文已脱敏。`
+    : isAutomationUpdate
+    ? automationPreviewReady ? `${displaySummary ?? `将在 ${accountName} 下更新商品“${productTitle}”的自动化规则`}，确认后立即生效。` : `系统未获取到商品“${productTitle ?? '当前请求中的商品'}”的完整自动化配置，暂不能确认，请重新生成预览。`
+    : isCouponCreate
+      ? `将在「${accountName}」下创建卡券批次，正文内容已脱敏保护。`
+      : isAgentSettingsUpdate
+        ? `将更新「${accountName}」的自动回复 Agent 配置，Prompt 与凭证已脱敏。`
+        : confirmation.action === 'coupon_update'
+          ? `确认后将按以下变更项更新「${accountName}」中的卡券批次，未涉及字段保持不变。`
+          : `${humanizeConfirmationSummary(displaySummary) ?? `确认后将在「${accountName}」下执行此写入操作`}。`;
+  const riskLabel = isBatchWrite ? '批量写入' : isAutomationUpdate ? '商品规则' : isCouponCreate || confirmation.action.startsWith('coupon_') ? '卡券写入' : isAgentSettingsUpdate ? '配置写入' : '受控写入';
+  const showDiffSection = isAutomationUpdate;
+  return <section className="workspace-confirmation-card" data-testid="workspace-confirmation-card">
+    <div className="workspace-confirmation-head">
+      <div className="workspace-confirmation-title-group">
+        <span className="workspace-confirmation-dot" aria-hidden="true" />
+        <div>
+          <h3>{heading}</h3>
+          <p>{description}</p>
+        </div>
+      </div>
+      <span className="workspace-confirmation-badge">{riskLabel}</span>
+    </div>
+    <dl className="workspace-confirmation-params" data-testid="workspace-confirmation-params">
+      {detailRows.map(([key, value]) => <div key={key} className="workspace-confirmation-row"><dt>{key}</dt><dd>{value}</dd></div>)}
+    </dl>
+    {showDiffSection && <div className="workspace-confirmation-diff">
+      <div className="workspace-confirmation-diff-col">
+        <small>当前状态</small>
+        <strong>{automationChanges.length ? automationChanges.map((change) => `${change.label}：${change.before}`).join('\n') : '未生成当前配置预览，暂不能确认'}</strong>
+      </div>
+      <div className="workspace-confirmation-diff-col is-target">
+        <small>确认后</small>
+        <strong>{automationChanges.length ? automationChanges.map((change) => `${change.label}：${change.after}`).join('\n') : '未生成目标配置预览，暂不能确认'}</strong>
+      </div>
+    </div>}
+    <div className="workspace-confirmation-footer">
+      <div className="workspace-confirmation-meta">
+        <span>有效期至 {formatTime(confirmation.expiresAt)}</span>
+        <span aria-hidden="true">·</span>
+        <span>幂等保护</span>
+      </div>
+      <div className="workspace-confirmation-actions">
+        <Button variant="ghost" type="button" onClick={onCancel} disabled={actionSubmitting || confirmation.status !== 'active'} data-testid="workspace-confirm-cancel">取消</Button>
+        <Button variant="primary" type="button" onClick={onConfirm} disabled={actionSubmitting || confirmation.status !== 'active' || !automationPreviewReady} data-testid="workspace-confirm-continue">{actionSubmitting ? '执行中…' : '确认执行'}</Button>
+      </div>
+    </div>
+  </section>;
 }
 function purposeLabel(value: string): string { const label = ({ text: '固定文字', data: '批量数据', api: 'API 接口', image: '图片' } as Record<string, string>)[value]; return label ?? value ?? '未解析'; }
 function textValue(value: unknown): string | undefined { return typeof value === 'string' && value.trim() ? value.trim() : undefined; }
@@ -402,13 +520,49 @@ function buildReadableConfirmationRows(action: WorkspaceConfirmationVM['action']
     return rows;
   }
   if (action.startsWith('coupon_')) {
-    const rows: Array<[string, string]> = [['卡券批次', textValue(manifest.batchId) ?? '当前卡券批次'], ['动作', couponActionLabel(action)]];
+    const batchLabel = textValue(manifest.batchLabel);
+    const batchSeq = textValue(manifest.batchSequenceId);
+    const batchId = textValue(manifest.batchId);
+    const shortBatchRef = batchSeq ?? (batchId && batchId.length > 16 ? `${batchId.slice(0, 8)}…${batchId.slice(-4)}` : batchId);
+    const couponDisplay = batchLabel ? `${batchLabel}${shortBatchRef ? `（编号 ${shortBatchRef}）` : ''}` : (shortBatchRef ? `卡券批次 ${shortBatchRef}` : '当前卡券');
+    const rows: Array<[string, string]> = [['操作类型', couponActionLabel(action)], ['目标卡券', couponDisplay]];
+    if (fields?.length) {
+      const labels = fields.map((value) => couponFieldLabel(String(value)));
+      const imageCount = typeof manifest.imageCount === 'number' && manifest.imageCount > 0 ? manifest.imageCount : 0;
+      const formatted = labels.map((label) => (label === '图片配置' && imageCount > 0 ? `图片配置（${imageCount} 张）` : label));
+      rows.push(['变更内容', formatted.join('、')]);
+    }
+    const productTitle = textValue(manifest.productTitle);
     const productId = textValue(manifest.productId);
-    if (productId) rows.push(['关联商品', productId]);
+    if (productTitle) rows.push(['关联商品', productTitle]);
+    else if (productId) rows.push(['关联商品', '当前目标商品']);
     return rows;
   }
   if (action === 'model_settings_update') return [['服务商', textValue(manifest.provider) ?? '当前配置'], ['模型', textValue(manifest.model) ?? '未指定'], ['角色', textValue(manifest.role) ?? 'primary']];
+  if (action === 'product_sync') return [['操作', '同步闲鱼商品列表'], ['作用范围', '当前已选账号']];
+  if (action === 'order_refresh') return [['操作', '刷新闲鱼订单列表'], ['作用范围', '当前已选账号']];
+  if (action === 'account_login_recovery') return [['操作', '创建账号重新授权 / 扫码恢复会话'], ['作用范围', '当前已选账号']];
+  if (action === 'message_send') return [['买家会话', textValue(manifest.conversationId) ?? '未指定'], ['回复内容预览', textValue(manifest.preview) ?? '受控人工回复']];
   return [['变更内容', displaySummary ?? '已准备一项受控变更']];
+}
+function humanizeConfirmationSummary(summary?: string): string | undefined {
+  if (!summary) return undefined;
+  return summary.replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, (id) => `${id.slice(0, 8)}…${id.slice(-4)}`);
+}
+function couponFieldLabel(value: string): string {
+  const labels: Record<string, string> = {
+    label: '卡券名称',
+    purpose: '卡券类型',
+    status: '启用状态',
+    'metadata.textContent': '卡券正文',
+    'metadata.description': '备注信息',
+    'metadata.delaySeconds': '延时发货',
+    'metadata.useNoLogisticsForm': '无需邮寄凭证',
+    'metadata.dataContent': '批量数据',
+    'metadata.apiConfig': 'API 配置',
+    'metadata.imageUrls': '图片配置',
+  };
+  return labels[value] ?? value;
 }
 function productFieldLabel(value: string): string { return ({ title: '商品标题', description: '商品描述', categoryCode: '商品分类', defaultReplyTemplate: '默认回复', priceMinor: '商品价格' } as Record<string, string>)[value] ?? value; }
 function productStatusLabel(value: string): string { return ({ draft: '草稿', ready: '待发布', publishing: '发布中', published: '已发布', failed: '发布失败', archived: '已归档' } as Record<string, string>)[value] ?? value; }

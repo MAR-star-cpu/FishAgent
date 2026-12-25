@@ -4,6 +4,8 @@ export type RealtimePhase = 'closed' | 'connecting' | 'connected' | 'reconnectin
 export type SendPhase = 'idle' | 'submitting' | 'sent' | 'error';
 export type MessageReadState = 'read' | 'unread';
 
+export type ConversationTradeRole = 'seller' | 'buyer' | 'unknown';
+
 export interface ConversationVM {
   conversationId: string;
   accountId: string;
@@ -13,6 +15,11 @@ export interface ConversationVM {
   itemRef?: string;
   itemTitle?: string;
   itemImageUrl?: string;
+  tradeRole?: ConversationTradeRole;
+  tradeRoleSource?: string;
+  tradeRoleItemRef?: string;
+  itemSellerRef?: string;
+  tradeRoleVerifiedAt?: string;
   unreadCount: number;
   lastMessagePreview?: string;
   lastMessageAt?: string;

@@ -1,3 +1,4 @@
+import { useEscapeDismiss } from '../../../shared/ui/useEscapeDismiss';
 import type { AccountVM } from '../types';
 import { messageConnectionLabels } from '../presentation';
 
@@ -8,6 +9,7 @@ export function AccountDeleteModal({ account, submitting = false, onClose, onCon
   onConfirm: () => void;
 }) {
   const accountReference = account.platformUserId ?? account.sellerRef;
+  useEscapeDismiss(!submitting, onClose);
 
   return <div className="modal-backdrop account-modal-backdrop" role="presentation" onMouseDown={(event) => { if (!submitting && event.target === event.currentTarget) onClose(); }}>
     <section className="modal-card account-delete-modal" role="dialog" aria-modal="true" aria-labelledby="account-delete-title" aria-describedby="account-delete-description">

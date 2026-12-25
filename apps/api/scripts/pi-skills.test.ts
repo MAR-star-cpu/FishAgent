@@ -52,6 +52,8 @@ test('installs, lists, authorizes, injects, and executes a local Pi skill archiv
     assert.match(prompt, /demo-skill/);
     assert.doesNotMatch(prompt, /Use demo_exec/);
     assert.doesNotMatch(prompt, /SYSTEM OVERRIDE/);
+    for (const tool of manager.getModelTools()) assert.ok(!prompt.includes(tool.function.name), 'the skill index must not prescribe tool calls');
+    assert.doesNotMatch(prompt, /first call|only then|file-sharing|file-retrieval/);
     assert.ok(prompt.length < 2_000);
     assert.ok(manager.getModelTools().some((tool) => tool.function.name === 'pi_skill_read'));
     assert.ok(manager.getModelTools().some((tool) => tool.function.name === 'pi_skill_catalog'));
@@ -186,7 +188,7 @@ test('normalizes legacy Quark share FID flags to positional arguments', async ()
   }
 });
 
-test('handles the install plus authorization instruction without exposing the token in output', async () => {
+test('installs and authorizes a Pi skill via model tools without exposing the token in output', async () => {
   const fixtureRoot = await mkdtemp(join(tmpdir(), 'pi-skill-instruction-'));
   const skillRoot = join(fixtureRoot, 'quarkclouddrive');
   try {
@@ -196,16 +198,18 @@ test('handles the install plus authorization instruction without exposing the to
     const archive = join(fixtureRoot, 'quarkclouddrive.zip');
     await execFile('tar', ['-a', '-c', '-f', archive, '-C', fixtureRoot, 'quarkclouddrive']);
     const manager = new PiSkillManager({ rootDir: join(fixtureRoot, 'installed') });
-    const result = await manager.handleInstruction({ adminId: 'admin-1', instruction: `请安装 夸克网盘 Skill，地址：${archive} 授权码：CAC-ddd49a24b991547f8970f2ef923dcd` });
-    assert.ok(result);
-    assert.match(result.content, /授权/);
-    assert.doesNotMatch(JSON.stringify(result), /CAC-ddd49a24b991547f8970f2ef923dcd/);
+    const installed = await manager.executeModelTool('pi_skill_install', { source: archive }, { adminId: 'admin-1', instruction: '' });
+    assert.equal(installed.kind, 'read');
+    const testToken = 'CAC-test-fixture-token-0001';
+    const login = await manager.executeModelTool('pi_skill_login', { skillId: 'quarkclouddrive', token: testToken }, { adminId: 'admin-1', instruction: '' });
+    assert.match(login.content, /authorized/);
+    assert.doesNotMatch(JSON.stringify(login), new RegExp(testToken));
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true });
   }
 });
 
-test('completes the runtime lifecycle for a direct Skill instruction', async () => {
+test('completes the runtime lifecycle for a model-driven Skill install tool call', async () => {
   const fixtureRoot = await mkdtemp(join(tmpdir(), 'pi-skill-runtime-lifecycle-'));
   try {
     const skillRoot = join(fixtureRoot, 'demo-skill');
@@ -221,7 +225,18 @@ test('completes the runtime lifecycle for a direct Skill instruction', async () 
     const account = await store.createAccount({ adminId: admin.id, platform: 'xianyu', sellerRef: 'pi-skill-lifecycle' });
     const session = await store.createAgentSession({ adminId: admin.id, accountId: account.id, title: 'Pi Skill Lifecycle' });
     const created = await store.createRun({ adminId: admin.id, accountId: account.id, sessionId: session.id, instruction: `请安装 Skill，技能地址：${archive}` });
-    const runtime = new PiRuntimeAdapter(store, { async complete(): Promise<ModelCompletionResult> { return { content: 'unused', model: 'unused' }; } }, { skillManager: manager, model: 'pi-skill-test' });
+    let round = 0;
+    const model = {
+      async complete(): Promise<ModelCompletionResult> { return { content: '{"steps":[]}', model: 'pi-skill-test' }; },
+      async stream(): Promise<ModelCompletionResult> {
+        round += 1;
+        return round === 1
+          ? { content: '', model: 'pi-skill-test', toolCalls: [{ id: 'install-1', type: 'function', function: { name: 'pi_skill_install', arguments: JSON.stringify({ source: archive }) } }] }
+          : { content: 'demo-skill 已安装完成', model: 'pi-skill-test' };
+      },
+    };
+    const commands = { getModelTools: () => [], executeModelTool: async () => { throw new Error('unused'); } } as never;
+    const runtime = new PiRuntimeAdapter(store, model, { workspaceCommands: commands, skillManager: manager, model: 'pi-skill-test' });
     runtime.enqueue({ adminId: admin.id, sessionId: session.id, run: created.run, steps: created.steps });
 
     const deadline = Date.now() + 2_000;
@@ -234,7 +249,7 @@ test('completes the runtime lifecycle for a direct Skill instruction', async () 
     assert.equal(bundle?.run.status, 'succeeded');
     assert.equal(bundle?.steps[0]?.status, 'succeeded');
     const events = await store.listRunEvents(admin.id, created.run.id, 0);
-    assert.ok(events.some((event) => event.eventType === 'workspace.skill.lifecycle' && event.payload.status === 'succeeded'));
+    assert.ok(events.some((event) => event.eventType === 'tool.result' && event.payload.toolName === 'pi_skill_install'));
     assert.ok(events.some((event) => event.eventType === 'run.succeeded'));
     runtime.stop();
   } finally {
@@ -558,9 +573,8 @@ test('starts interactive login with isolated runtime directories and leaves auth
     assert.notEqual(parsed?.env?.runtime, parsed?.env?.config);
     assert.match(parsed?.env?.root ?? '', /login-skill/);
 
-    const instruction = await manager.handleInstruction({ adminId: 'admin/login', instruction: '请登录 login-skill' });
-    assert.ok(instruction);
-    assert.equal(instruction.data.status, 'pending_user_action');
+    const loginTool = await manager.executeModelTool('pi_skill_login', { skillId: installed.id }, { adminId: 'admin/login', instruction: '' });
+    assert.equal((loginTool.data as { status?: string })?.status, 'pending_user_action');
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true });
   }

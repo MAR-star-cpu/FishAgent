@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { clipboardImageFiles, fileIdentityKey, isImageFile } from '../../messages/attachments';
 import type { PublishAttachment } from '../product-publish';
+import { useEscapeDismiss } from '../../../shared/ui/useEscapeDismiss';
 import { TextAreaField } from '../../../shared/ui/TextAreaField';
 
 const MAX_IMAGES = 9;
@@ -23,6 +24,7 @@ export function ProductPublishComposer({ description, attachments, invalid, erro
   const inputRef = useRef<HTMLInputElement>(null);
   const attachmentsRef = useRef(attachments);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  useEscapeDismiss(Boolean(previewUrl), () => setPreviewUrl(null), { capture: true });
 
   useEffect(() => { attachmentsRef.current = attachments; }, [attachments]);
   useEffect(() => () => {

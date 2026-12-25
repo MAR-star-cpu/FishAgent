@@ -1,6 +1,7 @@
 import type { AutoReplyAgentConfigPatch, CouponBatchMetadata, ProductRecord, Store } from './domain.js';
+import { ServiceError } from './services.js';
 
-export type NativeWorkspaceWriteKind = 'product_publish' | 'product_update' | 'coupon_create' | 'agent_settings_update' | 'product_knowledge_update' | 'product_automation_update' | 'coupon_update' | 'coupon_enable' | 'coupon_disable' | 'coupon_bind' | 'coupon_unbind' | 'coupon_void' | 'coupon_copy' | 'model_settings_update' | 'order_deliver' | 'order_retry' | 'order_cancel';
+export type NativeWorkspaceWriteKind = 'product_publish' | 'product_update' | 'product_sync' | 'coupon_create' | 'agent_settings_update' | 'product_knowledge_update' | 'product_automation_update' | 'coupon_update' | 'coupon_enable' | 'coupon_disable' | 'coupon_bind' | 'coupon_unbind' | 'coupon_void' | 'coupon_copy' | 'model_settings_update' | 'order_deliver' | 'order_retry' | 'order_cancel' | 'order_refresh' | 'account_login_recovery' | 'message_send' | 'workspace_batch_write';
 export type NativeWorkspaceWriteAction = NativeWorkspaceWriteKind;
 
 export interface NativeCouponCreateInput {
@@ -124,7 +125,15 @@ export function parseNativeWorkspaceAgentSettingsUpdate(instruction: string): Na
   return { patch, changes };
 }
 
-export async function prepareNativeWorkspaceWrite(input: { store: Store; adminId: string; accountId: string; instruction: string; operation?: string; parameters?: Record<string, unknown>; now?: Date }): Promise<NativeWorkspaceWritePlan | undefined> {
+export interface WorkspaceWriteAttachment {
+  kind: 'image' | 'document';
+  name: string;
+  mimeType: string;
+  size: number;
+  dataUrl?: string;
+}
+
+export async function prepareNativeWorkspaceWrite(input: { store: Store; adminId: string; accountId: string; instruction: string; operation?: string; parameters?: Record<string, unknown>; attachments?: WorkspaceWriteAttachment[]; now?: Date }): Promise<NativeWorkspaceWritePlan | undefined> {
   if (!input.adminId || !(await input.store.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
   if (input.operation === 'coupon_create') {
     return prepareStructuredCouponCreate(input);
@@ -203,12 +212,12 @@ export async function prepareNativeWorkspaceWrite(input: { store: Store; adminId
   };
 }
 
-function prepareStructuredCouponCreate(input: { store: Store; adminId: string; accountId: string; operation?: string; parameters?: Record<string, unknown>; now?: Date }): NativeWorkspaceWritePlan {
+function prepareStructuredCouponCreate(input: { store: Store; adminId: string; accountId: string; operation?: string; parameters?: Record<string, unknown>; attachments?: WorkspaceWriteAttachment[]; now?: Date }): NativeWorkspaceWritePlan {
   const parameters = input.parameters ?? {};
   const label = stringValue(parameters.label ?? parameters.name);
-  const purpose = normalizePurpose(parameters.purpose ?? parameters.type);
-  if (!label || !purpose) throw new Error('WORKSPACE_COUPON_REQUIRED');
-  const metadata = normalizeCouponMetadata(parameters, purpose);
+  const purpose = normalizePurpose(parameters.purpose) ?? normalizePurpose(parameters.type);
+  if (!label || !purpose) throw new ServiceError(422, 'VALIDATION_FAILED', 'coupon_create 缺少有效参数：需要 label 和 purpose（仅支持 text、data、api、image）');
+  const metadata = normalizeCouponMetadata(parameters, purpose, input.attachments);
   const items = purpose === 'data' ? splitDataContent(metadata.dataContent) : [];
   const configured = purpose === 'api' ? Boolean(metadata.apiConfig?.url) : purpose === 'image' ? Boolean(metadata.imageUrls?.length) : Boolean(metadata.textContent || metadata.dataContent);
   const count = purpose === 'data' ? items.length : configured ? 1 : 0;
@@ -415,18 +424,19 @@ function normalizePurpose(value: unknown): NativeCouponCreateInput['purpose'] | 
   return key ? PURPOSES[key] : undefined;
 }
 
-function normalizeCouponMetadata(parameters: Record<string, unknown>, purpose: NativeCouponCreateInput['purpose']): CouponBatchMetadata {
+function normalizeCouponMetadata(parameters: Record<string, unknown>, purpose: NativeCouponCreateInput['purpose'], attachments?: WorkspaceWriteAttachment[]): CouponBatchMetadata {
   const metadata: CouponBatchMetadata = {};
   const nestedMetadata = isRecord(parameters.metadata) ? parameters.metadata : {};
   const textContent = stringValue(nestedMetadata.textContent ?? parameters.textContent ?? parameters.content);
   const dataContent = stringValue(nestedMetadata.dataContent ?? parameters.dataContent ?? parameters.content);
   if (purpose === 'text' && textContent) metadata.textContent = textContent;
   if (purpose === 'data' && dataContent) metadata.dataContent = dataContent;
-  const description = stringValue(parameters.description);
+  const description = stringValue(nestedMetadata.description ?? parameters.description);
   if (description) metadata.description = description.slice(0, 2_000);
-  const delay = Number(parameters.delaySeconds);
+  const delay = Number(nestedMetadata.delaySeconds ?? parameters.delaySeconds);
   if (Number.isFinite(delay)) metadata.delaySeconds = Math.max(0, Math.min(3_600, Math.trunc(delay)));
-  const noLogistics = parseCouponBoolean(typeof parameters.useNoLogisticsForm === 'boolean' ? parameters.useNoLogisticsForm : stringValue(parameters.useNoLogisticsForm));
+  const rawNoLogistics = nestedMetadata.useNoLogisticsForm ?? parameters.useNoLogisticsForm;
+  const noLogistics = parseCouponBoolean(typeof rawNoLogistics === 'boolean' ? rawNoLogistics : stringValue(rawNoLogistics));
   if (noLogistics !== undefined) metadata.useNoLogisticsForm = noLogistics;
   if (parameters.feePayer === 'distributor' || parameters.feePayer === 'dealer') metadata.feePayer = parameters.feePayer;
   if (stringValue(parameters.minPrice)) metadata.minPrice = stringValue(parameters.minPrice);
@@ -435,12 +445,37 @@ function normalizeCouponMetadata(parameters: Record<string, unknown>, purpose: N
   if (multiSpec !== undefined) metadata.multiSpec = multiSpec;
   if (stringValue(parameters.specName)) metadata.specName = stringValue(parameters.specName);
   if (stringValue(parameters.specValue)) metadata.specValue = stringValue(parameters.specValue);
-  if (purpose === 'api' && isRecord(parameters.apiConfig)) {
-    const api = parameters.apiConfig;
+  const rawApiConfig = isRecord(nestedMetadata.apiConfig) ? nestedMetadata.apiConfig : isRecord(parameters.apiConfig) ? parameters.apiConfig : undefined;
+  if (purpose === 'api' && rawApiConfig) {
+    const api = rawApiConfig;
     const url = stringValue(api.url);
     if (url) metadata.apiConfig = { url, method: api.method === 'POST' ? 'POST' : 'GET', timeout: Number.isFinite(Number(api.timeout)) ? Math.max(1, Math.min(3_600, Math.trunc(Number(api.timeout)))) : undefined, headers: stringValue(api.headers), params: stringValue(api.params), responseField: stringValue(api.responseField) };
   }
-  if (purpose === 'image' && Array.isArray(parameters.imageUrls)) metadata.imageUrls = parameters.imageUrls.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).slice(0, 3);
+  const rawImageUrls = Array.isArray(nestedMetadata.imageUrls)
+    ? nestedMetadata.imageUrls
+    : Array.isArray(parameters.imageUrls)
+      ? parameters.imageUrls
+      : undefined;
+  let resolvedImageUrls: string[] | undefined = rawImageUrls
+    ? rawImageUrls.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).slice(0, 3)
+    : undefined;
+  const rawAttachmentNames = Array.isArray(parameters.attachmentNames)
+    ? parameters.attachmentNames
+    : Array.isArray(nestedMetadata.attachmentNames)
+      ? nestedMetadata.attachmentNames
+      : undefined;
+  if (rawAttachmentNames && rawAttachmentNames.length > 0) {
+    const names = rawAttachmentNames.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map((item) => item.trim());
+    const availableImages = (attachments ?? []).filter((item) => item.kind === 'image' && typeof item.dataUrl === 'string' && item.dataUrl.startsWith('data:image/'));
+    const matched = names.map((name) => availableImages.find((item) => item.name === name)?.dataUrl).filter((url): url is string => Boolean(url));
+    if (matched.length !== names.length) {
+      throw new Error(`COUPON_IMAGE_ATTACHMENT_NOT_FOUND:${names.join(',')}`);
+    }
+    resolvedImageUrls = [...new Set([...(resolvedImageUrls ?? []), ...matched])].slice(0, 3);
+  }
+  if (resolvedImageUrls && resolvedImageUrls.length > 0) {
+    metadata.imageUrls = resolvedImageUrls;
+  }
   return metadata;
 }
 

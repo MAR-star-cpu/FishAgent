@@ -49,7 +49,14 @@ export interface XianyuVerificationLaunchOptions {
   executablePath?: string;
   userAgent?: string;
   sliderStrategy?: 'ydisks';
-  serviceWorkers?:'block';
+  serviceWorkers?: 'block';
+  proxy?: {
+    server: string;
+    username?: string;
+    password?: string;
+    bypass?: string;
+  };
+  extraArgs?: string[];
 }
 
 export interface XianyuVerificationBrowserFactory {

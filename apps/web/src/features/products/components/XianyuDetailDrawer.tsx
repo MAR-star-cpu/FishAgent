@@ -1,7 +1,9 @@
+import { useEscapeDismiss } from '../../../shared/ui/useEscapeDismiss';
 import { useState } from 'react';
 import type { XianyuDetailState, XianyuItemDetailVM, XianyuItemImageVM } from '../types';
 
 export function XianyuDetailDrawer({ state, onClose, onRetry, onSync, onChooseAccount }: { state: XianyuDetailState; onClose: () => void; onRetry: () => void; onSync: () => void; onChooseAccount?: () => void }) {
+  useEscapeDismiss(state.phase !== 'idle', onClose);
   if (state.phase === 'idle') return null;
   const detail = state.data;
   const sliderValidation = state.error?.reason === 'SLIDER_VALIDATION';

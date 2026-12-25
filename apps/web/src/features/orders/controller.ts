@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createMockOrdersApi, type OrdersApi } from './api';
-import type { OrderDetailState, OrderFilters, OrdersLoadError, OrderQueryState } from './types';
+import type { OrderAutoDeliveryRetryResult, OrderDetailState, OrderFilters, OrdersLoadError, OrderQueryState } from './types';
 
 const defaultApi = createMockOrdersApi();
 
@@ -18,6 +18,62 @@ export function toOrdersSyncError(error: unknown): OrdersLoadError {
   return { ...mapped, message: mapped.code === 'NETWORK_ERROR' ? '订单同步失败，请检查连接后重试。' : '订单同步失败，请稍后重试。' };
 }
 
+export function toOrdersRetryDeliveryError(error: unknown): OrdersLoadError {
+  const mapped = toOrdersLoadError(error);
+  if (mapped.code === 'FORBIDDEN') return { ...mapped, message: '当前管理员没有操作该订单发货的权限。' };
+  if (mapped.code === 'NOT_FOUND') return mapped;
+  if (mapped.code === 'NETWORK_ERROR') return { ...mapped, message: '重试发货请求失败，请检查连接后重试。' };
+  return { ...mapped, message: error instanceof Error && error.message.trim() ? error.message.trim() : '重试发货失败，请稍后重试。' };
+}
+
+export interface OrdersActionNotice {
+  id: number;
+  tone: 'success' | 'info' | 'error';
+  message: string;
+}
+
+export async function executeOrderRetryAutoDelivery(input: {
+  orderNo: string;
+  accountId?: string;
+  filtersAccountId?: string;
+  api: Pick<OrdersApi, 'retryAutoDelivery'>;
+  retryingSet: Set<string>;
+  setRetrying: (orderNo: string, active: boolean) => void;
+  setNotice: (tone: OrdersActionNotice['tone'], message: string) => void;
+  reload: () => Promise<void>;
+  getCurrentDetailOrderNo: () => string | undefined;
+  openOrder: (orderNo: string) => Promise<void>;
+}): Promise<OrderAutoDeliveryRetryResult | null> {
+  if (!input.api.retryAutoDelivery || input.retryingSet.has(input.orderNo)) return null;
+  input.retryingSet.add(input.orderNo);
+  input.setRetrying(input.orderNo, true);
+  try {
+    const targetAccountId = input.accountId ?? (input.filtersAccountId !== '__no_active_account__' ? input.filtersAccountId : undefined);
+    const result = await input.api.retryAutoDelivery(input.orderNo, targetAccountId);
+    const tone: OrdersActionNotice['tone'] = result.outcome === 'succeeded'
+      ? 'success'
+      : result.outcome === 'already_delivered'
+        ? 'info'
+        : 'error';
+    const fallbackMessage = result.outcome === 'succeeded'
+      ? '重试发货成功'
+      : result.outcome === 'already_delivered'
+        ? '订单已发货，已同步最新状态，未重复发货'
+        : '重试发货失败，请稍后重试';
+    input.setNotice(tone, result.message || fallbackMessage);
+    await input.reload();
+    if (input.getCurrentDetailOrderNo() === input.orderNo) void input.openOrder(input.orderNo);
+    return result;
+  } catch (error) {
+    const mapped = toOrdersRetryDeliveryError(error);
+    input.setNotice('error', mapped.message);
+    return null;
+  } finally {
+    input.retryingSet.delete(input.orderNo);
+    input.setRetrying(input.orderNo, false);
+  }
+}
+
 export interface OrdersController {
   filters: OrderFilters;
   setFilters: (filters: OrderFilters | ((previous: OrderFilters) => OrderFilters)) => void;
@@ -26,6 +82,10 @@ export interface OrdersController {
   refreshFromXianyu: () => Promise<void>;
   syncing: boolean;
   syncError: OrdersLoadError | null;
+  retryingOrderNos: Record<string, boolean>;
+  retryAutoDelivery: (orderNo: string, accountId?: string) => Promise<OrderAutoDeliveryRetryResult | null>;
+  actionNotice: OrdersActionNotice | null;
+  clearActionNotice: () => void;
   openOrder: (orderNo: string) => Promise<void>;
   closeOrder: () => void;
   state: OrderQueryState;
@@ -39,8 +99,13 @@ export function useOrdersController(options: { api?: OrdersApi; initialFilters?:
   const [detail, setDetail] = useState<OrderDetailState>({ phase: 'idle', data: null, error: null });
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<OrdersLoadError | null>(null);
+  const [retryingOrderNos, setRetryingOrderNos] = useState<Record<string, boolean>>({});
+  const [actionNotice, setActionNotice] = useState<OrdersActionNotice | null>(null);
   const requestId = useRef(0);
   const detailRequestId = useRef(0);
+  const detailOrderNoRef = useRef<string | undefined>(undefined);
+  const noticeId = useRef(0);
+  const retryingSet = useRef<Set<string>>(new Set());
   const filtersKey = useMemo(() => JSON.stringify(filters), [filters]);
 
   const reload = useCallback(async () => {
@@ -82,6 +147,7 @@ export function useOrdersController(options: { api?: OrdersApi; initialFilters?:
   }, [api, filters.accountId, reload]);
   const openOrder = useCallback(async (orderNo: string) => {
     const current = ++detailRequestId.current;
+    detailOrderNoRef.current = orderNo;
     setDetail({ phase: 'loading', orderNo, data: null, error: null });
     try {
       const data = await api.getDetail(orderNo, filters.accountId);
@@ -93,8 +159,29 @@ export function useOrdersController(options: { api?: OrdersApi; initialFilters?:
       setDetail({ phase: mapped.code === 'FORBIDDEN' ? 'forbidden' : 'error', orderNo, data: null, error: mapped });
     }
   }, [api, filters.accountId]);
-  const closeOrder = useCallback(() => { detailRequestId.current += 1; setDetail({ phase: 'idle', data: null, error: null }); }, []);
+  const closeOrder = useCallback(() => { detailRequestId.current += 1; detailOrderNoRef.current = undefined; setDetail({ phase: 'idle', data: null, error: null }); }, []);
+  const clearActionNotice = useCallback(() => { setActionNotice(null); }, []);
+  const retryAutoDelivery = useCallback((orderNo: string, accountId?: string): Promise<OrderAutoDeliveryRetryResult | null> => executeOrderRetryAutoDelivery({
+    orderNo,
+    accountId,
+    filtersAccountId: filters.accountId,
+    api,
+    retryingSet: retryingSet.current,
+    setRetrying: (targetOrderNo, active) => {
+      setRetryingOrderNos((previous) => {
+        if (active) return { ...previous, [targetOrderNo]: true };
+        if (!previous[targetOrderNo]) return previous;
+        const next = { ...previous };
+        delete next[targetOrderNo];
+        return next;
+      });
+    },
+    setNotice: (tone, message) => setActionNotice({ id: ++noticeId.current, tone, message }),
+    reload,
+    getCurrentDetailOrderNo: () => detailOrderNoRef.current,
+    openOrder,
+  }), [api, filters.accountId, openOrder, reload]);
   const setKeyword = useCallback((keyword: string) => setFilters((previous) => ({ ...previous, keyword, page: 1 })), []);
 
-  return { filters, setFilters, setKeyword, reload, refreshFromXianyu, syncing, syncError, openOrder, closeOrder, state, detail };
+  return { filters, setFilters, setKeyword, reload, refreshFromXianyu, syncing, syncError, retryingOrderNos, retryAutoDelivery, actionNotice, clearActionNotice, openOrder, closeOrder, state, detail };
 }

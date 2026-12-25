@@ -1,11 +1,22 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import type { ConversationVM } from '../types';
+import type { ConversationTradeRole, ConversationVM } from '../types';
 
-export function conversationDisplayName(conversation: Pick<ConversationVM, 'buyerDisplayName' | 'buyerRef'>): string {
-  return conversation.buyerDisplayName?.trim() || conversation.buyerRef?.trim() || '未知买家';
+export function conversationPeerRoleBadge(tradeRole?: ConversationTradeRole): { label: string; className: string } | undefined {
+  if (tradeRole === 'seller') return { label: '买家', className: 'seller' };
+  if (tradeRole === 'buyer') return { label: '卖家', className: 'buyer' };
+  if (tradeRole === 'unknown') return { label: '待确认', className: 'unknown' };
+  return undefined;
 }
 
-export function conversationInitial(conversation: Pick<ConversationVM, 'buyerDisplayName' | 'buyerRef'>): string {
+export function conversationDisplayName(conversation: Pick<ConversationVM, 'buyerDisplayName' | 'buyerRef' | 'tradeRole'>): string {
+  const name = conversation.buyerDisplayName?.trim() || conversation.buyerRef?.trim();
+  if (name) return name;
+  if (conversation.tradeRole === 'buyer') return '未知卖家';
+  if (conversation.tradeRole === 'unknown') return '未知对方';
+  return '未知买家';
+}
+
+export function conversationInitial(conversation: Pick<ConversationVM, 'buyerDisplayName' | 'buyerRef' | 'tradeRole'>): string {
   return conversationDisplayName(conversation).slice(0, 1).toUpperCase();
 }
 
@@ -46,7 +57,13 @@ export function ConversationList({ conversations, activeConversationId, onSelect
         <button type="button" data-conversation-id={conversation.conversationId} className={`messages-conversation-select${conversation.conversationId === activeConversationId ? ' active' : ''}`} onClick={() => onSelect(conversation.conversationId)}>
           <ConversationAvatar conversation={conversation} />
           <span className="messages-conversation-copy">
-            <strong>{conversationDisplayName(conversation)}</strong>
+            <span className="messages-conversation-title-row">
+              <strong>{conversationDisplayName(conversation)}</strong>
+              {(() => {
+                const badge = conversationPeerRoleBadge(conversation.tradeRole);
+                return badge ? <span className={`messages-role-badge ${badge.className}`}>{badge.label}</span> : null;
+              })()}
+            </span>
             <small>{conversation.lastMessagePreview || '暂无消息'}</small>
             <em>{conversation.itemTitle || '未关联商品'}</em>
           </span>

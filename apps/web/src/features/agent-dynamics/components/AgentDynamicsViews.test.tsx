@@ -74,4 +74,13 @@ describe('AgentDynamicsViews', () => {
     expect(html).toContain('技术追踪');
     expect(html).toContain('打开在线聊天');
   });
+
+  it('renders peer trade role tags for buyer and unknown conversations', () => {
+    const buyerRow: AgentDynamicsRunRowVM = { ...runRow, runId: 'run_buy', buyer: { name: '店铺卖家', tradeRole: 'buyer' } };
+    const unknownRow: AgentDynamicsRunRowVM = { ...runRow, runId: 'run_unk', buyer: { name: '待确认用户', tradeRole: 'unknown' } };
+    const html = renderToStaticMarkup(<RunsTable filters={filters} data={{ items: [buyerRow, unknownRow], total: 2, page: 1, pageSize: 10, totalPages: 1 }} onFilterChange={() => undefined} onOpenRun={() => undefined} onRetry={() => undefined} loading={false} error={null} />);
+    expect(html).toContain('时间 / 对方');
+    expect(html).toContain('>卖家<');
+    expect(html).toContain('>待确认<');
+  });
 });

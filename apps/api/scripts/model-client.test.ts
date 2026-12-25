@@ -1,11 +1,58 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ModelClientService, type ModelClient } from '../src/model-client.js';
+import { ModelClientService, type ModelClient, type ModelProviderCircuitEvent } from '../src/model-client.js';
 import { OpenAICompatibleModelClient, PiModelClientError } from '../src/pi-runtime.js';
 
 function reply(content: string, model = 'test-model') {
   return { content, model };
 }
+
+test('circuit events retain their original snapshot when persistence is delayed', async () => {
+  const events: ModelProviderCircuitEvent[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const service = new ModelClientService({
+    primary: { complete: async () => { throw new PiModelClientError('MODEL_TIMEOUT', 'test'); }, safeProbe: async () => ({ ok: true, latencyMs: 1 }) },
+    backup: { complete: async () => reply('backup') },
+    onStateChange: async state => { if (state.lastTransitionReason === 'MODEL_TIMEOUT') { entered(); await gate; } },
+    onCircuitEvent: event => { events.push(event); },
+  });
+  const request = service.complete({ messages: [{ role: 'user', content: 'test' }] });
+  await started;
+  await service.probeProvider('primary');
+  release();
+  await request;
+  const opened = events.find(event => event.state.lastTransitionReason === 'MODEL_TIMEOUT')!;
+  assert.equal(opened.state.state, 'OPEN');
+  assert.equal(opened.snapshot.providerStates.primary.state, 'OPEN');
+  assert.equal(opened.snapshot.stateRevision, 1);
+});
+
+test('audit failures do not block probe recovery or snapshot notifications', async () => {
+  let persisted = 0;
+  const service = new ModelClientService({
+    primary: { complete: async () => reply('ok'), safeProbe: async () => ({ ok: true, latencyMs: 1 }) },
+    onStateChange: () => { persisted++; },
+    onCircuitEvent: () => { throw new Error('audit unavailable'); },
+  });
+  assert.equal((await service.probeProvider('primary')).ok, true);
+  await service.complete({ messages: [{ role: 'user', content: 'test' }] });
+  assert.equal(persisted, 3);
+  assert.equal(service.getRuntimeSnapshot().providerStates.primary.state, 'CLOSED');
+});
+
+test('concurrent failures of an already open circuit do not duplicate the open event', async () => {
+  const events: ModelProviderCircuitEvent[] = [];
+  const service = new ModelClientService({
+    primary: { complete: async () => { throw new PiModelClientError('MODEL_TIMEOUT', 'test'); } },
+    backup: { complete: async () => reply('backup') },
+    onCircuitEvent: event => { events.push(event); },
+  });
+  await Promise.all([1, 2].map(() => service.complete({ messages: [{ role: 'user', content: 'test' }] })));
+  assert.deepEqual(events.map(event => event.state.state), ['OPEN']);
+});
 
 test('ModelClientService uses the primary provider when it succeeds', async () => {
   const calls: string[] = [];

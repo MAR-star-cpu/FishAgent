@@ -39,10 +39,36 @@ services:
     volumes:
       - object_storage_data:/data
 
+  tailscale-gateway:
+    build:
+      context: .
+      dockerfile: apps/tailscale-gateway/Dockerfile
+    restart: unless-stopped
+    init: true
+    environment:
+      TAILSCALE_GATEWAY_HOST: 0.0.0.0
+      TAILSCALE_GATEWAY_PORT: 18090
+      TAILSCALE_GATEWAY_SOCKS_PORT: 18091
+      TAILSCALE_GATEWAY_TOKEN: ${TAILSCALE_GATEWAY_TOKEN:-xianyu_tailscale_gateway_dev_only}
+      TAILSCALE_AUTHKEY: ${TAILSCALE_AUTHKEY:-}
+      TAILSCALE_STATE_ROOT: /var/lib/tailscale-gateway
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:18090:18090"
+      - "127.0.0.1:18091:18091"
+    volumes:
+      - tailscale_gateway_data:/var/lib/tailscale-gateway
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:18090/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
   api:
     profiles: [full]
     build:
-      context: ./apps/api
+      context: .
+      dockerfile: apps/api/Dockerfile
     init: true
     environment:
       NODE_ENV: production
@@ -51,6 +77,10 @@ services:
       REDIS_URL: ${REDIS_URL_DOCKER:-redis://redis:6379}
       COOKIE_SECURE: "false"
       CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+      TAILSCALE_GATEWAY_URL: ${TAILSCALE_GATEWAY_URL:-http://tailscale-gateway:18090}
+      TAILSCALE_GATEWAY_TOKEN: ${TAILSCALE_GATEWAY_TOKEN:-xianyu_tailscale_gateway_dev_only}
+      TAILSCALE_GATEWAY_PROXY_HOST: ${TAILSCALE_GATEWAY_PROXY_HOST:-tailscale-gateway}
+      TAILSCALE_GATEWAY_SOCKS_PORT: ${TAILSCALE_GATEWAY_SOCKS_PORT:-18091}
       XIANYU_PASSWORD_LOGIN_ENABLED: ${XIANYU_PASSWORD_LOGIN_ENABLED:-true}
       XIANYU_SYSTEM_USERS_FILE: /app/runtime-config/xianyu-system-users.json
       ALLOW_IN_MEMORY: "false"
@@ -80,7 +110,7 @@ services:
       AUTO_REPLY_POLICY_JSON: ${AUTO_REPLY_POLICY_JSON:-}
       AUTO_REPLY_POLICY_BOOTSTRAP_DEFAULT: ${AUTO_REPLY_POLICY_BOOTSTRAP_DEFAULT:-true}
       AUTO_REPLY_OUTCOME_REVIEW_WORKER_ENABLED: ${AUTO_REPLY_OUTCOME_REVIEW_WORKER_ENABLED:-true}
-      AUTO_REPLY_SEND_MODE: ${AUTO_REPLY_SEND_MODE:-simulate}
+      AUTO_REPLY_SEND_MODE: ${AUTO_REPLY_SEND_MODE:-live}
       AUTOMATION_BUYER_ALLOWLIST: ${AUTOMATION_BUYER_ALLOWLIST:-[]}
       PRODUCT_AUTOMATION_EXECUTION_MODE: ${PRODUCT_AUTOMATION_EXECUTION_MODE:-simulate}
       PRODUCT_AUTOMATION_LIVE_CONFIRMED: ${PRODUCT_AUTOMATION_LIVE_CONFIRMED:-false}
@@ -102,12 +132,17 @@ services:
   worker:
     profiles: [full]
     build:
-      context: ./apps/api
+      context: .
+      dockerfile: apps/api/Dockerfile
     init: true
     environment:
       XIANYU_IM_OWNER_URL: http://api:8080
       XIANYU_SYSTEM_USERS_FILE: /app/runtime-config/xianyu-system-users.json
       CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+      TAILSCALE_GATEWAY_URL: ${TAILSCALE_GATEWAY_URL:-http://tailscale-gateway:18090}
+      TAILSCALE_GATEWAY_TOKEN: ${TAILSCALE_GATEWAY_TOKEN:-xianyu_tailscale_gateway_dev_only}
+      TAILSCALE_GATEWAY_PROXY_HOST: ${TAILSCALE_GATEWAY_PROXY_HOST:-tailscale-gateway}
+      TAILSCALE_GATEWAY_SOCKS_PORT: ${TAILSCALE_GATEWAY_SOCKS_PORT:-18091}
       NODE_ENV: production
       DATABASE_URL: ${DATABASE_URL_DOCKER:-postgres://${POSTGRES_USER:-xianyu}:${POSTGRES_PASSWORD:-xianyu_dev_only}@postgres:5432/${POSTGRES_DB:-xianyu_agent}}
       REDIS_URL: ${REDIS_URL_DOCKER:-redis://redis:6379}
@@ -125,7 +160,7 @@ services:
       AUTO_REPLY_OUTCOME_REVIEW_WORKER_ENABLED: ${AUTO_REPLY_OUTCOME_REVIEW_WORKER_ENABLED:-true}
       RECORD_CLEANUP_BATCH_SIZE: ${RECORD_CLEANUP_BATCH_SIZE:-10000}
       RECORD_CLEANUP_POLL_MS: ${RECORD_CLEANUP_POLL_MS:-60000}
-      AUTO_REPLY_SEND_MODE: ${AUTO_REPLY_SEND_MODE:-simulate}
+      AUTO_REPLY_SEND_MODE: ${AUTO_REPLY_SEND_MODE:-live}
       AUTOMATION_BUYER_ALLOWLIST: ${AUTOMATION_BUYER_ALLOWLIST:-[]}
       PRODUCT_AUTOMATION_EXECUTION_MODE: ${PRODUCT_AUTOMATION_EXECUTION_MODE:-simulate}
       PRODUCT_AUTOMATION_LIVE_CONFIRMED: ${PRODUCT_AUTOMATION_LIVE_CONFIRMED:-false}
@@ -144,3 +179,4 @@ volumes:
   object_storage_data:
   browser_data:
   pi_skill_data:
+  tailscale_gateway_data:

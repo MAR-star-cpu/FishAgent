@@ -6,6 +6,9 @@ import { createCredentialApi, createMockAutoReplyAgentSettingsApi, createMockCre
 import { resolveRuntimeApi } from '../../../api/runtime';
 import { useAutoReplyAgentSettingsController } from '../agent-settings-controller';
 import { AutoReplyAgentPanel } from './AutoReplyAgentPanel';
+import { createMockAccountProxyApi, type AccountProxyApi } from '../proxy-api';
+import { useAccountProxySettingsController } from '../proxy-controller';
+import { AccountProxyPanel } from './AccountProxyPanel';
 import { useCredentialController } from '../controller';
 import type { CredentialRefVM } from '../types';
 import { OpenAISettingsPanel } from './OpenAISettingsPanel';
@@ -16,25 +19,55 @@ import { InputField } from '../../../shared/ui/InputField';
 import { InvitePanel } from './InvitePanel';
 import './settings.css';
 
-type TabKey = 'autoReply' | 'model' | 'invites';
+type TabKey = 'autoReply' | 'model' | 'proxy' | 'invites';
 
 const tabs: Array<{ id: TabKey; label: string; mobileLabel: string; meta: string }> = [
   { id: 'autoReply', label: '自动回复 Agent', mobileLabel: 'Agent', meta: 'Buyer Agent' },
   { id: 'model', label: 'OpenAI API', mobileLabel: '模型', meta: 'ModelClient' },
+  { id: 'proxy', label: '网络代理', mobileLabel: '代理', meta: 'Tailscale / Proxy' },
   { id: 'invites', label: '邀请码管理', mobileLabel: '邀请码', meta: 'Admin Only' },
 ];
 
-export function SettingsPage({ adminRole, inviteApi, api: providedApi, agentApi: providedAgentApi, openaiApi: providedOpenaiApi, modelApi: providedModelApi }: { adminRole?: string; inviteApi: InviteApi; api?: CredentialApi; agentApi?: AutoReplyAgentSettingsApi; openaiApi?: OpenAISettingsApi; modelApi?: ModelProviderApi }) {
-  const { accounts, accountsLoading, accountsError, currentAccountId, setCurrentAccountId } = useAccountContext();
+export function SettingsPage({ adminRole, inviteApi, api: providedApi, agentApi: providedAgentApi, openaiApi: providedOpenaiApi, modelApi: providedModelApi, proxyApi: providedProxyApi }: { adminRole?: string; inviteApi: InviteApi; api?: CredentialApi; agentApi?: AutoReplyAgentSettingsApi; openaiApi?: OpenAISettingsApi; modelApi?: ModelProviderApi; proxyApi?: AccountProxyApi }) {
+  const { accounts, accountsLoading, accountsError, currentAccountId, setCurrentAccountId, refreshAccounts } = useAccountContext();
   const api = useMemo(() => providedApi ?? createCredentialApiFromRuntime(), [providedApi]);
   const agentApi = useMemo(() => resolveRuntimeApi(providedAgentApi, createMockAutoReplyAgentSettingsApi, 'AUTO_REPLY_AGENT_API_NOT_PROVIDED'), [providedAgentApi]);
   const openaiApi = useMemo(() => resolveRuntimeApi(providedOpenaiApi, createMockOpenAISettingsApi, 'OPENAI_SETTINGS_API_NOT_PROVIDED'), [providedOpenaiApi]);
   const modelApi = useMemo(() => providedModelApi ?? createEmptyModelProviderApi(), [providedModelApi]);
+  const proxyApi = useMemo(() => resolveRuntimeApi(providedProxyApi, createMockAccountProxyApi, 'ACCOUNT_PROXY_API_NOT_PROVIDED'), [providedProxyApi]);
   const [activeTab, setActiveTab] = useState<TabKey>('autoReply');
   const [editor, setEditor] = useState<'create' | 'edit' | 'rotate' | null>(null);
   const [selectedCredential, setSelectedCredential] = useState<CredentialRefVM | undefined>();
   const controller = useCredentialController({ api, accountId: currentAccountId });
   const agentController = useAutoReplyAgentSettingsController(agentApi, currentAccountId);
+  const proxyController = useAccountProxySettingsController(proxyApi, currentAccountId);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const requestedTab = params.get('tab');
+    const requestedAccountId = params.get('accountId');
+    let consumed = false;
+    if (requestedTab === 'proxy' || requestedTab === 'model' || requestedTab === 'autoReply' || (requestedTab === 'invites' && adminRole === 'admin')) {
+      setActiveTab(requestedTab);
+      params.delete('tab');
+      consumed = true;
+    }
+    if (requestedAccountId) {
+      if (accountsLoading) return;
+      const target = accounts.find((account) => account.id === requestedAccountId);
+      if (target && currentAccountId !== target.id) {
+        void setCurrentAccountId(target.id);
+      }
+      params.delete('accountId');
+      consumed = true;
+    }
+    if (consumed) {
+      const search = params.toString();
+      const nextUrl = `${window.location.pathname}${search ? `?${search}` : ''}${window.location.hash}`;
+      window.history.replaceState(window.history.state, '', nextUrl);
+    }
+  }, [accounts, accountsLoading, adminRole, currentAccountId, setCurrentAccountId]);
 
   useEffect(() => {
     if (accountsLoading || accountsError || currentAccountId) return;
@@ -54,16 +87,34 @@ export function SettingsPage({ adminRole, inviteApi, api: providedApi, agentApi:
     <section className="page-stack settings-page" data-settings-page>
       <div className="settings-grid">
         <aside className="card settings-tabs" aria-label="设置分类">
-          {tabs.filter((tab) => tab.id !== 'invites' || adminRole === 'admin').map((tab) => <button key={tab.id} type="button" className={activeTab === tab.id ? 'active' : ''} onClick={() => setActiveTab(tab.id)}><span className="settings-tab-label">{tab.label}</span><span className="settings-tab-mobile-label">{tab.mobileLabel}</span><small>{tab.meta}</small></button>)}
+          {tabs.filter((tab) => tab.id !== 'invites' || adminRole === 'admin').map((tab) => <button key={tab.id} type="button" data-testid={`settings-tab-${tab.id}`} className={activeTab === tab.id ? 'active' : ''} onClick={() => setActiveTab(tab.id)}><span className="settings-tab-label">{tab.label}</span><span className="settings-tab-mobile-label">{tab.mobileLabel}</span><small>{tab.meta}</small></button>)}
         </aside>
         <div className="settings-active">
-          {activeTab === 'invites' ? <InvitePanel api={inviteApi} /> : accountsLoading || accountsError || !currentAccountId ? <AccountContextState /> : activeTab === 'autoReply' ? <AutoReplyAgentPanel key={currentAccountId ?? ""} controller={agentController} accountName={selectedAccount?.displayName} accountId={currentAccountId} /> : <OpenAISettingsPanel key={currentAccountId ?? ""} accountId={currentAccountId ?? ''} accountName={selectedAccount?.displayName} api={openaiApi} modelApi={modelApi} accountsLoading={accountsLoading} accountsError={accountsError} />}
+          {activeTab === 'invites'
+            ? <InvitePanel api={inviteApi} />
+            : accountsLoading || accountsError || !currentAccountId
+              ? <AccountContextState />
+              : activeTab === 'autoReply'
+                ? <AutoReplyAgentPanel key={currentAccountId ?? ''} controller={agentController} accountName={selectedAccount?.displayName} accountId={currentAccountId} />
+                : activeTab === 'proxy'
+                  ? <AccountProxyPanel key={currentAccountId ?? ''} controller={proxyController} accountName={selectedAccount?.displayName} accountId={currentAccountId} onSaved={() => { void refreshAccounts(); }} />
+                  : <OpenAISettingsPanel key={currentAccountId ?? ''} accountId={currentAccountId ?? ''} accountName={selectedAccount?.displayName} api={openaiApi} modelApi={modelApi} accountsLoading={accountsLoading} accountsError={accountsError} />}
         </div>
       </div>
       {editor && <CredentialEditor mode={editor} accountId={currentAccountId ?? ''} credential={selectedCredential} onClose={() => { setEditor(null); setSelectedCredential(undefined); }} onCreate={controller.create} onUpdate={controller.update} onRotate={controller.rotate} />}
-      <nav className="settings-mobile-bottom" aria-label="移动端设置导航">{tabs.filter((tab) => tab.id !== 'invites' || adminRole === 'admin').slice(0, 4).map((tab) => <button key={tab.id} type="button" className={activeTab === tab.id ? 'active' : ''} onClick={() => setActiveTab(tab.id)}><span>{tab.id === 'model' ? '◌' : tab.id === 'invites' ? '✦' : '≡'}</span><small>{tab.mobileLabel}</small></button>)}</nav>
+      <nav className="settings-mobile-bottom" aria-label="移动端设置导航">{tabs.filter((tab) => tab.id !== 'invites' || adminRole === 'admin').slice(0, 4).map((tab) => <button key={tab.id} type="button" className={activeTab === tab.id ? 'active' : ''} aria-current={activeTab === tab.id ? 'page' : undefined} onClick={() => setActiveTab(tab.id)}><SettingsTabIcon tab={tab.id} /><small>{tab.mobileLabel}</small></button>)}</nav>
     </section>
   );
+}
+
+function SettingsTabIcon({ tab }: { tab: TabKey }) {
+  const paths: Record<TabKey, string> = {
+    autoReply: 'M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4.5 4v-4A2.5 2.5 0 0 1 4 12.5z',
+    model: 'M9 3v3m6-3v3M9 18v3m6-3v3M3 9h3m-3 6h3m12-6h3m-3 6h3M7 7h10v10H7z',
+    proxy: 'M4 8h15m-3-3 3 3-3 3M20 16H5m3-3-3 3 3 3',
+    invites: 'M4 8a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2a2 2 0 1 0 0 4v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2a2 2 0 1 0 0-4zm8-2v12',
+  };
+  return <svg className="settings-mobile-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d={paths[tab]} /></svg>;
 }
 
 function createEmptyModelProviderApi(): ModelProviderApi {
@@ -126,6 +177,7 @@ function ReferencePanel({ tab }: { tab: TabKey }) {
   const content: Record<Exclude<TabKey, 'credentials'>, { title: string; description: string; rows: Array<[string, string, string]> }> = {
     autoReply: { title: '自动回复 Agent', description: '买家侧 Agent 配置已独立保存，保存后下一条消息读取最新配置。', rows: [['配置范围', '买家侧自动回复', '独立'], ['工具权限', '四个只读工具', '受控'], ['发送模式', '模拟发送 / 白名单真实发送', '策略'] ] },
     model: { title: 'OpenAI API 兼容模型配置', description: 'ModelClient 只消费 CredentialRef，不在页面回显明文 API Key。', rows: [['当前配置', 'openai-compatible / primary', '已脱敏'], ['Secret', 'secret_store_ref:model_api_key_primary', '不可查看'], ['生效规则', '保存后由运行时读取引用', '受控'] ] },
+    proxy: { title: '账号网络代理', description: '按账号独立配置 Tailscale / SOCKS5h / HTTP 代理，强制隔离且不回退直连。', rows: [['传输范围', 'MTOP / IM / 登录 / 验证浏览器', '账号隔离'], ['失败策略', 'Fail-Closed 阻断直连', '强约束'], ['验证边界', '开启代理自动禁用前端原生验证', '一致出口'] ] },
     invites: { title: '安全输出校验', description: '买家输入按不可信内容处理，凭证、Cookie 和内部配置永不进入买家链路。', rows: [['Prompt Injection', '拦截', '高优先级'], ['凭证泄露', '拦截', '高优先级'], ['非订单交付', '按订单条件校验', '策略'] ] },
   };
   const panel = content[tab];

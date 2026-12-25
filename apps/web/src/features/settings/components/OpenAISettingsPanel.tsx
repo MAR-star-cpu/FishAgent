@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { SelectField } from '../../../shared/ui/SelectField';
 import { Button } from '../../../shared/ui/Button';
 import { InputField } from '../../../shared/ui/InputField';
+import { OpenAIRoutingConfirmModal } from './OpenAIRoutingConfirmModal';
 import type { OpenAISettingsApi } from '../api';
 import { useOpenAISettingsController } from '../openai-controller';
 import type { ModelProviderApi, ProviderModelVM } from '../model-provider-api';
@@ -87,6 +88,7 @@ export function OpenAISettingsPanel(props: { accountId: string; accountName?: st
   const [testError, setTestError] = useState<Record<OpenAIConfigRole, string | null>>({ primary: null, backup: null });
   const [routingBusy, setRoutingBusy] = useState(false);
   const [routingError, setRoutingError] = useState<string | null>(null);
+  const [pendingRoutingConfirm, setPendingRoutingConfirm] = useState<{ mode: 'manual_primary' | 'manual_backup'; role: 'primary' | 'backup' } | null>(null);
   const [modelOptions, setModelOptions] = useState<Record<OpenAIConfigRole, OpenAIModelOption[]>>({ primary: [], backup: [] });
   const [modelPhase, setModelPhase] = useState<Record<OpenAIConfigRole, ModelLoadPhase>>({ primary: 'idle', backup: 'idle' });
   const modelLoadedKey = useRef<Record<OpenAIConfigRole, string | undefined>>({ primary: undefined, backup: undefined });
@@ -125,16 +127,20 @@ export function OpenAISettingsPanel(props: { accountId: string; accountName?: st
     });
   }, [controller.state.data]);
 
+  useEffect(() => {
+    setPendingRoutingConfirm(null);
+  }, [props.accountId]);
+
   const configured = useMemo(() => Object.values(forms).filter((item) => item.id), [forms]);
   const runtime = controller.state.data?.runtime;
 
-  async function updateRouting(mode: 'auto' | 'manual_primary' | 'manual_backup', forceProbe = false) {
+  async function updateRouting(mode: 'auto' | 'manual_primary' | 'manual_backup', forceProbe = false, skipConfirm = false) {
     if (!runtime || runtime.feature_enabled === false) return;
     const role = mode === 'manual_primary' ? 'primary' : mode === 'manual_backup' ? 'backup' : undefined;
     const targetState = role ? runtime.provider_states[role]?.state : undefined;
-    if (role && targetState === 'OPEN') {
-      const confirmed = typeof window === 'undefined' || typeof window.confirm !== 'function' ? true : window.confirm(`当前${role === 'primary' ? '主' : '备'} Provider 处于 OPEN 熔断状态，切换后会快速回退到可用 Provider。仍要切换吗？`);
-      if (!confirmed) return;
+    if (role && targetState === 'OPEN' && !skipConfirm) {
+      setPendingRoutingConfirm({ mode: role === 'primary' ? 'manual_primary' : 'manual_backup', role });
+      return;
     }
     setRoutingBusy(true); setRoutingError(null);
     try {
@@ -263,6 +269,7 @@ export function OpenAISettingsPanel(props: { accountId: string; accountName?: st
       {controller.state.phase === 'saved' && <div className="settings-save-toast" role="status">{controller.state.lastAction === 'backup' ? '备用 API 配置已保存。' : '当前 API 配置已保存。'}</div>}
     </article>
     {configured.length === 0 && props.accountId && controller.state.phase === 'empty' && <div className="settings-state empty"><strong>尚未配置主/备模型</strong><span>分别填写两张配置卡并点击测试连通性、保存。</span></div>}
+    {pendingRoutingConfirm && <OpenAIRoutingConfirmModal role={pendingRoutingConfirm.role} busy={routingBusy} onCancel={() => setPendingRoutingConfirm(null)} onConfirm={() => { const next = pendingRoutingConfirm; setPendingRoutingConfirm(null); void updateRouting(next.mode, false, true); }} />}
   </div>;
 }
 

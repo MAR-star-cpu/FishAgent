@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { ProductKnowledgeBaseActionVM } from '../api';
 import type { ProductMutationError, ProductVM } from '../types';
+import { useEscapeDismiss } from '../../../shared/ui/useEscapeDismiss';
 import { TextAreaField } from '../../../shared/ui/TextAreaField';
 
 export function ProductKnowledgeBaseModal({ product, saving, error, onClose, onSave, onGenerateFromConversations, onOptimizeKnowledgeBase }: {
@@ -33,6 +34,10 @@ export function ProductKnowledgeBaseModal({ product, saving, error, onClose, onS
     if (dirty) setConfirmClose(true);
     else onClose();
   };
+  useEscapeDismiss(!saving, () => {
+    if (confirmClose) setConfirmClose(false);
+    else requestClose();
+  });
 
   const save = async () => {
     if (saving) return;

@@ -203,7 +203,10 @@ test('scaled pointer/touch input maps to the original page and JPEG excludes adj
       return Array.from(ctx.getImageData(canvas.width - 2, 25, 1, 1).data);
     });
     assert.ok(pixel[0] < 20 && pixel[1] > 170 && pixel[2] < 20, `crop leaked adjacent pixels: ${pixel}`);
-    await view.touchscreen.tap(173, 45); await Promise.all(inputs);
+    await view.touchscreen.tap(173, 45);
+    const tapDeadline = Date.now() + 2_000;
+    while (inputs.length < 2 && Date.now() < tapDeadline) await new Promise(resolve => setTimeout(resolve, 10));
+    await Promise.all(inputs);
     assert.match(await page.evaluate(() => (document.getElementById('fixture-events') as HTMLInputElement).value), /down:true:10[89],up,/);
     await remote.close();
     await assert.rejects(remote.pointer({ ...frame, type: 'down', x: .5, y: .5, sequence: ++sequence }, async () => true), /STALE|CLOSED/);

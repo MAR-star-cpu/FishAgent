@@ -12,16 +12,28 @@ const entry = `
 import React from 'react';import {createRoot} from 'react-dom/client';
 import {VerificationProvider,useVerification} from '/src/features/verification/VerificationProvider.tsx';
 import {createHttpClient} from '/src/api/http.ts';
-import {session} from '/src/features/verification/test-fixtures.ts';import '/src/styles.css';
-const key=new URLSearchParams(location.search).get('key');let sockets=0,round=0;
+import {session} from '/src/features/verification/test-fixtures.ts';
+import {ToastProvider} from '/src/shared/ui/ToastProvider.tsx';
+import {AccountContextProvider} from '/src/app/account-context.tsx';
+import {AccountRiskFeedback} from '/src/app/AccountRiskFeedback.tsx';
+import {AccountsPage} from '/src/features/accounts/components/AccountsPage.tsx';
+import '/src/styles.css';
+const params=new URLSearchParams(location.search);const key=params.get('key');const view=params.get('view');let sockets=0,round=0;
 class Socket{static OPEN=1;readyState=1;constructor(){sockets++;document.documentElement.setAttribute('data-sockets',String(sockets));setTimeout(()=>this.onopen?.(),0);}send(){}close(){this.readyState=3;}}
 window.WebSocket=Socket;
 function Probe(){const ctx=useVerification();return React.createElement(React.Fragment,null,
  React.createElement('output',{'data-testid':'enabled'},String(ctx.enabled)),
+ React.createElement('output',{'data-testid':'availability'},String(ctx.availability)),
  React.createElement('button',{onClick:()=>ctx.update(session({id:'round-'+(++round),state:'preparing',serverTime:Date.now(),createdAt:Date.now(),expiresAt:Date.now()+60000}))},'新增验证'))}
 const http=createHttpClient({baseUrl:'/_availability/'+key});
 const transport={...http,get:async path=>{try{return await http.get(path);}finally{setTimeout(()=>document.documentElement.setAttribute('data-http-settled','true'),0);}}};
-createRoot(document.getElementById('root')).render(React.createElement(VerificationProvider,{transport},React.createElement(Probe)));
+const riskAccount={id:'acc-risk-1',platform:'xianyu',sellerRef:'seller-risk-1',displayName:'测试店铺',status:'verification_required',riskCode:'RGV587',connection:{status:'unknown'},enabled:true,aiEnabled:true,credentialState:'active',version:1,updatedAt:'2026-12-22T02:38:58.000Z'};
+const accountsApi={list:async()=>({items:[riskAccount],total:1,page:1,pageSize:20,totalPages:1}),listRiskNotifications:async()=>[{id:'n-1',accountId:'acc-risk-1',eventType:'verification_required',createdAt:'2026-12-22T02:38:58.000Z'}],acknowledgeRiskNotifications:async()=>undefined,remove:async()=>undefined};
+createRoot(document.getElementById('root')).render(
+ view==='accounts'
+  ? React.createElement(ToastProvider,null,React.createElement(AccountContextProvider,{api:accountsApi},React.createElement(VerificationProvider,{transport},React.createElement(AccountRiskFeedback,{onViewAccounts:()=>{}}),React.createElement(AccountsPage,{api:accountsApi}),React.createElement(Probe))))
+  : React.createElement(VerificationProvider,{transport},React.createElement(Probe))
+);
 `;
 let vite: ViteDevServer, browser: Browser, baseUrl = '', cacheDir = '', nextKey = 0;
 const requests = new Map<string, number>();
@@ -62,10 +74,10 @@ afterAll(async () => {
     await rm(path, { recursive: true, force: true });
   }
 });
-async function pageFor(mode: string, viewport = { width: 1440, height: 900 }): Promise<{ page: Page; key: string }> {
+async function pageFor(mode: string, viewport = { width: 1440, height: 900 }, view?: 'accounts'): Promise<{ page: Page; key: string }> {
   const page = await browser.newPage({ viewport }), key = `${mode}--${++nextKey}`;
   const response = page.waitForResponse(value => value.url().includes('/_availability/'));
-  await page.goto(`${baseUrl}__availability.html?key=${key}`); await response;
+  await page.goto(`${baseUrl}__availability.html?key=${key}${view ? `&view=${view}` : ''}`); await response;
   await page.locator('html[data-http-settled="true"]').waitFor();
   return { page, key };
 }
@@ -75,6 +87,7 @@ it.each(['disabled', 'missing'])('silently hides an unavailable feature (%s) wit
     expect(await page.locator('.verification-entry').count()).toBe(0);
     expect(await page.locator('.verification-modal').count()).toBe(0);
     expect(await page.getByTestId('enabled').textContent()).toBe('false');
+    expect(await page.getByTestId('availability').textContent()).toBe('disabled');
     expect(await page.locator('html').getAttribute('data-sockets')).toBeNull();
     expect(requests.get(key)).toBe(1);
   } finally { await page.close(); }
@@ -93,6 +106,28 @@ it.each([{ width: 1440, height: 900 }, { width: 390, height: 844 }])('keeps real
     await page.getByRole('button', { name: '关闭验证提示', exact: true }).click();
     await page.locator('.verification-entry').waitFor({ state: 'detached' });
     expect(await page.getByTestId('enabled').textContent()).toBe('false');
+    expect(await page.getByTestId('availability').textContent()).toBe('unavailable');
+  } finally { await page.close(); }
+}, 30_000);
+it.each([{ width: 1440, height: 900 }, { width: 390, height: 844 }])('shows explicit manual verification guidance on AccountsPage and risk toast when remote verification is disabled at $width px', async viewport => {
+  const { page } = await pageFor('disabled', viewport, 'accounts');
+  try {
+    await page.getByTestId('accounts-manual-verification-guide').waitFor();
+    const guideText = await page.getByTestId('accounts-manual-verification-guide').textContent();
+    expect(guideText).toContain('当前未开启网页内远程验证');
+    expect(guideText).toContain('Cookie 登录');
+    await page.locator('.app-toast').waitFor();
+    const toastText = await page.locator('.app-toast').textContent();
+    expect(toastText).toContain('当前未开启网页内远程验证');
+    expect(toastText).not.toContain('查看账号的验证进度');
+    const geometry = await page.getByTestId('accounts-manual-verification-guide').evaluate(el => {
+      const box = el.getBoundingClientRect();
+      return { left: box.left, right: box.right, width: innerWidth, overflow: document.documentElement.scrollWidth > innerWidth };
+    });
+    expect(geometry.left).toBeGreaterThanOrEqual(0);
+    expect(geometry.right).toBeLessThanOrEqual(geometry.width + 1);
+    expect(geometry.overflow).toBe(false);
+    await page.screenshot({ path: join(tmpdir(), `xianyu-accounts-manual-verification-guide-${viewport.width}.png`) });
   } finally { await page.close(); }
 }, 30_000);
 it('retries once, disables the pending retry and clears the error after recovery', async () => {

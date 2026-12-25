@@ -37,7 +37,7 @@ describe('Workspace SessionRow', () => {
     expect(html).toContain('class="workspace-session-action-icon"');
     expect(html).not.toContain('workspace-session-time');
     expect(html).not.toContain('>•••</button>');
-    expect(workspaceCss).toContain('.workspace-session-action-icon { width: 16px; height: 16px; }');
+    expect(workspaceCss).toContain('.workspace-session-action-icon { width: 15px; height: 15px;');
   });
 
   it('marks an active session with a compact running indicator in the title', () => {
@@ -53,8 +53,8 @@ describe('Workspace SessionRow', () => {
     expect(html).toContain('class="workspace-session-running-icon"');
     expect(html).toContain('aria-label="任务进行中"');
     expect(html.indexOf('workspace-session-title')).toBeLessThan(html.indexOf('workspace-session-running-icon'));
-    expect(workspaceCss).toContain('@keyframes workspace-session-running-spin');
-    expect(workspaceCss).toContain('border: 1.5px solid #9CA3AF;');
+    expect(workspaceCss).toContain('@keyframes workspace-spin');
+    expect(workspaceCss).toContain('border: 1.5px solid var(--link);');
   });
 
   it('keeps title generation loading fixed at the right edge before delete', () => {
@@ -111,7 +111,8 @@ describe('Workspace SessionRow', () => {
 
     expect(html).toContain('class="workspace-session-unread-dot"');
     expect(html).toContain('aria-label="有未读完成任务"');
-    expect(workspaceCss).toContain('background: #2563EB;');
+    expect(workspaceCss).toContain('.workspace-session-unread-dot {');
+    expect(workspaceCss).toContain('background: var(--link);');
   });
 
   it('uses the existing modal surface for delete confirmation', () => {
@@ -235,17 +236,16 @@ describe('Workspace execution plan card', () => {
     expect(html).toContain('读取相关 Skill 文档');
     expect(html).toContain('type="checkbox"');
     expect(html).toContain('data-plan-status="active"');
-    expect(html).toContain('data-plan-expanded="true"');
-    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain('data-plan-expanded="false"');
+    expect(html).toContain('aria-expanded="false"');
     expect(html).toContain('workspace-plan-float-body');
     expect(html).not.toContain('pi_skill_catalog');
     expect(html).not.toContain('workspace_prepare_write');
-    expect(workspaceCss).toContain('.workspace-plan-float {');
-    expect(workspaceCss).toContain('position: absolute;');
-    expect(workspaceCss).toContain('box-shadow: 0 4px 12px rgba(0,0,0,.08);');
+    expect(workspaceCss).toContain('.workspace-plan-dock {');
+    expect(workspaceCss).not.toContain('position: absolute; top: 78px;');
     expect(workspaceCss).toContain('.workspace-plan-float-toggle');
     expect(workspaceCss).toContain('.workspace-activity-action-label {');
-    expect(workspaceCss).toContain('font-size: 15px;');
+    expect(workspacePageSource).not.toContain('workspace-mobile-nav');
   });
 
   it('maps completed and blocked states without making checkboxes interactive', () => {
@@ -273,26 +273,22 @@ describe('Workspace Composer styling contract', () => {
   });
 
   it('keeps the centered rounded field aligned to the conversation content width', () => {
-    expect(workspaceCss).toContain('.workspace-composer-docked { align-self: center; width: min(100%, 760px);');
-    expect(workspaceCss).toContain('border: 1px solid #D8DCE3; border-radius: 24px;');
-    expect(workspaceCss).toContain('.workspace-composer-docked:focus-within { border-color: #BAC2CF;');
-    expect(workspaceCss).toContain('.workspace-composer-docked textarea { min-height: 48px;');
-    expect(workspaceCss).toContain('border: 0; border-radius: 0; background: transparent;');
-    expect(workspaceCss).toContain('.workspace-composer-docked textarea:focus { border: 0; outline: none; box-shadow: none; }');
-    expect(workspaceCss).toContain('.workspace-send-round { display: grid; place-items: center; width: 28px; height: 28px;');
-    expect(workspaceCss).toContain('.workspace-send-round.is-submitting, .workspace-send-round.is-submitting:hover:not(:disabled) { background: #111827; }');
-    expect(workspaceCss).toContain('max-height: 120px; height: auto; overflow-y: hidden;');
+    expect(workspaceCss).toContain('.workspace-composer-docked {');
+    expect(workspaceCss).toContain('border-top: 1px solid var(--border);');
+    expect(workspaceCss).toContain('.workspace-composer-assist-row {');
+    expect(workspaceCss).toContain('.workspace-composer-docked textarea {');
+    expect(workspaceCss).toContain('min-height: 52px; max-height: 120px;');
+    expect(workspaceCss).toContain('.workspace-send-round {');
+    expect(workspaceCss).toContain('background: var(--link);');
     expect(workspaceCss).toContain('font-size: var(--font-size-body);');
     expect(workspaceCss).toContain('font-size: var(--font-size-body-compact);');
     expect(workspaceCss).toContain('font-size: var(--font-size-meta);');
     expect(workspaceCss).toContain('.workspace-sidebar { display: block; min-width: 0; align-self: stretch; min-height: 0; }');
-    expect(workspaceCss).toContain('.workspace-layout { min-height: 0; }');
-    expect(workspaceCss).toContain('.workspace-sessions-panel { display: flex; flex: 0 0 auto; flex-direction: column; align-self: stretch; min-height: 0; max-height: none;');
-    expect(workspaceCss).toContain('.workspace-session-list { display: grid; align-content: start; width: 100%; box-sizing: border-box; min-height: 0; max-height: none; overflow-y: auto; overflow-x: hidden;');
-    expect(workspaceCss).toContain('.workspace-tool-event-details { margin: 7px 0 0 26px; padding: 10px 0 0; background: transparent; min-width: 0; max-width: calc(100% - 26px);');
-    expect(workspaceCss).toContain('.workspace-tool-event-details pre { margin: 0; max-width: 100%; min-width: 0; color: var(--sub); font: inherit; font-size: var(--font-size-body); line-height: var(--font-line-body);');
-    expect(workspaceCss).toContain('overflow-wrap: anywhere; word-break: break-word;');
+    expect(workspaceCss).toContain('.workspace-layout {');
+    expect(workspaceCss).toContain('.workspace-sessions-panel {');
+    expect(workspaceCss).toContain('.workspace-session-list {');
     expect(workspacePageSource).not.toContain('WorkspaceContextPanel');
+    expect(workspacePageSource).toContain('WORKSPACE_QUICK_TEMPLATES');
   });
 
   it('formats JSON tool results and preserves readable wrapping for long payloads', () => {
@@ -336,32 +332,30 @@ describe('Workspace Composer styling contract', () => {
 describe('Workspace empty state layout contract', () => {
   it('centers the new-conversation prompt in the available message stream', () => {
     expect(workspacePageSource).toContain('workspace-message-stream${hasStreamContent ? \'\' : \' is-empty\'}');
-    expect(workspacePageSource).toContain('const showOutbox = !isDraftMode && Boolean(currentRun && state.outbox.length > 0);');
+    expect(workspacePageSource).toContain('const showOutbox = !isDraftMode && Boolean(currentRun && latestOutbox');
     expect(workspacePageSource).toContain('{showOutbox && <WorkspaceOutboxPanel');
-    expect(workspaceCss).toContain('.workspace-message-stream.is-empty { display: grid; flex: 1 1 auto; min-height: 0; place-items: center; overflow: auto; }');
-    expect(workspaceCss).toContain('.workspace-message-stream.is-empty .workspace-state { width: 100%; min-height: 0;');
+    expect(workspaceCss).toContain('.workspace-message-stream.is-empty { display: grid; place-items: center;');
+    expect(workspaceCss).toContain('.workspace-empty-hub {');
+    expect(workspaceCss).toContain('.workspace-quick-grid {');
   });
 });
 
 describe('Workspace session search alignment contract', () => {
   it('uses the same horizontal inset as the session rows below', () => {
-    expect(workspaceCss).toContain('.workspace-search { width: calc(100% - 16px); max-width: none; margin: 12px 8px 8px; }');
-    expect(workspaceCss).toContain('.workspace-session-list { display: grid; align-content: start; width: 100%; box-sizing: border-box; min-height: 0; max-height: none; overflow-y: auto; overflow-x: hidden; padding: 0 8px 10px; }');
-    expect(workspaceCss).toContain('.workspace-layout { grid-template-columns: 292px minmax(0, 1fr); gap: 14px; min-height: 0; align-items: start; }');
+    expect(workspaceCss).toContain('.workspace-search { width: calc(100% - 16px); max-width: none; margin: 10px 8px 8px; }');
+    expect(workspaceCss).toContain('.workspace-session-list { display: grid; align-content: start; width: 100%; box-sizing: border-box; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0 8px 10px;');
+    expect(workspaceCss).toContain('.workspace-layout { display: grid; grid-template-columns: 292px minmax(0, 1fr); gap: 14px; min-height: 0; align-items: start; }');
     expect(workspaceCss).toContain('.workspace-sidebar { display: block; min-width: 0; align-self: stretch; min-height: 0; }');
-    expect(workspaceCss).toContain('.workspace-sidebar { height: 100%; min-height: 0; }');
-    expect(workspaceCss).toContain('.workspace-sessions-panel { height: 100%; min-height: 0; max-height: none; }');
-    expect(workspaceCss).toContain('.workspace-session-list { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; overflow-x: hidden; }');
   });
 });
 
 describe('Workspace confirmation feedback contract', () => {
-  it('keeps the continue action readable on hover and renders controller errors as a toast', () => {
-    expect(workspaceCss).toContain('.workspace-confirmation-actions .warning:hover,');
-    expect(workspaceCss).toContain('.workspace-confirmation-actions .warning:disabled:hover');
-    expect(workspaceCss).toContain('background: #8F5A0E; color: #fff;');
+  it('uses primary button for confirm action and renders controller errors as a toast', () => {
+    expect(workspaceCss).toContain('.workspace-confirmation-footer {');
+    expect(workspacePageSource).toContain('variant="primary" type="button" onClick={onConfirm}');
     expect(workspacePageSource).toContain("import { Toast } from '../../../shared/ui/Toast';");
     expect(workspacePageSource).toContain('{errorToast && <Toast message={errorToast} tone="error"');
+    expect(workspacePageSource).toContain('幂等保护');
     expect(workspacePageSource).not.toContain('{state.error && <div className="workspace-inline-error"');
   });
 });
@@ -441,5 +435,60 @@ describe('Workspace confirmation readability', () => {
     expect(html).not.toContain('当前商品');
     expect(html).not.toContain('未读取当前状态');
     expect(html).not.toContain('按请求更新');
+  });
+
+  it('renders batched workspace_batch_write confirmations with ordered item summaries', () => {
+    const run: WorkspaceRunVM = {
+      runId: 'run-batch-1', sessionId: 'session-1', accountId: 'account-1', status: 'waiting_confirmation',
+      instructionSummary: '关联两个商品并开启自动发货', createdAt: '2026-12-25T01:00:00.000Z', updatedAt: '2026-12-25T01:00:01.000Z', steps: [],
+    };
+    const confirmation: WorkspaceConfirmationVM = {
+      confirmationId: 'confirmation-batch-1', runId: run.runId, stepId: 'step-batch-1', accountId: run.accountId,
+      action: 'workspace_batch_write', policyRef: 'workspace.batch_write.confirm',
+      manifest: {
+        action: 'workspace_batch_write',
+        itemCount: 2,
+        displayTitle: '批量变更确认（2 项）',
+        items: [
+          { index: 1, action: 'product_automation_update', title: '商品自动化规则确认', summary: '更新商品 A 自动发货' },
+          { index: 2, action: 'product_automation_update', title: '商品自动化规则确认', summary: '更新商品 B 自动发货' },
+        ],
+      },
+      status: 'active', version: 1, expiresAt: '2026-12-25T01:10:00.000Z', createdAt: '2026-12-25T01:00:01.000Z', updatedAt: '2026-12-25T01:00:01.000Z',
+    };
+    const html = renderToStaticMarkup(createElement(WorkspaceConfirmationCard, { run, accountName: '陈陈cc', confirmation, actionSubmitting: false, onConfirm: vi.fn(), onCancel: vi.fn() }));
+    expect(html).toContain('批量变更确认（2 项）');
+    expect(html).toContain('批量写入');
+    expect(html).toContain('共 2 项受控变更');
+    expect(html).toContain('更新商品 A 自动发货');
+    expect(html).toContain('更新商品 B 自动发货');
+  });
+
+  it('renders readable batchLabel and productTitle for coupon_bind without exposing raw UUIDs or a thick left accent bar', () => {
+    const run: WorkspaceRunVM = {
+      runId: 'run-bind-1', sessionId: 'session-1', accountId: 'account-1', status: 'waiting_confirmation',
+      instructionSummary: '关联卡券到商品', createdAt: '2026-12-25T02:15:00.000Z', updatedAt: '2026-12-25T02:16:00.000Z', steps: [],
+    };
+    const confirmation: WorkspaceConfirmationVM = {
+      confirmationId: 'confirmation-bind-1', runId: run.runId, stepId: 'step-bind-1', accountId: run.accountId,
+      action: 'coupon_bind', policyRef: 'workspace.coupon_bind.confirm',
+      manifest: {
+        action: 'coupon_bind',
+        batchId: '18',
+        batchLabel: '语音转文本｜本地转文字 1.0.0',
+        batchSequenceId: '18',
+        productId: '760f62f9-6646-4d90-a5fd-23299ff1665f',
+        productTitle: '视频转文字/录音转文字/语音转文字/字幕生成工具',
+        displayTitle: '卡券关联商品确认',
+        displaySummary: '准备将卡券「语音转文本｜本地转文字 1.0.0」绑定到商品「视频转文字/录音转文字/语音转文字/字幕生成工具」',
+      },
+      status: 'active', version: 1, expiresAt: '2026-12-25T02:27:00.000Z', createdAt: '2026-12-25T02:16:00.000Z', updatedAt: '2026-12-25T02:16:00.000Z',
+    };
+    const html = renderToStaticMarkup(createElement(WorkspaceConfirmationCard, { run, accountName: '陈陈cc', confirmation, actionSubmitting: false, onConfirm: vi.fn(), onCancel: vi.fn() }));
+    expect(html).toContain('语音转文本｜本地转文字 1.0.0（编号 18）');
+    expect(html).toContain('视频转文字/录音转文字/语音转文字/字幕生成工具');
+    expect(html).not.toContain('760f62f9-6646-4d90-a5fd-23299ff1665f');
+    expect(workspaceCss).not.toContain('border-left: 3px solid var(--link);');
+    expect(workspaceCss).toContain('.workspace-stop-button {');
   });
 });

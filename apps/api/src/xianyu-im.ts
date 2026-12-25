@@ -44,6 +44,7 @@ export interface XianyuImMessageEvent {
   itemRef?: string;
   itemTitle?: string;
   itemImageUrl?: string;
+  itemSellerRef?: string;
   direction: 'inbound' | 'outbound';
   bodyType: 'text' | 'image' | 'system';
   bodyText?: string;
@@ -152,6 +153,7 @@ export class XianyuImClient {
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private reconnectAttempt = 0;
+  private disposed = false;
   private reconnectEnabled = true;
   private connectionGeneration = 0;
   private connectPromise?: Promise<void>;
@@ -207,6 +209,7 @@ export class XianyuImClient {
   }
 
   async connect(): Promise<void> {
+    if (this.disposed) throw new Error('XIANYU_IM_CLIENT_DISPOSED');
     this.reconnectEnabled = true;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -230,9 +233,15 @@ export class XianyuImClient {
     await this.cleanupSocket();
   }
 
+  /** Permanently retire this client so no in-flight retry or timer can resurrect it. */
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    await this.disconnect();
+  }
+
   /** Refresh the MTOP-backed credential and re-register the live socket. */
   async refreshSession(): Promise<void> {
-    if (!this.reconnectEnabled) return;
+    if (this.disposed || !this.reconnectEnabled) return;
     await this.reconnectWithFreshToken();
   }
 
@@ -263,7 +272,7 @@ export class XianyuImClient {
     await this.sendLwp('/r/MessageStatus/read', [ids]);
   }
 
-  async sendText(conversationRef: string, recipientRef: string, text: string, requestId?: string, beforeSend?: () => void): Promise<{ externalMessageRef?: string }> {
+  async sendText(conversationRef: string, recipientRef: string, text: string, requestId?: string, beforeSend?: () => void | Promise<void>, beforeWrite?: () => void): Promise<{ externalMessageRef?: string }> {
     const normalizedText = text.trim();
     const cid = stripGoofish(conversationRef);
     const toId = stripGoofish(recipientRef);
@@ -283,7 +292,7 @@ export class XianyuImClient {
         msgReadStatusSetting: 1,
       },
       { actualReceivers: [`${toId}@goofish`, `${this.myId}@goofish`] },
-    ], { retryAfterReconnect: false, beforeSend });
+    ], { retryAfterReconnect: false, beforeSend, beforeWrite });
     try { assertSendAccepted(response); } catch (error) {
       this.setStatus('failed');
       await this.notifyFailure(error);
@@ -325,14 +334,21 @@ export class XianyuImClient {
   }
 
   private async connectInternal(): Promise<void> {
+    if (this.disposed || !this.reconnectEnabled) return;
     this.setStatus(this._status === 'disconnected' ? 'reconnecting' : 'connecting');
     let refreshedAfter401 = false;
     try {
       if (!this.credential.accessToken) await this.refreshToken();
+      if (this.disposed || !this.reconnectEnabled) return;
       while (true) {
+        if (this.disposed || !this.reconnectEnabled) return;
         const socket = this.setupSocket();
         try {
           await waitForSocketOpen(socket, this.timeoutMs);
+          if (this.disposed || !this.reconnectEnabled || this.socket !== socket) {
+            socket.close();
+            return;
+          }
           const registrationMid = createMid();
           await this.sendAndWait(registrationMid, {
             lwp: '/reg',
@@ -348,8 +364,16 @@ export class XianyuImClient {
               mid: registrationMid,
             },
           }, 5_000);
+          if (this.disposed || !this.reconnectEnabled || this.socket !== socket) {
+            socket.close();
+            return;
+          }
           break;
         } catch (error) {
+          if (this.disposed || !this.reconnectEnabled) {
+            await this.cleanupSocket();
+            return;
+          }
           // A persisted IM access token can expire while the browser cookie is
           // still valid. Refresh once and retry registration on a fresh socket
           // instead of surfacing a misleading 401 to the caller.
@@ -360,6 +384,10 @@ export class XianyuImClient {
           await this.refreshToken();
         }
       }
+      if (this.disposed || !this.reconnectEnabled) {
+        await this.cleanupSocket();
+        return;
+      }
       this.setStatus('connected');
       this.reconnectAttempt = 0;
       this.connectionGeneration += 1;
@@ -368,6 +396,10 @@ export class XianyuImClient {
       void this.probeHeartbeat();
       this.heartbeatTimer = setInterval(() => { void this.probeHeartbeat(); }, this.heartbeatIntervalMs);
     } catch (error) {
+      if (this.disposed || !this.reconnectEnabled) {
+        await this.cleanupSocket();
+        return;
+      }
       this.setStatus('failed');
       await this.cleanupSocket();
       this.scheduleReconnect();
@@ -460,11 +492,12 @@ export class XianyuImClient {
   }
 
   private scheduleReconnect(): void {
-    if (!this.reconnectEnabled || this.reconnectTimer || this.connectPromise) return;
+    if (this.disposed || !this.reconnectEnabled || this.reconnectTimer || this.connectPromise) return;
     const delayMs = Math.min(30_000, 500 * 2 ** Math.min(this.reconnectAttempt, 6));
     this.reconnectAttempt += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
+      if (this.disposed || !this.reconnectEnabled) return;
       void this.connect().catch(() => undefined);
     }, delayMs);
   }
@@ -507,13 +540,15 @@ export class XianyuImClient {
     await this.saveCredential?.({ ...this.credential });
   }
 
-  private async sendLwp(lwp: string, body: unknown[], options: { retryAfterReconnect?: boolean; preserveConnectionOnRejection?: boolean; beforeSend?: () => void } = {}): Promise<Record<string, unknown>> {
+  private async sendLwp(lwp: string, body: unknown[], options: { retryAfterReconnect?: boolean; preserveConnectionOnRejection?: boolean; beforeSend?: () => void | Promise<void>; beforeWrite?: () => void } = {}): Promise<Record<string, unknown>> {
     const retryAfterReconnect = options.retryAfterReconnect ?? true;
     if (!this.connected) await this.connect();
     const generation = this.connectionGeneration;
     const mid = createMid();
-    // A policy fence runs after connection/refresh, synchronously before the socket write.
-    options.beforeSend?.();
+    // Async admission may wait on storage; recheck local policy synchronously
+    // afterward so a hot configuration update cannot slip into that wait.
+    await options.beforeSend?.();
+    options.beforeWrite?.();
     try {
       return await this.sendAndWait(mid, { lwp, headers: { mid }, body });
     } catch (error) {
@@ -536,14 +571,17 @@ export class XianyuImClient {
         throw retryError;
       }
       const retryMid = createMid();
-      options.beforeSend?.();
+      await options.beforeSend?.();
+      options.beforeWrite?.();
       try { return await this.sendAndWait(retryMid, { lwp, headers: { mid: retryMid }, body }); }
       catch (retryError) { this.setStatus('failed'); await this.notifyFailure(retryError); throw retryError; }
     }
   }
 
   private async reconnectWithFreshToken(): Promise<void> {
+    if (this.disposed) throw new Error('XIANYU_IM_CLIENT_DISPOSED');
     await this.disconnect();
+    if (this.disposed) throw new Error('XIANYU_IM_CLIENT_DISPOSED');
     this.credential.accessToken = undefined;
     await this.connect();
   }
@@ -731,6 +769,7 @@ export function parsePushPayloadDetailed(encoded: string, accountId: string, myI
   const itemRef = firstString(itemSources, ['itemId', 'itemID', 'itemRef']) ?? parseQueryParam(reminderUrl, 'itemId');
   const itemTitle = firstString(itemSources, ['itemTitle', 'itemName', 'title']);
   const itemImageUrl = normalizeAssetUrl(firstString(itemSources, ['itemImageUrl', 'itemMainPic', 'itemPic', 'itemCover', 'mainPic', 'itemImage']));
+  const itemSellerRef = normalizeIdentity(firstString(itemSources, ['itemOwnerId', 'itemSellerId', 'sellerUserId', 'sellerId', 'auctionOwnerId']) ?? parseQueryParam(reminderUrl, 'sellerId') ?? parseQueryParam(reminderUrl, 'itemOwnerId'));
   // The gateway can expose two ids for one chat message: a stable `.PNM`
   // message number in the compact envelope and a short-lived internal UUID
   // in extJson. Prefer the stable platform id so history sync and live push
@@ -765,6 +804,7 @@ export function parsePushPayloadDetailed(encoded: string, accountId: string, myI
     ...(itemRef ? { itemRef } : {}),
     ...(itemTitle ? { itemTitle } : {}),
     ...(itemImageUrl ? { itemImageUrl } : {}),
+    ...(itemSellerRef ? { itemSellerRef } : {}),
     direction: matchesSelfIdentity(senderRef, myId) ? 'outbound' : 'inbound',
     bodyType,
     bodyText,
@@ -791,6 +831,8 @@ function parseOperationPushPayload(message: Record<string, unknown>, operation: 
   const itemRef = firstString(itemSources, ['itemId', 'itemID', 'itemRef']) ?? parseQueryParam(optionalString(content.reminderUrl) ?? optionalString(operation.reminderUrl), 'itemId');
   const itemTitle = firstString(itemSources, ['itemTitle', 'itemName', 'title']);
   const itemImageUrl = normalizeAssetUrl(firstString(itemSources, ['itemImageUrl', 'itemMainPic', 'itemPic', 'itemCover', 'mainPic', 'itemImage']));
+  const opReminderUrl = optionalString(content.reminderUrl) ?? optionalString(operation.reminderUrl);
+  const itemSellerRef = normalizeIdentity(firstString(itemSources, ['itemOwnerId', 'itemSellerId', 'sellerUserId', 'sellerId', 'auctionOwnerId']) ?? parseQueryParam(opReminderUrl, 'sellerId') ?? parseQueryParam(opReminderUrl, 'itemOwnerId'));
   const contentType = numericValue(content.contentType ?? operation.contentType);
   if (contentType === 8) return { quarantine: { reasonCode: 'PUSH_SYSTEM_CONTENT_IGNORED', receivedAt } };
 
@@ -878,6 +920,7 @@ function parseOperationPushPayload(message: Record<string, unknown>, operation: 
     ...(itemRef ? { itemRef } : {}),
     ...(itemTitle ? { itemTitle } : {}),
     ...(itemImageUrl ? { itemImageUrl } : {}),
+    ...(itemSellerRef ? { itemSellerRef } : {}),
     direction: matchesSelfIdentity(senderRef, myId) ? 'outbound' : 'inbound',
     bodyType,
     bodyText: decoded.text,

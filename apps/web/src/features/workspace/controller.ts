@@ -62,6 +62,32 @@ function isTerminalRun(status?: WorkspaceRunVM['status']): boolean {
   return Boolean(status && terminalRunStatuses.has(status));
 }
 
+export type CancelForFollowUpResult =
+  | { outcome: 'cancelled'; run: WorkspaceRunVM; confirmation: WorkspaceConfirmationVM | null }
+  | { outcome: 'already_terminal'; run: WorkspaceRunVM }
+  | { outcome: 'failed'; error: unknown };
+
+export async function cancelActiveRunForFollowUp(
+  api: Pick<WorkspaceApi, 'getRun' | 'getConfirmation' | 'cancelRun' | 'cancelActiveRun'>,
+  runId: string,
+): Promise<CancelForFollowUpResult> {
+  try {
+    const latestRun = await api.getRun(runId);
+    if (!isWorkspaceRunActive(latestRun.status)) {
+      return { outcome: 'already_terminal', run: latestRun };
+    }
+    if (latestRun.status === 'waiting_confirmation') {
+      const confirmation = await api.getConfirmation(latestRun.runId);
+      const result = await api.cancelRun(latestRun.runId, confirmation.version);
+      return { outcome: 'cancelled', run: result.run, confirmation: result.confirmation };
+    }
+    const cancelledRun = await api.cancelActiveRun(latestRun.runId);
+    return { outcome: 'cancelled', run: cancelledRun, confirmation: null };
+  } catch (error) {
+    return { outcome: 'failed', error };
+  }
+}
+
 export function listWorkspaceSessions(api: WorkspaceApi, accountId: string, search: string): Promise<WorkspaceSessionVM[]> {
   return api.listSessions(accountId, search);
 }
@@ -79,6 +105,7 @@ export function useWorkspaceController(options: { api?: WorkspaceApi; accountId?
   const sessionSyncRequestRef = useRef(0);
   const sessionSyncInFlightRef = useRef(false);
   const actionInFlightRef = useRef(false);
+  const pendingRunSubmissionRef = useRef<{ key: string; clientRunRef: string } | null>(null);
   const activeSessionIdRef = useRef<string | undefined>(undefined);
   const reconnectOnHydrateRunRef = useRef<string | undefined>(undefined);
   const sessionStorageKey = options.accountId ? `workspace:active-session:${options.accountId}` : undefined;
@@ -367,6 +394,12 @@ export function useWorkspaceController(options: { api?: WorkspaceApi; accountId?
   const startRun = useCallback(async (instruction: string, sessionIdOverride?: string, attachments?: WorkspaceAttachmentPayload[]) => {
     const sessionId = sessionIdOverride ?? state.activeSessionId;
     if (!options.accountId || !sessionId) throw new Error('WORKSPACE_SESSION_REQUIRED');
+    // Layer 1 idempotency: reuse a stable clientRunRef for identical in-flight or retried submissions.
+    const submissionKey = `${options.accountId}:${sessionId}:${instruction.trim()}:${attachments?.map((a) => `${a.name}:${a.size}`).join(',') ?? ''}`;
+    const clientRunRef = pendingRunSubmissionRef.current?.key === submissionKey
+      ? pendingRunSubmissionRef.current.clientRunRef
+      : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    pendingRunSubmissionRef.current = { key: submissionKey, clientRunRef };
     runRefreshRequestRef.current += 1;
     setState((previous) => ({ ...previous, submitting: true, error: null }));
     try {
@@ -374,7 +407,8 @@ export function useWorkspaceController(options: { api?: WorkspaceApi; accountId?
       // This keeps earlier turns visible even if the local message state was
       // refreshed while the previous run was completing.
       const persistedMessagesPromise = api.listMessages(sessionId, 500).catch(() => undefined);
-      const run = await api.startRun({ accountId: options.accountId, sessionId, instruction, ...(attachments?.length ? { attachments } : {}), clientRunRef: `web-${Date.now()}-${Math.random().toString(16).slice(2)}` });
+      const run = await api.startRun({ accountId: options.accountId, sessionId, instruction, ...(attachments?.length ? { attachments } : {}), clientRunRef });
+      pendingRunSubmissionRef.current = null;
       const persistedMessages = await persistedMessagesPromise;
       runRef.current = run;
       eventCursorRef.current = 0;
@@ -467,8 +501,11 @@ export function useWorkspaceController(options: { api?: WorkspaceApi; accountId?
       runRef.current = latestRun;
       const confirmation = await api.getConfirmation(latestRun.runId);
       const result = await api.cancelRun(latestRun.runId, confirmation.version);
+      connectionAttemptRef.current += 1;
+      socketRef.current?.close();
+      socketRef.current = null;
       runRef.current = result.run;
-      setState((previous) => ({ ...previous, run: result.run, confirmation: result.confirmation, outbox: [], actionSubmitting: false, sessions: previous.sessions.map((session) => session.id === result.run.sessionId ? { ...session, runId: result.run.runId, runStatus: result.run.status } : session) }));
+      setState((previous) => ({ ...previous, run: result.run, confirmation: result.confirmation, outbox: [], actionSubmitting: false, connection: 'closed', sessions: previous.sessions.map((session) => session.id === result.run.sessionId ? { ...session, runId: result.run.runId, runStatus: result.run.status } : session) }));
       return result;
     } catch (error) { const normalized = normalizeError(error); setState((previous) => ({ ...previous, actionSubmitting: false, error: normalized.message })); return null; }
     finally { actionInFlightRef.current = false; }
@@ -489,7 +526,43 @@ export function useWorkspaceController(options: { api?: WorkspaceApi; accountId?
     finally { actionInFlightRef.current = false; }
   }, [api]);
 
-  return { state, search, setSearch, reload, createSession, switchSession, archiveSession, deleteSession, startRun, reconnectRun, confirmRun, cancelRun, cancelActiveRun, retryRun, markSessionViewed };
+  const interruptAndStartRun = useCallback(async (instruction: string, sessionIdOverride?: string, attachments?: WorkspaceAttachmentPayload[]): Promise<WorkspaceState['run']> => {
+    const sessionId = sessionIdOverride ?? state.activeSessionId;
+    if (!options.accountId || !sessionId) throw new Error('WORKSPACE_SESSION_REQUIRED');
+    if (actionInFlightRef.current) return null;
+    const currentRun = runRef.current;
+    if (currentRun && currentRun.sessionId === sessionId && isWorkspaceRunActive(currentRun.status)) {
+      actionInFlightRef.current = true;
+      runRefreshRequestRef.current += 1;
+      setState((previous) => ({ ...previous, actionSubmitting: true, error: null }));
+      let cancelResult: CancelForFollowUpResult;
+      try {
+        cancelResult = await cancelActiveRunForFollowUp(api, currentRun.runId);
+        if (cancelResult.outcome === 'already_terminal') {
+          const terminalRun = cancelResult.run;
+          runRef.current = terminalRun;
+          setState((previous) => ({ ...previous, run: terminalRun, actionSubmitting: false }));
+        } else if (cancelResult.outcome === 'cancelled') {
+          const cancelledRun = cancelResult.run;
+          const cancelledConfirmation = cancelResult.confirmation;
+          connectionAttemptRef.current += 1;
+          socketRef.current?.close();
+          socketRef.current = null;
+          runRef.current = cancelledRun;
+          setState((previous) => ({ ...previous, run: cancelledRun, confirmation: cancelledConfirmation, outbox: [], actionSubmitting: false, connection: 'closed', sessions: previous.sessions.map((session) => session.id === cancelledRun.sessionId ? { ...session, runId: cancelledRun.runId, runStatus: cancelledRun.status } : session) }));
+        } else {
+          const normalized = normalizeError(cancelResult.error);
+          setState((previous) => ({ ...previous, actionSubmitting: false, error: normalized.message }));
+        }
+      } finally {
+        actionInFlightRef.current = false;
+      }
+      if (cancelResult.outcome === 'failed') return null;
+    }
+    return startRun(instruction, sessionId, attachments);
+  }, [api, options.accountId, startRun, state.activeSessionId]);
+
+  return { state, search, setSearch, reload, createSession, switchSession, archiveSession, deleteSession, startRun, interruptAndStartRun, reconnectRun, confirmRun, cancelRun, cancelActiveRun, retryRun, markSessionViewed };
 }
 
 export interface WorkspaceController {
@@ -502,6 +575,7 @@ export interface WorkspaceController {
   archiveSession: (sessionId: string) => Promise<WorkspaceState['sessions'][number] | null>;
   deleteSession: (sessionId: string) => Promise<{ deleted: boolean; sessionId: string } | null>;
   startRun: (instruction: string, sessionIdOverride?: string, attachments?: WorkspaceAttachmentPayload[]) => Promise<WorkspaceState['run']>;
+  interruptAndStartRun: (instruction: string, sessionIdOverride?: string, attachments?: WorkspaceAttachmentPayload[]) => Promise<WorkspaceState['run']>;
   reconnectRun: () => Promise<void>;
   confirmRun: () => Promise<unknown>;
   cancelRun: () => Promise<unknown>;

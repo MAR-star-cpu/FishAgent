@@ -26,6 +26,7 @@ export function createPatchrightVerificationBrowserFactory(): XianyuVerification
         headless: options.headless,
         ...(options.serviceWorkers?{serviceWorkers:options.serviceWorkers}:{}),
         ...(options.userAgent ? { userAgent: options.userAgent } : {}),
+        ...(options.proxy ? { proxy: options.proxy } : {}),
         viewport: ydisks ? null : { width: 1440, height: 900 },
         ...(ydisks ? { colorScheme: 'light' as const } : {}),
         locale: 'zh-CN',
@@ -55,6 +56,7 @@ export function createPatchrightVerificationBrowserFactory(): XianyuVerification
         ]),
           `--xianyu-verification-owner=${process.pid}`,
           ...(!ydisks && !options.headless && options.hideWindow ? ['--start-minimized', '--window-position=-32000,-32000'] : []),
+          ...(options.extraArgs ?? []),
         ],
       });
       return wrapPatchrightContext(context, options.profileDir);

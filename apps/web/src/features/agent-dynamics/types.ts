@@ -89,10 +89,13 @@ export interface AgentDynamicsSummaryVM {
   refreshIntervalMs: number;
 }
 
+export type AgentDynamicsTradeRole = 'seller' | 'buyer' | 'unknown';
+
 export interface AgentDynamicsBuyerVM {
   name: string;
   avatar?: string;
   conversationId?: string;
+  tradeRole?: AgentDynamicsTradeRole;
 }
 
 export interface AgentDynamicsProductVM {

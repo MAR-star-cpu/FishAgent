@@ -99,7 +99,7 @@ test('semantic inbound gateway covers normal, malformed, system, duplicate, and 
   assert.equal(malformed.quarantine?.reasonCode, 'PUSH_PAYLOAD_DECODE_FAILED');
   const { runtime, admin, account, conversation } = await boot();
   try {
-    const event = { accountId: account.id, externalConversationRef: conversation.externalConversationRef!, externalMessageRef: 'semantic-inbound-1.PNM', senderRef: conversation.buyerRef, senderName: 'Buyer', direction: 'inbound', bodyType: 'text', bodyText: '有货吗', occurredAt: '2026-09-26T00:00:01.000Z', sourceEventId: 'source-1', sourceSequence: 1 } as any;
+    const event = { accountId: account.id, externalConversationRef: conversation.externalConversationRef!, externalMessageRef: 'semantic-inbound-1.PNM', senderRef: conversation.buyerRef, senderName: 'Buyer', direction: 'inbound', bodyType: 'text', bodyText: '有货吗', occurredAt: new Date().toISOString(), sourceEventId: 'source-1', sourceSequence: 1 } as any;
     const first = await runtime.xianyuIm.handleExternalEvent(admin.id, event);
     const duplicate = await runtime.xianyuIm.handleExternalEvent(admin.id, event);
     assert.equal(first.created, true); assert.equal(first.autoReply?.run.status, 'persisted'); assert.equal(duplicate.created, false);

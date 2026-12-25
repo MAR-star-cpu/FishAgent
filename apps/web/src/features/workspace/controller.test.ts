@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { getWorkspaceRunCandidates, isWorkspaceRunActive, isWorkspaceRunReconnectable, listWorkspaceSessions, mergeWorkspaceSessionTitles, pickWorkspaceRun, shouldAutoReconnectWorkspaceRun } from './controller';
+import { cancelActiveRunForFollowUp, getWorkspaceRunCandidates, isWorkspaceRunActive, isWorkspaceRunReconnectable, listWorkspaceSessions, mergeWorkspaceSessionTitles, pickWorkspaceRun, shouldAutoReconnectWorkspaceRun } from './controller';
 import type { WorkspaceApi } from './api';
 import type { WorkspaceMessageVM, WorkspaceRunVM, WorkspaceSessionVM } from './types';
 
@@ -73,5 +73,66 @@ describe('workspace confirmation recovery', () => {
     const succeeded = { runId: 'run-succeeded', status: 'succeeded' } as WorkspaceRunVM;
     expect(pickWorkspaceRun([succeeded, waiting])).toBe(waiting);
     expect(pickWorkspaceRun([running, waiting])).toBe(waiting);
+  });
+});
+
+describe('workspace mid-run interrupt and follow-up', () => {
+  it('cancels a waiting_confirmation run via confirmation version before starting a follow-up', async () => {
+    const cancelled = { runId: 'run-1', sessionId: 'sess-1', status: 'cancelled' } as WorkspaceRunVM;
+    const api = {
+      getRun: vi.fn(async () => ({ runId: 'run-1', sessionId: 'sess-1', status: 'waiting_confirmation' } as WorkspaceRunVM)),
+      getConfirmation: vi.fn(async () => ({ id: 'conf-1', runId: 'run-1', version: 3, status: 'pending' } as never)),
+      cancelRun: vi.fn(async () => ({ run: cancelled, confirmation: { id: 'conf-1', status: 'cancelled' } as never })),
+      cancelActiveRun: vi.fn(),
+    };
+
+    const result = await cancelActiveRunForFollowUp(api, 'run-1');
+    expect(result.outcome).toBe('cancelled');
+    expect(api.getConfirmation).toHaveBeenCalledWith('run-1');
+    expect(api.cancelRun).toHaveBeenCalledWith('run-1', 3);
+    expect(api.cancelActiveRun).not.toHaveBeenCalled();
+  });
+
+  it('cancels a running run via cancelActiveRun', async () => {
+    const cancelled = { runId: 'run-2', sessionId: 'sess-1', status: 'cancelled' } as WorkspaceRunVM;
+    const api = {
+      getRun: vi.fn(async () => ({ runId: 'run-2', sessionId: 'sess-1', status: 'running' } as WorkspaceRunVM)),
+      getConfirmation: vi.fn(),
+      cancelRun: vi.fn(),
+      cancelActiveRun: vi.fn(async () => cancelled),
+    };
+
+    const result = await cancelActiveRunForFollowUp(api, 'run-2');
+    expect(result.outcome).toBe('cancelled');
+    expect(api.cancelActiveRun).toHaveBeenCalledWith('run-2');
+    expect(api.cancelRun).not.toHaveBeenCalled();
+  });
+
+  it('treats already-terminal runs as already_terminal without error', async () => {
+    const done = { runId: 'run-3', sessionId: 'sess-1', status: 'succeeded' } as WorkspaceRunVM;
+    const api = {
+      getRun: vi.fn(async () => done),
+      getConfirmation: vi.fn(),
+      cancelRun: vi.fn(),
+      cancelActiveRun: vi.fn(),
+    };
+
+    const result = await cancelActiveRunForFollowUp(api, 'run-3');
+    expect(result.outcome).toBe('already_terminal');
+    expect(api.cancelActiveRun).not.toHaveBeenCalled();
+    expect(api.cancelRun).not.toHaveBeenCalled();
+  });
+
+  it('returns failed when cancellation rejects so the caller preserves draft input', async () => {
+    const api = {
+      getRun: vi.fn(async () => ({ runId: 'run-4', sessionId: 'sess-1', status: 'running' } as WorkspaceRunVM)),
+      getConfirmation: vi.fn(),
+      cancelRun: vi.fn(),
+      cancelActiveRun: vi.fn(async () => { throw new Error('CANCEL_CONFLICT'); }),
+    };
+
+    const result = await cancelActiveRunForFollowUp(api, 'run-4');
+    expect(result.outcome).toBe('failed');
+    expect(controllerSource).toContain("if (cancelResult.outcome === 'failed') return null;");
   });
 });

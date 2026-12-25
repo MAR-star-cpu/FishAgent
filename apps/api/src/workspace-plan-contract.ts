@@ -122,7 +122,10 @@ export const PLAN_ERROR_CODES = [
 
 export function resolveWorkspaceToolPlanVariant(metadata: WorkspaceToolPlanMetadata | undefined, requestedVariant = 'default'): WorkspacePlanToolVariant | undefined {
   if (!metadata || metadata.contractVersion !== 1) return undefined;
-  if (metadata.discriminator) return metadata.discriminator.variants[requestedVariant];
+  if (metadata.discriminator) {
+    if (requestedVariant === 'default' && metadata.default) return metadata.default;
+    return metadata.discriminator.variants[requestedVariant];
+  }
   return requestedVariant === 'default' ? metadata.default : undefined;
 }
 
@@ -178,7 +181,12 @@ export function validateWorkspacePlanCall(
   for (const binding of contract.inputBindings) {
     const values = binding.paths.map((path) => readWorkspacePlanPath({ args }, path)).filter((value) => value !== undefined);
     if (binding.required && !hasFact(facts, binding.fact)) return { ok: false, code: 'PLAN_FACT_MISSING', summary: `当前步骤缺少输入绑定事实 ${binding.fact}` };
-    if (values.length === 0) return { ok: false, code: 'PLAN_ARGUMENT_INVALID', summary: `输入绑定 ${binding.fact} 未出现在参数中` };
+    if (values.length === 0) {
+      if (binding.required || hasFact(facts, binding.fact)) {
+        return { ok: false, code: 'PLAN_ARGUMENT_INVALID', summary: `输入绑定 ${binding.fact} 未出现在参数中` };
+      }
+      continue;
+    }
     if (values.some((value) => !matchesValueType(value, binding.valueType))) return { ok: false, code: 'PLAN_ARGUMENT_INVALID', summary: `输入绑定 ${binding.fact} 类型不匹配` };
     const expected = facts[binding.fact];
     if (expected !== undefined && values.some((value) => !sameValue(value, expected))) return { ok: false, code: 'PLAN_ARGUMENT_INVALID', summary: `输入绑定 ${binding.fact} 与已确认事实不一致` };

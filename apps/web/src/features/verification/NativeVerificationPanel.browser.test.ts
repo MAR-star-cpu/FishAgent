@@ -312,6 +312,15 @@ it.each([{ name: 'desktop', width: 1440, height: 900 }, { name: 'mobile', width:
       await frame.locator('#handle').waitFor();
       await frame.evaluate(() => document.documentElement.setAttribute('data-native-sentinel', 'held-document'));
       await page.locator('iframe').evaluate(element => element.setAttribute('data-native-element', 'held-element'));
+      // Wait until the cross-origin iframe's layout and OOPIF hit-test surface
+      // route the raw viewport coordinates to #handle before starting the drag.
+      await expect.poll(async () => {
+        const current = await page.locator('iframe').boundingBox();
+        if (!current || current.width <= 100) return false;
+        const currentScale = current.width / 420;
+        await page.mouse.move(current.x + 81 * currentScale, current.y + 210 * currentScale);
+        return frame.locator('#handle').evaluate(element => element.matches(':hover'));
+      }).toBe(true);
       const box = (await page.locator('iframe').boundingBox())!, scale = box.width / 420;
       const before = await stats(page), y = box.y + 210 * scale;
       await page.mouse.move(box.x + 81 * scale, y); await page.mouse.down();

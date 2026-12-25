@@ -1,4 +1,5 @@
 import { Button } from '../../../shared/ui/Button';
+import { TableLoadingState } from '../../../shared/ui/TableLoadingState';
 import type { InviteVM } from '../api';
 
 export type InviteAction = 'create' | 'enable' | 'disable' | 'renew' | 'delete';
@@ -27,6 +28,9 @@ export function InviteTable({ items, newIds, pending, loading = false, onCopy, o
   onDelete: (item: InviteVM) => void;
 }) {
   const blocked = Boolean(pending) || loading;
+  if (loading) {
+    return <div className="invite-table-wrap"><TableLoadingState label="正在加载邀请码列表…" className="invite-state invite-state-loading" spinnerClassName="invite-spinner" /></div>;
+  }
   return <div className="invite-table-wrap"><table className="invite-table" aria-label="邀请码列表" aria-busy={blocked}>
     <colgroup><col className="invite-col-code" /><col className="invite-col-status" /><col className="invite-col-expiry" /><col className="invite-col-user" /><col className="invite-col-email" /><col className="invite-col-actions" /></colgroup>
     <thead><tr><th>邀请码</th><th>状态</th><th>到期日期</th><th>用户名</th><th>邮箱</th><th>操作</th></tr></thead>
@@ -42,5 +46,5 @@ export function InviteTable({ items, newIds, pending, loading = false, onCopy, o
         <Button variant="danger" type="button" disabled={blocked} onClick={() => onDelete(item)}>{pending?.id === item.id && pending.action === 'delete' ? '删除中…' : '删除'}</Button>
       </div></td>
     </tr>; })}</tbody>
-  </table>{items.length === 0 && <div className="invite-empty">{loading ? '正在读取邀请码…' : '暂无邀请码，可在工具栏生成。'}</div>}</div>;
+  </table>{items.length === 0 && <div className="invite-empty">暂无邀请码，可在工具栏生成。</div>}</div>;
 }

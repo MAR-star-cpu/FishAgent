@@ -41,7 +41,10 @@ import { ApiKeyCredentialService } from './credential-store.js';
 import { DashboardService, type DashboardRange } from './dashboard.js';
 import { AutoReplyService, type AutoReplyAcknowledgementEvaluator } from './auto-reply.js';
 import { ReliableExternalAutoReplySender } from './auto-reply-outbox.js';
+import { evaluateInboundMessageRecency, HISTORICAL_MESSAGE_IGNORED } from './auto-reply-freshness.js';
+import { ConversationTradeRoleResolver, resolveAndPersistConversationTradeRole } from './conversation-trade-role.js';
 import { AutoReplyAgentSettingsService, resolveAutoReplyAgentDefaults, secondsToMilliseconds } from './auto-reply-agent-settings.js';
+import { assertScopedAutoReplyAdmission, autoReplyAdmissionCode } from './auto-reply-enqueue-gate.js';
 import { ToolCallingAutoReplyAgent } from './auto-reply-agent.js';
 import { OpenAISettingsService } from './openai-settings.js';
 import { ModelProviderRuntimePool } from './model-provider-runtime.js';
@@ -72,6 +75,9 @@ import { PostgresStore } from './store-postgres.js';
 import type { PasswordLoginTransport } from './password-login-port.js';
 import { XianyuPasswordHttp } from './xianyu-password-http.js';
 import {OfficialPasswordDeviceFactory} from './password-device-sdk.js';
+import { AccountProxyService } from './account-proxy-service.js';
+import { AccountProxyError, type AccountProxyInput } from './account-proxy-policy.js';
+import { HttpTailscaleGatewayClient, type TailscaleGatewayClient } from './tailscale-gateway-client.js';
 
 export interface AppRuntime {
   config: AppConfig;
@@ -79,6 +85,7 @@ export interface AppRuntime {
   auth: AuthService;
   invites: InviteService;
   accounts: AccountService;
+  accountProxy: AccountProxyService;
   coupons: CouponService;
   orders: OrderService;
   orderDelivery: OrderDeliveryService;
@@ -126,6 +133,7 @@ export interface AppRuntime {
 export interface CreateAppOptions {
   verificationBrowserFactory?: XianyuVerificationBrowserFactory;
   verificationRuntimeOptions?: VerificationRuntimeOptions;
+  tailscaleGatewayClient?: TailscaleGatewayClient;
   imClientFactory?: (options: XianyuImClientOptions) => XianyuImClient;
   autoReplyAcknowledgementEvaluator?: AutoReplyAcknowledgementEvaluator;
   verificationRecoveryOwner?: boolean;
@@ -163,6 +171,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     await verification?.cancel(resources.accountId);
     for (const id of resources.loginSessionIds) await verification?.cancel(id);
     await xianyuIm.deleteAccountState('account-deletion', resources.accountId);
+    await accountProxy.transport.invalidate(resources.accountId);
     await modelProviderRuntime.deleteAccount(resources.accountId);
     for (const key of [resources.accountId, ...resources.loginSessionIds]) await (verificationBrowser ?? new XianyuVerificationBrowser({ userDataDir: config.xianyuVerificationBrowserUserDataDir })).deleteProfile(key);
     await objectStorage.deletePrefix(`coupons/${resources.accountId}/`);
@@ -185,6 +194,46 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   });
   let xianyu: XianyuMtopClient;
   let xianyuIm!: XianyuImService;
+  const tailscaleGateway = options.tailscaleGatewayClient ?? new HttpTailscaleGatewayClient({
+    url: config.tailscaleGatewayUrl,
+    token: config.tailscaleGatewayToken,
+    proxyHost: config.tailscaleGatewayProxyHost,
+    socksPort: config.tailscaleGatewaySocksPort,
+  });
+  const accountProxy = new AccountProxyService(store, {
+    encryptionKey: config.credentialEncryptionKey || 'development-only-credential-key-change-me',
+    hostPolicy: {
+      allowLoopback: config.accountProxyAllowLoopback,
+      allowedCidrs: config.accountProxyAllowedCidrs,
+      allowedHosts: config.accountProxyAllowedHosts,
+    },
+    tailscaleGateway,
+    redisUrl: config.allowInMemory ? undefined : config.redisUrl,
+    testIpUrls: config.accountProxyTestIpUrls,
+    testXianyuUrl: config.accountProxyTestXianyuUrl,
+    audit: async (input) => {
+      await store.recordAudit({
+        id: createId(),
+        actorType: 'admin',
+        actorId: input.adminId,
+        action: input.action,
+        targetRef: input.accountId,
+        requestId: input.requestId ?? `proxy:${input.accountId}`,
+        traceId: input.traceId ?? `proxy:${input.accountId}`,
+        payloadDigest: digestJson(input.payload ?? {}),
+        accountId: input.accountId,
+        createdAt: new Date().toISOString(),
+      });
+    },
+  });
+  const resolveBrowserProxyScope = async (scope: { adminId?: string; accountId?: string; loginSessionId?: string }) => {
+    if (!scope.adminId) return undefined;
+    let accountId = scope.accountId;
+    if (!accountId && scope.loginSessionId) {
+      accountId = (await store.getLoginSessionById(scope.adminId, scope.loginSessionId))?.accountId;
+    }
+    return accountId ? { adminId: scope.adminId, accountId } : undefined;
+  };
   const imOwnerSecret = resolveImOwnerSecret(config);
   const imOwnerClient = options.imOwnerUrl
     ? new XianyuImOwnerClient(options.imOwnerUrl, imOwnerSecret, config.xianyuVerificationBrowserMaxWaitMs * 2 + 60_000)
@@ -207,6 +256,15 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
       executablePath: config.xianyuVerificationBrowserExecutablePath,
       userDataDir: config.xianyuVerificationBrowserUserDataDir,
       maxWaitMs: config.xianyuVerificationBrowserMaxWaitMs,
+      prepareBrowserProxy: async (scope) => {
+        const resolvedScope = await resolveBrowserProxyScope(scope);
+        if (!resolvedScope) return { proxy: undefined, extraArgs: [], close: async () => undefined };
+        return accountProxy.prepareBrowserProxyForAccount(resolvedScope.adminId, resolvedScope.accountId);
+      },
+      isProxyEnabled: async (scope) => {
+        const resolvedScope = await resolveBrowserProxyScope(scope);
+        return resolvedScope ? accountProxy.isProxyEnabled(resolvedScope.adminId, resolvedScope.accountId) : false;
+      },
     });
   const verificationRecoveryBridge = config.redisUrl && !config.allowInMemory
     ? new XianyuVerificationRecoveryBridge(config.redisUrl, ({ adminId, accountId, source }) => xianyuIm.requestVerificationRecovery(adminId, accountId, source))
@@ -216,7 +274,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'system', actorId: input.adminId, action: input.action, targetRef: input.orderNo ?? input.executionKey, requestId: `automation:${input.executionKey ?? auditId}`, traceId: `automation:${input.executionKey ?? auditId}`, payloadDigest: digestJson(input.payload ?? {}), accountId: input.accountId, createdAt: new Date().toISOString() });
     return auditId;
-  }, couponAssets);
+  }, couponAssets, (adminId, accountId) => accountProxy.getFetchForAccount(adminId, accountId));
   const productAutomationWorkflow = new AutomationWorkflowService(productAutomationExecution, new PersistentAutomationExecutionLedger(store));
   const productAutomationTrigger = new ProductAutomationTrigger(store, productAutomation, productAutomationWorkflow, productAutomationExecution, async (input) => {
     const auditId = createId();
@@ -265,13 +323,11 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
         await store.recordAudit({ id: createId(), actorType: 'system', actorId: adminId, action: 'model_provider.fast_fail', targetRef: accountId, requestId: `model-provider:${accountId}`, traceId: `model-provider:${accountId}`, payloadDigest: digestJson({ reason, http_status: 503, latency_ms: 0, config_version: snapshot.configGeneration, routing_version: snapshot.routingVersion, snapshot }), accountId, createdAt: new Date().toISOString() });
       } catch { /* observability must not block fast-fail */ }
     },
-    onStateChange: async ({ adminId, accountId, snapshot }) => {
+    onCircuitEvent: async ({ adminId, accountId, state, snapshot }) => {
       try {
-        for (const state of Object.values(snapshot.providerStates)) {
-          const reason = state.lastTransitionReason ?? '';
-          const action = reason === 'PROBE_UNSUPPORTED' ? 'model_provider.probe_unsupported' : reason.startsWith('PROBE_') ? 'model_provider.probe_failed' : state.state === 'OPEN' ? 'model_provider.circuit_open' : state.state === 'HALF_OPEN' ? 'model_provider.circuit_half_open' : 'model_provider.circuit_closed';
-          await store.recordAudit({ id: createId(), actorType: 'system', actorId: adminId, action, targetRef: `${accountId}:${state.role}`, requestId: `model-provider:${accountId}`, traceId: `model-provider:${accountId}`, payloadDigest: digestJson({ snapshot, role: state.role, reason: state.lastTransitionReason, cooldownUntil: state.cooldownUntil, nextProbeAt: state.nextProbeAt, http_status: state.lastErrorStatus ?? null, latency_ms: state.lastProbeLatencyMs ?? null, config_version: state.generation, result: state.lastTransitionReason }), accountId, createdAt: new Date().toISOString() });
-        }
+        const reason = state.lastTransitionReason ?? '';
+        const action = reason === 'PROBE_UNSUPPORTED' ? 'model_provider.probe_unsupported' : reason.startsWith('PROBE_') ? 'model_provider.probe_failed' : state.state === 'OPEN' ? 'model_provider.circuit_open' : state.state === 'HALF_OPEN' ? 'model_provider.circuit_half_open' : 'model_provider.circuit_closed';
+        await store.recordAudit({ id: createId(), actorType: 'system', actorId: adminId, action, targetRef: `${accountId}:${state.role}`, requestId: `model-provider:${accountId}`, traceId: `model-provider:${accountId}`, payloadDigest: digestJson({ snapshot, role: state.role, reason: state.lastTransitionReason, cooldownUntil: state.cooldownUntil, nextProbeAt: state.nextProbeAt, http_status: state.lastErrorStatus ?? null, latency_ms: state.lastProbeLatencyMs ?? null, config_version: state.generation, result: state.lastTransitionReason }), accountId, createdAt: new Date().toISOString() });
       } catch { /* observability must not block routing */ }
     },
     onRedisDegraded: ({ adminId, accountId, error }) => {
@@ -339,6 +395,21 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     if (config.allowInMemory || config.autoReplyPolicyBootstrapDefault !== false) return createDefaultAutoReplyRepairPolicy(accountId, now);
     return parseAutoReplyRepairPolicyBundle(config.autoReplyPolicyJson, accountId);
   });
+  const tradeRoleResolver = new ConversationTradeRoleResolver(store, {
+    lookupItemSeller: async (adminId, accountId, itemRef) => {
+      if (!xianyu) return {};
+      return xianyu.fetchItemDetailForRoleLookup(adminId, accountId, itemRef);
+    },
+  });
+  const assertCurrentAutoReplyAdmission = async (adminId: string, accountId: string, send?: { conversationId: string; inboundMessageId?: string }) => {
+    const settings = await autoReplyAgentSettings.get(adminId, accountId);
+    await assertScopedAutoReplyAdmission({
+      settings,
+      getConversation: (scopeAdminId, conversationId) => store.getConversation(scopeAdminId, conversationId),
+      getMessage: (scopeAdminId, conversationId, messageId) => store.getMessage(scopeAdminId, conversationId, messageId),
+      findProductAutoReplyEnabled: (scopeAdminId, scopeAccountId, itemRef) => store.findProductAutoReplyEnabled(scopeAdminId, scopeAccountId, itemRef),
+    }, { adminId, accountId, conversationId: send?.conversationId, inboundMessageId: send?.inboundMessageId });
+  };
   const autoReply = new AutoReplyService(store, messages, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
@@ -380,8 +451,24 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     },
     sender: new ReliableExternalAutoReplySender(store, messages, async (input) => {
       if (!xianyuIm) throw new Error('XIANYU_IM_NOT_READY');
-      return xianyuIm.sendAutoReplyText(input.adminId, input.accountId, input.conversation.id, input.text, input.requestId, input.traceId);
+      return xianyuIm.sendAutoReplyText(input.adminId, input.accountId, input.conversation.id, input.text, input.requestId, input.traceId, input.inboundMessageId);
+    }, {
+      assertAutoReplyEnabled: async (adminId, accountId, sendInput) => {
+        await assertCurrentAutoReplyAdmission(adminId, accountId, sendInput ? { conversationId: sendInput.conversation.id, inboundMessageId: sendInput.inboundMessageId } : undefined);
+      },
+      assertMessageRecent: async (input) => {
+        if (!input.inboundMessageId) return;
+        const inbound = await store.getMessage(input.adminId, input.conversation.id, input.inboundMessageId);
+        if (!inbound) return;
+        const settings = await autoReplyAgentSettings.get(input.adminId, input.accountId);
+        const maxOutboxAgeMs = (config.autoReplyMaxMessageAgeSeconds + settings.sendDelaySeconds + settings.totalTimeoutSeconds) * 1_000;
+        const recency = evaluateInboundMessageRecency({ timestamp: inbound.createdAt, riskFlags: inbound.riskFlags, maxAgeMs: maxOutboxAgeMs });
+        if (!recency.recent) throw new Error(HISTORICAL_MESSAGE_IGNORED);
+      },
+      resolveConversationTradeRole: (adminId, conversation) => resolveAndPersistConversationTradeRole(store, tradeRoleResolver, adminId, conversation),
     }),
+    tradeRoleResolver,
+    maxMessageAgeMs: config.autoReplyMaxMessageAgeSeconds * 1_000,
     repairRuntime: autoReplyRepair,
     requireRepairRuntime: true,
   });
@@ -389,6 +476,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   const qrLogin = new XianyuQrLoginAdapter({
     verificationBrowser,
     allowManualVerificationFallback: config.xianyuVerificationSliderMode !== 'auto',
+    resolveFetch: async ({ adminId, accountId }) => accountId ? accountProxy.getFetchForAccount(adminId, accountId) : fetch,
     onStatus: async (status) => {
       const localStatus = mapQrStatusToLoginStatus(status.status);
       if (!localStatus) return;
@@ -439,6 +527,8 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   });
   xianyu = new XianyuMtopClient({
     rateLimitCircuit: new MtopRateLimitCircuit(),
+    resolveFetch: (adminId, accountId) => accountProxy.getFetchForAccount(adminId, accountId),
+    onProxyOutcome: (outcome) => accountProxy.recordRuntimeTransportOutcome(outcome),
     loadCredential: async (adminId, accountId) => store.getCredential(adminId, accountId),
     saveCookie: async (adminId, accountId, cookieHeader, metadata, expected) => {
       if (!expected?.id) throw new ServiceError(409, 'XIANYU_VERIFICATION_CREDENTIAL_CHANGED', '凭证已变化，请重试');
@@ -451,12 +541,19 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
       console.warn(JSON.stringify({ component: 'xianyu-mtop', event: 'external_failure', adminId, accountId, api, errorCode, accountInvalid, message: message?.slice(0, 160) }));
       await markXianyuAccountFailure(store, adminId, accountId, { errorCode, message, accountInvalid, source: api, recoveryRequest, expected: credential as import('./domain.js').CredentialRecord | undefined });
       if (classifyXianyuFailure({ errorCode, message, accountInvalid }).kind === 'verification_required') {
+        if (api === 'mtop.taobao.idlemessage.pc.user.query') {
+          xianyuIm.pauseChatUserInfoLookup(adminId, accountId, (credential as import('./domain.js').CredentialRecord | undefined)?.generation);
+        }
         xianyuIm.requestVerificationRecovery(adminId, accountId, api);
         await verificationRecoveryBridge?.publish({ adminId, accountId, source: api });
       }
     },
     onSuccess: async ({ adminId, accountId, api, startedAt }) => {
       if (api === 'mtop.taobao.idlemessage.pc.login.token') return; // IM registration plus a fresh platform heartbeat owns this source.
+      if (api === 'mtop.taobao.idlemessage.pc.user.query') {
+        const credential = await store.getCredential(adminId, accountId);
+        xianyuIm.clearChatUserInfoPause(adminId, accountId, credential?.generation);
+      }
       const account = await store.getAccount(adminId, accountId);
       if (account?.riskEpisode) await store.clearAccountRisk({ adminId, accountId, episode: account.riskEpisode, source: api, startedAt });
       if (account) await store.clearAccountDegraded({ adminId, accountId, source: api, startedAt });
@@ -473,7 +570,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
     return auditId;
-  });
+  }, (adminId, accountId) => accountProxy.getFetchForAccount(adminId, accountId));
   productSync = new ProductSyncService(store, xianyu, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
@@ -516,13 +613,37 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     if (!isTrustedPaidEvent(event)) return;
     await store.enqueuePaymentEvent({ adminId, accountId, eventRef: event.externalMessageRef, orderNo: extractTrustedOrderNo(event.raw), buyerRef: event.senderRef, itemRef: event.itemRef, conversationRef: event.externalConversationRef, receivedAt: trustedPaymentOccurredAt(event), observedAt: new Date().toISOString() });
     void paymentEventWorker.pollOnce().catch((error) => console.error(JSON.stringify({ component: 'payment-event-worker', event: 'wake_failed', accountId, error: error instanceof Error ? error.message : String(error) })));
-  }, async (adminId, accountId, source) => { await verificationRecoveryBridge?.publish({ adminId, accountId, source }); }, imOwnerClient, options.imClientFactory);
+  }, async (adminId, accountId, source) => { await verificationRecoveryBridge?.publish({ adminId, accountId, source }); }, imOwnerClient, options.imClientFactory, tradeRoleResolver, config.autoReplyMaxMessageAgeSeconds * 1_000, accountProxy, async (input) => {
+    try {
+      const productGate = input.itemRef ? await store.findProductAutoReplyEnabled(input.adminId, input.accountId, input.itemRef) : { enabled: true };
+      return autoReplyAdmissionCode({ enabled: true, messageAt: input.messageAt, productAutoReplyEnabled: productGate.enabled, productAutoReplyEnabledAt: productGate.enabledAt }) === undefined;
+    } catch (error) {
+      console.warn(JSON.stringify({ component: 'auto-reply', event: 'enqueue_gate_failed', accountId: input.accountId, errorCode: error instanceof Error ? error.message : 'ENQUEUE_GATE_FAILED' }));
+      return false;
+    }
+  }, async (input) => {
+    await assertCurrentAutoReplyAdmission(input.adminId, input.accountId, { conversationId: input.conversationId, inboundMessageId: input.inboundMessageId });
+  });
+  accountProxy.setOnProxyChanged(async ({ adminId, accountId }) => {
+    await verificationBrowser?.cancelSubject(accountId).catch(() => undefined);
+    await xianyuIm.resetClient(adminId, accountId).catch(() => undefined);
+    if (config.xianyuQrMode === 'real') void startXianyuListenerBestEffort(runtime, adminId, accountId);
+  });
   const imOwnerServer = imOwnerClient ? undefined : new XianyuImOwnerServer(imOwnerSecret, xianyuIm, store);
   const passwordOwner = options.verificationRecoveryOwner !== false && !imOwnerClient;
   const passwordLogin = new PasswordLoginService(store, auth, accounts, credentials,
     new PasswordLoginVault(options.passwordRepository ?? (store instanceof PostgresStore
       ? new PostgresPasswordLoginRepository(store.pool) : new MemoryPasswordLoginRepository()), config.credentialEncryptionKey, config.credentialLegacyFallbackEnabled),
-    options.passwordTransport ?? new XianyuPasswordHttp({deviceFactory:new OfficialPasswordDeviceFactory({root:config.xianyuVerificationBrowserUserDataDir,executablePath:config.xianyuVerificationBrowserExecutablePath})}), {
+    options.passwordTransport ?? new XianyuPasswordHttp({
+      resolveFetch: async ({ adminId, accountId }) => (adminId && accountId ? accountProxy.getFetchForAccount(adminId, accountId) : fetch),
+      deviceFactory: new OfficialPasswordDeviceFactory({
+        root: config.xianyuVerificationBrowserUserDataDir,
+        executablePath: config.xianyuVerificationBrowserExecutablePath,
+        prepareBrowserProxy: async ({ adminId, accountId }) => (adminId && accountId
+          ? accountProxy.prepareBrowserProxyForAccount(adminId, accountId)
+          : { proxy: undefined, extraArgs: [], close: async () => undefined }),
+      }),
+    }), {
       enabled: passwordOwner && config.xianyuPasswordLoginEnabled !== false && (config.xianyuQrMode === 'real' || !!options.passwordTransport),
       hydrate: (adminId, accountId, unb) => hydrateAccountProfile({ accounts, xianyu, adminId, accountId, fallbackSellerRef: unb, requestId: 'password-login', traceId: 'password-login' }),
       connected: async (adminId, accountId) => { await xianyuIm.resetClient(adminId, accountId); await startXianyuListenerBestEffort(runtime, adminId, accountId); },
@@ -565,6 +686,10 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
         throw new ServiceError(502, 'QR_GENERATE_FAILED', 'unable to generate xianyu qr session');
       }
     },
+    sendBuyerMessage: async ({ adminId, accountId, conversationId, text, requestId, traceId }) => {
+      const sent = await xianyuIm.sendText(adminId, accountId, conversationId, text, requestId, traceId);
+      return sent as unknown as Record<string, unknown>;
+    },
   });
   const wsServer = new WebSocketServer({ noServer: true });
   const workspaceRuntime: WorkspaceRuntime = config.agentRuntime === 'pi'
@@ -575,11 +700,10 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
     return auditId;
   }, coupons, autoReplyAgentSettings, workspaceCommands, undefined, async (adminId, accountId) => {
+    const accountClient = await resolveAccountModelClient(adminId, accountId);
+    if (accountClient) return accountClient;
     const actor = await store.findAdminById(adminId);
-    if (actor?.role === 'admin') return modelClient;
-    const configured = await openaiSettings.resolveForRuntime(adminId, accountId);
-    if (configured.length === 0) return undefined;
-    return resolveAccountModelClient(adminId, accountId);
+    return actor?.role === 'admin' ? modelClient : undefined;
   }, adminId => auth.assertActorAccess(adminId));
 
   // D-04: Redis-backed counters when Redis is configured, in-process
@@ -590,7 +714,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   );
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, accounts, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm, rateLimiter,
+    config, store, auth, invites, accounts, accountProxy, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm, rateLimiter,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -609,6 +733,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
       await new Promise<void>((resolve) => wsServer.close(() => resolve()));
       workspaceRuntime.stop();
       await modelProviderRuntime.close();
+      await accountProxy.close();
       await closeHttpServer(runtime.server);
       await redisRealtime?.close();
       await verificationRecoveryBridge?.close();
@@ -788,6 +913,7 @@ function createPiWorkspaceRuntime(config: AppConfig, store: Store, sharedModelCl
     model: config.modelName ?? 'account-configured',
     redactSecrets: [config.modelApiKey].filter((value): value is string => Boolean(value)),
     persistUserMessage: false,
+    planExecutionMode: 'autonomous',
     workspaceCommands,
     skillManager: piSkills,
     resolveModelClient: async ({ adminId, accountId }) => {
@@ -841,7 +967,17 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
     const result = await dispatch(runtime, ctx, response);
     if (result) writeJson(response, result.statusCode, result.body);
   } catch (error) {
-    const serviceError = error instanceof ServiceError ? error : error instanceof VerificationError ? new ServiceError(error.statusCode, error.code, error.message) : error instanceof PiSkillError && error.code === 'FORBIDDEN' ? new ServiceError(403, 'FORBIDDEN', error.message) : undefined;
+    const serviceError = error instanceof ServiceError
+      ? error
+      : error instanceof AccountProxyError
+        ? new ServiceError(error.statusCode, error.code, error.message)
+        : error instanceof Error && error.message === 'ACCOUNT_PROXY_VERSION_CONFLICT'
+          ? new ServiceError(409, 'ACCOUNT_PROXY_VERSION_CONFLICT', '代理配置已被其他操作更新，请刷新后重试')
+          : error instanceof VerificationError
+            ? new ServiceError(error.statusCode, error.code, error.message)
+            : error instanceof PiSkillError && error.code === 'FORBIDDEN'
+              ? new ServiceError(403, 'FORBIDDEN', error.message)
+              : undefined;
     const mapped = serviceError ?? new ServiceError(500, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'internal error');
     const body = failure(ctx, mapped.statusCode, mapped.code, mapped.message, mapped.details);
     writeJson(response, body.statusCode, body.body);
@@ -1467,10 +1603,10 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   if (riskNotificationMatch && ctx.method === 'POST') {
     return mutation(runtime, ctx, authContext, undefined, async () => success(ctx, { acknowledged: await store.acknowledgeRiskNotification(authContext.admin.id, riskNotificationMatch[1]) }));
   }
-  const accountMatch = ctx.path.match(/^\/api\/v1\/accounts\/([^/]+)(?:\/(scopes|connection|connection\/verify))?$/);
+  const accountMatch = ctx.path.match(/^\/api\/v1\/accounts\/([^/]+)(?:\/(scopes|connection|connection\/verify|proxy|proxy\/test|proxy\/tailscale\/status|proxy\/tailscale\/connect|proxy\/tailscale\/disconnect))?$/);
   if (ctx.path === '/api/v1/accounts' && ctx.method === 'GET') {
     const page = await accounts.list(authContext.admin.id, parseAccountListQuery(ctx.query));
-    const items = await accountOverviews(page.items, authContext.admin.id, runtime.autoReplyAgentSettings);
+    const items = await accountOverviews(page.items, authContext.admin.id, runtime.autoReplyAgentSettings, runtime.accountProxy);
     return { statusCode: 200, body: success(ctx, { ...page, items }).body };
   }
   if (ctx.path === '/api/v1/accounts' && ctx.method === 'POST') {
@@ -1484,14 +1620,95 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const accountId = decodeURIComponent(accountMatch[1]);
     if (!accountMatch[2] && ctx.method === 'GET') {
       const account = await accounts.get(authContext.admin.id, accountId);
-      const [overview] = await accountOverviews([account], authContext.admin.id, runtime.autoReplyAgentSettings);
+      const [overview] = await accountOverviews([account], authContext.admin.id, runtime.autoReplyAgentSettings, runtime.accountProxy);
       return { statusCode: 200, body: success(ctx, overview).body };
     }
      if (!accountMatch[2] && ctx.method === 'PATCH') return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await accounts.update({ adminId: authContext.admin.id, accountId, patch: { sellerRef: optionalString(ctx.body.sellerRef), displayName: optionalString(ctx.body.displayName), remark: optionalString(ctx.body.remark), avatarUrl: optionalString(ctx.body.avatarUrl), platformUserId: optionalString(ctx.body.platformUserId), status: typeof ctx.body.status === 'string' ? ctx.body.status as never : undefined }, requestId: ctx.requestId, traceId: ctx.traceId })));
-     if (!accountMatch[2] && ctx.method === 'DELETE') return mutation(runtime, ctx, authContext, accountId, async () => { await accounts.delete({ adminId: authContext.admin.id, accountId, requestId: ctx.requestId, traceId: ctx.traceId }); return success(ctx, { deleted: true }); });
+     if (!accountMatch[2] && ctx.method === 'DELETE') return mutation(runtime, ctx, authContext, accountId, async () => { await accounts.delete({ adminId: authContext.admin.id, accountId, requestId: ctx.requestId, traceId: ctx.traceId }); await runtime.accountProxy.cleanupDeletedAccount(accountId); return success(ctx, { deleted: true }); });
     if (accountMatch[2] === 'connection' && ctx.method === 'GET') {
       const account = await accounts.get(authContext.admin.id, accountId);
       return { statusCode: 200, body: success(ctx, connectionView(account)).body };
+    }
+    if (accountMatch[2] === 'proxy' && ctx.method === 'GET') {
+      const proxy = await runtime.accountProxy.get(authContext.admin.id, accountId);
+      return { statusCode: 200, body: success(ctx, proxy).body };
+    }
+    if (accountMatch[2] === 'proxy' && (ctx.method === 'PUT' || ctx.method === 'PATCH')) {
+      return mutation(runtime, ctx, authContext, accountId, async () => {
+        const body = ctx.body as Record<string, unknown>;
+        const configInput: AccountProxyInput = {
+          mode: optionalString(body.mode),
+          proxyUrl: optionalString(body.proxyUrl),
+          protocol: optionalString(body.protocol),
+          host: optionalString(body.host),
+          port: typeof body.port === 'number' || typeof body.port === 'string' ? body.port : undefined,
+          username: optionalString(body.username),
+          password: optionalString(body.password),
+          clearPassword: body.clearPassword === true,
+          exitNodeIp: optionalString(body.exitNodeIp),
+          exitNodeName: optionalString(body.exitNodeName),
+          failClosed: body.failClosed === undefined ? undefined : Boolean(body.failClosed),
+          expectedConfigVersion: body.expectedConfigVersion !== undefined ? Number(body.expectedConfigVersion) : undefined,
+        };
+        const saved = await runtime.accountProxy.update({
+          adminId: authContext.admin.id,
+          accountId,
+          config: configInput,
+          requestId: ctx.requestId,
+          traceId: ctx.traceId,
+        });
+        return success(ctx, saved);
+      });
+    }
+    if (accountMatch[2] === 'proxy/test' && ctx.method === 'POST') {
+      await auth.validateCsrf(authContext, ctx.headers, ctx.cookies);
+      const body = ctx.body as Record<string, unknown>;
+      const hasDraft = body && (body.mode !== undefined || body.host !== undefined || body.proxyUrl !== undefined || body.protocol !== undefined || body.port !== undefined || body.exitNodeIp !== undefined);
+      const draft: AccountProxyInput | undefined = hasDraft ? {
+        mode: optionalString(body.mode),
+        proxyUrl: optionalString(body.proxyUrl),
+        protocol: optionalString(body.protocol),
+        host: optionalString(body.host),
+        port: typeof body.port === 'number' || typeof body.port === 'string' ? body.port : undefined,
+        username: optionalString(body.username),
+        password: optionalString(body.password),
+        clearPassword: body.clearPassword === true,
+        exitNodeIp: optionalString(body.exitNodeIp),
+        exitNodeName: optionalString(body.exitNodeName),
+        failClosed: body.failClosed === undefined ? undefined : Boolean(body.failClosed),
+      } : undefined;
+      const tested = await runtime.accountProxy.test({ adminId: authContext.admin.id, accountId, draft });
+      return { statusCode: 200, body: success(ctx, tested).body };
+    }
+    if (accountMatch[2] === 'proxy/tailscale/status' && ctx.method === 'GET') {
+      const status = await runtime.accountProxy.getTailscaleStatus(authContext.admin.id, accountId);
+      return { statusCode: 200, body: success(ctx, status).body };
+    }
+    if (accountMatch[2] === 'proxy/tailscale/connect' && ctx.method === 'POST') {
+      await auth.validateCsrf(authContext, ctx.headers, ctx.cookies);
+      const body = ctx.body as Record<string, unknown>;
+      const status = await runtime.accountProxy.connectTailscale({
+        adminId: authContext.admin.id,
+        accountId,
+        authKey: optionalString(body.authKey),
+        exitNodeIp: optionalString(body.exitNodeIp),
+        exitNodeName: optionalString(body.exitNodeName),
+        requestId: ctx.requestId,
+        traceId: ctx.traceId,
+      });
+      return { statusCode: 200, body: success(ctx, status).body };
+    }
+    if (accountMatch[2] === 'proxy/tailscale/disconnect' && ctx.method === 'POST') {
+      await auth.validateCsrf(authContext, ctx.headers, ctx.cookies);
+      const body = ctx.body as Record<string, unknown>;
+      const result = await runtime.accountProxy.disconnectTailscale({
+        adminId: authContext.admin.id,
+        accountId,
+        purgeState: body.purgeState === true,
+        requestId: ctx.requestId,
+        traceId: ctx.traceId,
+      });
+      return { statusCode: 200, body: success(ctx, result).body };
     }
     if (accountMatch[2] === 'connection/verify' && ctx.method === 'POST') {
       const result = await mutation(runtime, ctx, authContext, accountId, async () => {
@@ -1593,7 +1810,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const accountId = optionalString(ctx.body.accountId);
     return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await orders.refresh({ adminId: authContext.admin.id, accountId, pageSize: ctx.body.pageSize, maxPages: ctx.body.maxPages, requestId: ctx.requestId, traceId: ctx.traceId })));
   }
-  const orderActionMatch = ctx.path.match(/^\/api\/v1\/orders\/([^/]+)\/(delivery-preview|deliver|cancel|retry)$/);
+  const orderActionMatch = ctx.path.match(/^\/api\/v1\/orders\/([^/]+)\/(delivery-preview|deliver|cancel|retry|retry-auto-delivery)$/);
   if (orderActionMatch) {
     const orderNo = decodeURIComponent(orderActionMatch[1]);
     const action = orderActionMatch[2];
@@ -1608,6 +1825,12 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     }
     if (action === 'retry' && ctx.method === 'POST') {
       return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await runtime.orderDelivery.retry({ adminId: authContext.admin.id, accountId, orderNo, idempotencyKey: requireIdempotencyKey(ctx), requestId: ctx.requestId, traceId: ctx.traceId })));
+    }
+    if (action === 'retry-auto-delivery' && ctx.method === 'POST') {
+      return mutation(runtime, ctx, authContext, accountId, async () => {
+        await orders.get({ adminId: authContext.admin.id, orderNo, accountId });
+        return success(ctx, await runtime.productAutomationTrigger.retryPaidAutoDelivery({ adminId: authContext.admin.id, accountId, orderNo, requestId: ctx.requestId, traceId: ctx.traceId }));
+      });
     }
     if (action === 'cancel' && ctx.method === 'POST') {
       return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await runtime.orderDelivery.cancel({ adminId: authContext.admin.id, accountId, orderNo, requestId: ctx.requestId, traceId: ctx.traceId })));

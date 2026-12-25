@@ -117,6 +117,24 @@ describe('products canonical API adapter', () => {
     expect(product).toMatchObject({ accountId: 'account-1', knowledgeBase: '支持数字资料交付。', configVersion: 8 });
   });
 
+  it('patches the product auto-reply switch with the current config version', async () => {
+    let request: { path: string; body?: unknown; headers?: Headers } | undefined;
+    const api = createProductsApi({
+      async get<T>() { return { success: true, data: { items: [], total: 0, page: 1, pageSize: 20, totalPages: 1 } } as T; },
+      async patch<T>(path: string, body?: unknown, init?: RequestInit) {
+        request = { path, body, headers: new Headers(init?.headers) };
+        return { success: true, data: { id: 'product-1', accountId: 'account-1', title: '闲置相机', status: 'published', configVersion: 4, autoReplyEnabled: false, updatedAt: '2026-12-13T00:00:00.000Z' } } as T;
+      },
+    });
+
+    const product = await api.setAutoReplyEnabled('product-1', { accountId: 'account-1', autoReplyEnabled: false, configVersion: 3, idempotencyKey: 'reply-key' });
+
+    expect(request).toMatchObject({ path: '/api/v1/products/product-1', body: { accountId: 'account-1', autoReplyEnabled: false } });
+    expect(request?.headers?.get('If-Match-Version')).toBe('3');
+    expect(request?.headers?.get('Idempotency-Key')).toBe('reply-key');
+    expect(product.autoReplyEnabled).toBe(false);
+  });
+
   it('calls conversation generation and optimization with product version guards', async () => {
     const calls: Array<{ path: string; body?: unknown; headers?: Headers }> = [];
     const api = createProductsApi({

@@ -35,7 +35,7 @@ assert.equal(services.worker?.environment?.XIANYU_IM_OWNER_URL, 'http://api:8080
 assert.equal(services.worker?.environment?.CREDENTIAL_ENCRYPTION_KEY, services.api?.environment?.CREDENTIAL_ENCRYPTION_KEY);
 
 const dockerfile = await readFile(resolve(repoRoot, 'apps/api/Dockerfile'), 'utf8');
-assert.match(dockerfile, /COPY --from=build \/app\/dist \.\/dist/);
+assert.match(dockerfile, /COPY --from=build \/app\/apps\/api\/dist \.\/dist/);
 assert.match(dockerfile, /CMD \["node", "dist\/index\.js"\]/);
 
 console.log('compose migration config passed');

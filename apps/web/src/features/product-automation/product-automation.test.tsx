@@ -282,7 +282,10 @@ describe('product automation components', () => {
     expect(html).toContain('自动确认发货');
     expect(html).toContain('发卡成功后执行');
     expect(html).toContain('data-testid="auto-confirm-delivery"');
-    expect(html).toContain('aria-pressed="true"');
+    expect(html).toContain('role="switch"');
+    expect(html).toContain('aria-checked="true"');
+    expect(html).not.toContain('automation-switch');
+    expect(html).not.toContain('aria-pressed=');
   });
 
   it('renders batch configuration with explicit apply checkboxes and disabled empty save', () => {
@@ -290,6 +293,8 @@ describe('product automation components', () => {
     expect(html).toContain('批量配置自动化');
     expect(html).toContain('应用付款后自动发货');
     expect(html).toContain('保存并启用');
+    expect(html).toContain('role="switch"');
+    expect(html).not.toContain('automation-switch');
     expect(html).toMatch(/disabled=""/);
   });
 });

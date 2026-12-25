@@ -61,6 +61,25 @@ describe('ProductTable', () => {
     expect(filledHtml).toContain('支持数字资料交付；付款后发送下载说明。');
     expect(filledHtml).toContain('title="支持数字资料交付；付款后发送下载说明。"');
     expect(filledHtml).toContain('>知识库</button>');
+    expect(filledHtml).toContain('aria-label="测试商品的自动回复"');
+    expect(filledHtml).toContain('role="switch"');
+    expect(filledHtml).toContain('aria-checked="true"');
+    expect(filledHtml).toContain('ui-switch on');
+  });
+
+  it('keeps the saved off state visible and disables the switch while saving', () => {
+    const html = renderToStaticMarkup(createElement(ProductTable, {
+      products: [{ ...product, autoReplyEnabled: false }], page: 1, totalPages: 1, total: 1, sortBy: 'xianyuOrder', sortOrder: 'asc',
+      onSortChange: vi.fn(), onPageChange: vi.fn(), onOpen: vi.fn(), onOpenXianyuDetail: vi.fn(), onOpenKnowledgeBase: vi.fn(),
+      onToggleAutoReply: vi.fn(), autoReplyPendingId: product.id,
+    }));
+    expect(html).toContain('role="switch"');
+    expect(html).toContain('aria-checked="false"');
+    expect(html).toContain('aria-busy="true" disabled=""');
+    expect(html).toContain('class="ui-switch"');
+    expect(html).not.toContain('<em>关闭</em>');
+    expect(html).not.toContain('<em>开启</em>');
+    expect(html).not.toContain('type="checkbox"');
   });
 
   it('constrains the product table to the available page height', () => {

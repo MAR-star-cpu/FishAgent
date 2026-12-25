@@ -522,6 +522,7 @@ async function main(): Promise<void> {
       FROM messages.conversations c
       JOIN messages.messages m ON m.conversation_id = c.id
       WHERE ($1::uuid IS NULL OR c.account_id = $1::uuid)
+        AND c.trade_role = 'seller'
         AND lower(coalesce(c.buyer_display_name, '')) <> ALL($2::text[])
       ORDER BY c.id, m.created_at, m.id
     `, [options.accountId || null, (options.excludedBuyers ?? DEFAULT_EXCLUDED_BUYERS).map((value) => value.toLocaleLowerCase())]);

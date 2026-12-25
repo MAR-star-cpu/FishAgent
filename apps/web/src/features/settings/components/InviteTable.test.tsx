@@ -52,4 +52,21 @@ describe('InviteTable actions', () => {
     expect(deleted).not.toMatch(/>禁用<|>启用<|>续期</);
   });
 
+  it('renders the unified centered table loading state while fetching invites', () => {
+    const html = renderToStaticMarkup(createElement(InviteTable, {
+      items: [invite],
+      newIds: new Set<string>(),
+      pending: null,
+      loading: true,
+      onCopy: vi.fn(),
+      onStatus: vi.fn(),
+      onRenew: vi.fn(),
+      onDelete: vi.fn(),
+    }));
+    expect(html).toContain('table-loading-state');
+    expect(html).toContain('invite-state-loading');
+    expect(html).toContain('table-loading-spinner');
+    expect(html).toContain('正在加载邀请码列表…');
+    expect(html).not.toContain('<table');
+  });
 });

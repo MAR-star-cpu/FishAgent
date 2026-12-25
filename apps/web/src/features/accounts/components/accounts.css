@@ -15,6 +15,9 @@
 .accounts-current-description { margin-top: 8px; font-size: 11px; }
 .accounts-domain-panel { display: flex; flex: 1; min-height: 0; flex-direction: column; padding: 0; overflow: hidden; }
 .accounts-domain-toolbar { display: flex; justify-content: space-between; gap: 16px; align-items: center; padding: 16px 18px; border-bottom: 1px solid var(--border); }
+.accounts-domain-verification-guide { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--warn-bg); color: var(--text); font-size: 11px; line-height: 1.55; }
+.accounts-domain-verification-guide strong { color: var(--warn); font-weight: 800; white-space: nowrap; }
+.accounts-domain-verification-guide span { color: var(--sub); min-width: 0; }
 .accounts-domain-toolbar h2 { margin: 0 0 3px; }
 .accounts-domain-toolbar p { margin: 0; font-size: 11px; }
 .accounts-domain-toolbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
@@ -23,8 +26,8 @@
 .accounts-domain-search { width: 260px; max-width: 260px; }
 .accounts-domain-table-region { display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .accounts-domain-table-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
-.accounts-domain-table { display: grid; min-width: 1100px; }
-.accounts-domain-row { display: grid; grid-template-columns: minmax(180px, 1.5fr) minmax(176px, 1.3fr) minmax(160px, 1fr) minmax(78px, .6fr) minmax(128px, .9fr) 252px; gap: 12px; align-items: center; justify-items: start; min-height: 64px; padding: 11px 18px; border-bottom: 1px solid var(--border); font-size: 12px; text-align: left; }
+.accounts-domain-table { display: grid; min-width: 1152px; }
+.accounts-domain-row { display: grid; grid-template-columns: minmax(180px, 1.5fr) minmax(176px, 1.3fr) minmax(160px, 1fr) minmax(78px, .6fr) minmax(128px, .9fr) 304px; gap: 12px; align-items: center; justify-items: start; min-height: 64px; padding: 11px 18px; border-bottom: 1px solid var(--border); font-size: 12px; text-align: left; }
 .accounts-domain-row:last-child { border-bottom: 0; }
 .accounts-domain-head { position: sticky; top: 0; z-index: 1; min-height: 40px; background: var(--bg); color: var(--sub); font-size: 11px; font-weight: 800; }
 .accounts-domain-account-cell { display: flex; align-items: center; gap: 9px; min-width: 0; width: 100%; }
@@ -40,14 +43,18 @@
 .accounts-domain-avatar img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .accounts-domain-enabled { color: var(--success); font-weight: 700; }
 .accounts-domain-health { display: grid; gap: 5px; min-width: 0; justify-items: start; }
+.accounts-domain-connection { display: grid; gap: 5px; min-width: 0; width: 100%; max-width: 100%; justify-items: start; }
+.accounts-domain-connection .badge { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.accounts-domain-connection [data-testid="account-proxy-badge"] { display: block; box-sizing: border-box; }
 .accounts-domain-health small { font-size: 11px; color: var(--sub); line-height: 1.5; overflow-wrap: anywhere; }
 .accounts-domain-muted { color: var(--sub); }
 .accounts-domain-updated { color: var(--sub); font-size: 10px; font-variant-numeric: tabular-nums; }
-.accounts-domain-row-actions { display: grid; grid-template-columns: repeat(4, max-content); justify-content: start; gap: 6px; max-width: 252px; text-align: left; }
+.accounts-domain-row-actions { display: grid; grid-template-columns: repeat(5, max-content); justify-content: start; gap: 6px; max-width: 304px; text-align: left; }
 .accounts-domain-row-actions .btn { grid-row: 1; white-space: nowrap; }
-.accounts-domain-row-actions > [role="alert"] { grid-row: 2; grid-column: 1 / -1; max-width: 252px; color: var(--danger); overflow-wrap: anywhere; }
+.accounts-domain-row-actions > [role="alert"] { grid-row: 2; grid-column: 1 / -1; max-width: 304px; color: var(--danger); overflow-wrap: anywhere; }
 .accounts-domain-state { display: flex; flex: 1 1 auto; flex-direction: column; align-items: center; justify-content: center; gap: 8px; width: 100%; min-height: 180px; box-sizing: border-box; padding: 28px; color: var(--sub); font-size: 11px; text-align: center; }
 .accounts-domain-panel > .accounts-domain-state { flex: 1; min-height: 0; }
+.accounts-domain-state.accounts-domain-state-loading { font-size: 14px; line-height: 1.6; }
 .accounts-domain-state strong { color: var(--text); font-size: 13px; }
 .accounts-domain-state span { max-width: 420px; line-height: 1.55; }
 .accounts-domain-state-error { color: var(--danger); background: linear-gradient(180deg, #fff, #FFFBFB); }
