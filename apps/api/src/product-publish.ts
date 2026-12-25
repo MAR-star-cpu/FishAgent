@@ -147,8 +147,9 @@ export class ProductPublishService {
     validatePublishInput(input);
     const prepared = await this.prepareRecommendation(input);
     // D-10: a manual category pick arrives as a '-10000' spec override with
-    // the full triple (catId/catName/channelCatId). Anything less is not a
-    // category — refuse instead of falling back to a default.
+    // catId/catName; an empty channelCatId falls back to catId (see
+    // categoryFromSpecOverride). Anything less is not a category — refuse
+    // instead of falling back to a default.
     const category = prepared.category ?? categoryFromSpecOverride(input.specOverrides);
     if (!category) {
       console.log(JSON.stringify({ level: 'warn', event: 'product.publish.category_required', adminId: input.adminId, accountId: input.accountId, requestId: input.requestId, traceId: input.traceId }));
@@ -438,14 +439,16 @@ function resolveCategory(payload: Record<string, unknown>, categoryCode?: string
 }
 
 /** D-10: a manual category pick from the publish form — the '-10000' spec
- * override carrying the full triple. Partial overrides do not count. */
+ * override carrying catId/catName. An empty channelCatId falls back to
+ * catId (the publish form says "留空时使用分类 ID"), so a blank channel
+ * ID still counts as a category instead of failing with CATEGORY_REQUIRED. */
 function categoryFromSpecOverride(overrides: ProductPublishSpecOverride[] | undefined): ProductPublishCategory | null {
   if (!overrides) return null;
   for (const override of overrides) {
     if (stringValue(override.propertyId) !== '-10000') continue;
     const catId = stringValue(override.catId);
     const catName = stringValue(override.catName) || stringValue(override.text);
-    const channelCatId = stringValue(override.channelCatId);
+    const channelCatId = stringValue(override.channelCatId) || catId;
     if (catId && catName && channelCatId) return { catId, catName, channelCatId, ...(stringValue(override.tbCatId) ? { tbCatId: stringValue(override.tbCatId) } : {}) };
   }
   return null;

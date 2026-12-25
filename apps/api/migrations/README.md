@@ -73,7 +73,7 @@
 
 ## 085 商品管理补齐（阶段 4，D-08/D-09）
 
-- `085_product_management_stage4.sql`：为 `products.products` 增加软删除（`deleted_at` / `deleted_reason`）与归档账本（`archived_at` / `archived_from_status`，CHECK 约束限定为合法状态值）及已删除商品的部分索引；为 `products.product_skus` 增加规格（`spec_name` / `spec_value`）、库存（`stock_quantity`，CHECK >= 0）与卡券绑定（`coupon_batch_id`，引用 `coupons.coupon_batches`，`ON DELETE SET NULL`）及已归档 SKU 的部分索引。
+- `085_product_management_stage4.sql`：为 `products.products` 增加软删除（`deleted_at` / `deleted_reason`）与归档账本（`archived_at` / `archived_from_status`，CHECK 约束限定为合法状态值）及已删除商品的部分索引；为 `products.product_skus` 增加规格（`spec_name` / `spec_value`）、库存（`stock_quantity`，CHECK >= 0）与卡券绑定（`coupon_batch_id`，引用 `coupons.coupon_batches`，`ON DELETE SET NULL`）及卡券绑定的部分索引。
 - SQL 全部幂等（`IF NOT EXISTS`），重放第二遍不报错；应用代码在列缺失时按未删除/未归档/无规格处理，但归档、删除与 SKU 写入依赖新列——先跑迁移再发新版。
 - 回滚：只回退应用到旧版（无归档/删除/SKU 管理），保留新增列用于审计；已归档商品恢复为 `archived_from_status`、已删除商品保留 `deleted_at` 标记，不做硬删除。同步永不复活软删除商品（`skipped_deleted`），回滚后该保护随应用版本一同回退，须先确认回收站为空或接受同步可能重新带回已删商品。
 

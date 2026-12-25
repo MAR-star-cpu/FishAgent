@@ -159,6 +159,30 @@ test('stage4 D-10: publishes with a manual -10000 category override when recomme
   }]);
 });
 
+test('stage4 D-10 B-2: publishes with a manual -10000 override when channelCatId is left blank', async () => {
+  let publishData: Record<string, unknown> | undefined;
+  const xianyu = {
+    async uploadChatImage() { return { success: true, accountInvalid: false, cookieHeader: 'redacted', url: 'https://img.example/1.jpg' }; },
+    async callApi(_adminId: string, _accountId: string, api: string, _version: string, data: Record<string, unknown>) {
+      if (api === 'mtop.taobao.idle.kgraph.property.recommend') return ok({ data: {} });
+      publishData = data;
+      return ok({ data: { itemId: 'manual-category-blank-channel-item' } });
+    },
+  } as unknown as XianyuMtopClient;
+  const products = { async create(input: Record<string, unknown>) { return { id: 'local-product-1', accountId: 'account-1', externalProductRef: 'manual-category-blank-channel-item', title: String(input.title), description: String(input.description), categoryCode: String(input.categoryCode), attributesJson: input.attributesJson as Record<string, unknown>, configVersion: 1, priceMinor: 19900, status: 'published', createdAt: '2026-09-24T00:00:00.000Z', updatedAt: '2026-09-24T00:00:00.000Z' }; } };
+  const service = new ProductPublishService(xianyu, products as never, async () => undefined, async () => 'audit-1');
+
+  await service.publish({
+    adminId: 'admin-1', accountId: 'account-1', title: '电子资料', description: '数字商品', categoryCode: 'digital',
+    priceMinor: 19900, postageMode: 'none', images: [{ filename: 'one.png', contentType: 'image/png', data: Buffer.from('image') }],
+    specOverrides: [{ propertyId: '-10000', propertyName: '分类', text: '电子资料', catId: '50023914', catName: '电子资料', channelCatId: '' }],
+    requestId: 'request-1', traceId: 'trace-1',
+  });
+
+  // The blank channel category ID falls back to the category ID.
+  assert.deepEqual(publishData?.itemCatDTO, { catId: '50023914', catName: '电子资料', channelCatId: '50023914', tbCatId: '' });
+});
+
 test('rejects fixed-price publish without postage before external calls', async () => {
   let called = false;
   const xianyu = { async uploadChatImage() { called = true; return { success: true, accountInvalid: false, cookieHeader: 'redacted', url: 'https://img.example/1.jpg' }; }, async callApi() { called = true; return ok({}); } } as unknown as XianyuMtopClient;

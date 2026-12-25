@@ -452,23 +452,26 @@ export class ProductService {
   async update(input: { adminId: string; productId: string; accountId?: string; expectedConfigVersion: unknown; patch: Record<string, unknown>; requestId: string; traceId: string }): Promise<ProductRecord> {
     if (!isUuid(input.productId)) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
     if (!Number.isSafeInteger(input.expectedConfigVersion) || Number(input.expectedConfigVersion) < 1) throw new ServiceError(422, 'VALIDATION_FAILED', 'expectedConfigVersion must be a positive integer');
+    // Stage 4 fix (B-1): every PATCH first resolves the product through
+    // getProduct, which hides soft-deleted rows — a deleted product is
+    // 404 here, so no field-only PATCH can mutate it and leak into a
+    // later restore. Previously only the accountId / autoReplyEnabled /
+    // status branches went through getProduct.
+    const existing = await this.store.getProduct(input.adminId, input.productId);
+    if (!existing) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
     if (input.accountId !== undefined) {
       if (!isUuid(input.accountId) || !(await this.store.hasAccountScope(input.adminId, input.accountId))) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
-      const scopedProduct = await this.store.getProduct(input.adminId, input.productId);
-      if (!scopedProduct) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
-      if (scopedProduct.accountId !== input.accountId) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
+      if (existing.accountId !== input.accountId) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
     }
     const patch = validateProductWrite(input.patch, true);
     if (patch.autoReplyEnabled !== undefined) {
-      const current = await this.store.getProduct(input.adminId, input.productId);
-      if (!current) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+      const current = existing;
       patch.autoReplyEnabledAt = resolveProductAutoReplyEnabledAt({ enabled: current.autoReplyEnabled !== false, enabledAt: current.autoReplyEnabledAt }, patch.autoReplyEnabled, new Date().toISOString()) ?? null;
     }
     if (patch.status !== undefined) {
       // Stage 4 (D-08): status only moves through archive/restore. Publish sets
       // status on create; no other transition is writable through PATCH.
-      const current = await this.store.getProduct(input.adminId, input.productId);
-      if (!current) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+      const current = existing;
       if (patch.status === 'archived') {
         if (current.status === 'archived') throw new ServiceError(422, 'INVALID_PRODUCT_STATUS_TRANSITION', 'product is already archived');
         patch.archivedAt = new Date().toISOString();

@@ -77,6 +77,19 @@ test('stage4: soft delete hides the product everywhere and the recycle bin resto
   assert.equal(found.id, product.id);
 });
 
+test('stage4 B-1: PATCH on a soft-deleted product is refused and restore keeps the original title', async () => {
+  const value = await fixture();
+  const product = await createPublished(value, '删后改标题');
+  const deleted = await value.service.deleteProduct({ ...req(value), productId: product.id });
+  assert.ok(deleted.deletedAt);
+  await rejectsWithCode(
+    value.service.update({ ...req(value), productId: product.id, expectedConfigVersion: deleted.configVersion, patch: { title: 'MUTATED-AFTER-DELETE' } }),
+    'NOT_FOUND',
+  );
+  const restored = await value.service.restoreDeletedProduct({ ...req(value), productId: product.id });
+  assert.equal(restored.title, '删后改标题');
+});
+
 test('stage4: sync never resurrects a soft-deleted product', async () => {
   const value = await fixture();
   const product = await value.store.createProduct({ adminId: value.admin.id, accountId: value.account.id, externalProductRef: 'XY-DEL-1', title: '同步跳过', status: 'published' });
