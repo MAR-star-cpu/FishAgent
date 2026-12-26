@@ -270,6 +270,60 @@ export interface ListingDraftListQuery {
   pageSize?: number;
 }
 
+/** Stage 7 N-1: one row of products.listing_publish_idempotency (migration 088). */
+export type PublishIdempotencyStatus = 'in_progress' | 'completed' | 'failed';
+
+export interface PublishIdempotencyResult {
+  productId: string;
+  itemId: string;
+  itemUrl: string;
+  priceMinor: number;
+  imageCount: number;
+}
+
+export interface PublishIdempotencyRecord {
+  id: string;
+  adminId: string;
+  draftId: string;
+  idempotencyKey: string;
+  requestFingerprint: string;
+  status: PublishIdempotencyStatus;
+  result?: PublishIdempotencyResult;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
+}
+
+export type ClaimPublishIdempotencyOutcome = 'claimed' | 'replay' | 'in_progress' | 'conflict';
+
+export interface ClaimPublishIdempotencyResult {
+  outcome: ClaimPublishIdempotencyOutcome;
+  record: PublishIdempotencyRecord;
+}
+
+/**
+ * Stage 7 D-18: one row of messages.message_archives (migration 089).
+ * `payload` is the full MessageRecord as archived (JSON), so a restore can
+ * re-insert the message with its original id; `deletedAt`/`deletedReason`
+ * are copied from the message (soft-deleted messages follow the same
+ * 180-day rule — the archive, not a separate path, is where their deletion
+ * state survives). `restoredAt` is set when the message is restored.
+ */
+export interface MessageArchiveRecord {
+  id: string;
+  messageId: string;
+  accountId: string;
+  conversationId: string;
+  externalMessageRef?: string;
+  storageKey: string;
+  payload: MessageRecord;
+  deletedAt?: string;
+  deletedReason?: ConversationDeletedReason;
+  archivedAt: string;
+  createdAt: string;
+  restoredAt?: string;
+}
+
 export interface ListingDraftListResult {
   items: ListingDraftRecord[];
   page: number;
@@ -1916,4 +1970,51 @@ export interface Store {
   countListingDraftsPublishedSince(adminId: string, accountId: string, dayStart: string): Promise<number>;
   /** published_at of the most recent published draft for one account, for the ≥60s publish interval. */
   getLastListingPublishAt(adminId: string, accountId: string): Promise<string | undefined>;
+  /**
+   * Stage 7 N-1: publish idempotency keys (migration 088). claim() is the
+   * single atomic decision point (row lock in Postgres): a fresh key is
+   * claimed `in_progress`; the same key + same fingerprint replays a
+   * `completed` row inside its TTL, reports `in_progress` while a duplicate
+   * is still running inside its lease, reports `conflict` when the same key
+   * carries a different fingerprint, and reclaims a `failed` row or any
+   * row past expires_at. `now` is ISO; leaseMs bounds the in-progress
+   * lease, ttlMs bounds the completed replay window.
+   */
+  claimListingPublishIdempotency(input: { adminId: string; draftId: string; idempotencyKey: string; requestFingerprint: string; leaseMs: number; ttlMs: number; now: string }): Promise<ClaimPublishIdempotencyResult>;
+  /** Mark a claimed key `completed` with the stored publish result (replayable until expires_at = now + ttlMs). */
+  completeListingPublishIdempotency(input: { adminId: string; draftId: string; idempotencyKey: string; result: PublishIdempotencyResult; ttlMs: number; now: string }): Promise<PublishIdempotencyRecord | undefined>;
+  /** Mark a claimed key `failed` (guard rejected the request before any MTOP call); a failed key is reclaimable on the next attempt. */
+  failListingPublishIdempotency(input: { adminId: string; draftId: string; idempotencyKey: string }): Promise<PublishIdempotencyRecord | undefined>;
+  /**
+   * Stage 7 B (message-level diff): soft-delete the messages of a
+   * conversation whose external refs are not in the kept set AND whose
+   * created_at is at/after `since` (the oldest message on the remote page).
+   * The `since` bound is what makes a partial remote page safe: messages
+   * older than the fetched window are never touched. Returns the number of
+   * messages soft-deleted.
+   */
+  softDeleteMessagesNotInSince(adminId: string, conversationId: string, externalRefsKept: string[], since: string, reason: ConversationDeletedReason): Promise<number>;
+  /**
+   * Stage 7 D-18 (180-day message retention): messages older than the
+   * cutoff, oldest first, across all accounts (system worker scope, no
+   * admin scoping — the worker is not acting for one admin). Includes
+   * already soft-deleted messages: they follow the same 180-day rule and
+   * their archive records keep deleted_at/deleted_reason.
+   */
+  listExpiredMessages(input: { createdBefore: string; limit?: number }): Promise<MessageRecord[]>;
+  /** Insert message archive rows (one per archived message); duplicates by message_id are ignored so a re-run after a crash never double-archives. */
+  recordMessageArchives(rows: MessageArchiveRecord[]): Promise<number>;
+  /** Hard-delete message rows that have already been archived. Only call after the object-storage write AND the archive row both succeeded. */
+  deleteMessagesByIds(ids: string[]): Promise<number>;
+  /** Archive records of one admin's accounts, newest archived first (queryable audit trail for the retention sweep). */
+  listMessageArchives(adminId: string, input: { accountId?: string; limit?: number }): Promise<MessageArchiveRecord[]>;
+  /** One archive record, scope-checked. */
+  getMessageArchive(adminId: string, archiveId: string): Promise<MessageArchiveRecord | undefined>;
+  /**
+   * Restore a message from its archive payload (re-inserts the message row
+   * with its original id). Returns undefined when the archive is missing,
+   * out of scope, or the message already exists (a restore never duplicates
+   * a live row). The archive row is kept and stamped restored_at.
+   */
+  restoreMessageArchive(adminId: string, archiveId: string): Promise<MessageRecord | undefined>;
 }

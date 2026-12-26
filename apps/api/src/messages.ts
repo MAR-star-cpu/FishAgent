@@ -19,6 +19,11 @@ export interface SyncDeletedConversationsResult {
   /** Conversations soft-deleted by this sync. */
   deleted: number;
   deletedConversationIds: string[];
+  /** Stage 7 B (observation mode): conversations that reached the delete threshold but were NOT deleted because markOnly was set. */
+  wouldDelete?: number;
+  wouldDeleteConversationIds?: string[];
+  /** True when this run only marked (never deleted). */
+  markOnly?: boolean;
 }
 
 export interface ConversationVM {
@@ -42,6 +47,9 @@ export interface ConversationVM {
   version: number;
   deletedAt?: string;
   deletedReason?: ConversationDeletedReason;
+  /** Stage 7 B: remote-missing marking, exposed so the frontend can show the mark state ("远端缺失 ×N 次") without a second query. */
+  missingSince?: string;
+  missingCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -82,7 +90,7 @@ export interface RealtimeEventVM {
 type EventListener = (event: RealtimeEventVM) => void;
 
 function toConversationVM(conversation: ConversationRecord): ConversationVM {
-  return { conversationId: conversation.id, accountId: conversation.accountId, buyerRef: conversation.buyerRef, buyerDisplayName: conversation.buyerDisplayName, buyerAvatarUrl: conversation.buyerAvatarUrl, itemRef: conversation.itemRef, itemTitle: conversation.itemTitle, itemImageUrl: conversation.itemImageUrl, tradeRole: conversation.tradeRole ?? 'unknown', tradeRoleSource: conversation.tradeRoleSource, tradeRoleItemRef: conversation.tradeRoleItemRef, itemSellerRef: conversation.itemSellerRef, tradeRoleVerifiedAt: conversation.tradeRoleVerifiedAt, unreadCount: conversation.unreadCount, lastMessagePreview: conversation.lastMessagePreview, lastMessageAt: conversation.lastMessageAt, handlingMode: conversation.handlingMode, version: conversation.version, deletedAt: conversation.deletedAt, deletedReason: conversation.deletedReason, createdAt: conversation.createdAt, updatedAt: conversation.updatedAt };
+  return { conversationId: conversation.id, accountId: conversation.accountId, buyerRef: conversation.buyerRef, buyerDisplayName: conversation.buyerDisplayName, buyerAvatarUrl: conversation.buyerAvatarUrl, itemRef: conversation.itemRef, itemTitle: conversation.itemTitle, itemImageUrl: conversation.itemImageUrl, tradeRole: conversation.tradeRole ?? 'unknown', tradeRoleSource: conversation.tradeRoleSource, tradeRoleItemRef: conversation.tradeRoleItemRef, itemSellerRef: conversation.itemSellerRef, tradeRoleVerifiedAt: conversation.tradeRoleVerifiedAt, unreadCount: conversation.unreadCount, lastMessagePreview: conversation.lastMessagePreview, lastMessageAt: conversation.lastMessageAt, handlingMode: conversation.handlingMode, version: conversation.version, deletedAt: conversation.deletedAt, deletedReason: conversation.deletedReason, missingSince: conversation.missingSince, missingCount: conversation.missingCount, createdAt: conversation.createdAt, updatedAt: conversation.updatedAt };
 }
 
 function toMessageVM(message: MessageRecord): MessageVM {
@@ -218,8 +226,15 @@ export class MessageService {
    *   consecutive missing syncs, or after SYNC_DELETED_MISSING_GRACE_MS;
    * - conversations without a remote ref (local-only) are never compared;
    * - the diff is strictly scoped to the requested accountId.
+   *
+   * Stage 7 B adds `markOnly` (observation mode for the timed worker): the
+   * diff and the marking run exactly as above, but a conversation that
+   * reaches the delete threshold is counted in `wouldDelete` instead of
+   * being soft-deleted. The threshold rule itself is unchanged; only the
+   * final step is held back while the one-week observation runs. The
+   * manual "同步删除状态" button keeps markOnly unset (default false).
    */
-  async syncDeletedConversations(input: { adminId: string; accountId: string; requestId: string; traceId: string }): Promise<SyncDeletedConversationsResult> {
+  async syncDeletedConversations(input: { adminId: string; accountId: string; requestId: string; traceId: string; markOnly?: boolean }): Promise<SyncDeletedConversationsResult> {
     if (!(await this.store.hasAccountScope(input.adminId, input.accountId))) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
     if (!this.listRemoteConversationRefs) throw new ServiceError(503, 'XIANYU_SYNC_UNAVAILABLE', 'conversation sync is not configured for this deployment');
     let remoteRefs: string[] | undefined;
@@ -232,6 +247,7 @@ export class MessageService {
     const remote = new Set(remoteRefs);
     const local = await this.store.listConversationExternalRefs(input.adminId, input.accountId);
     const deletedConversationIds: string[] = [];
+    const wouldDeleteConversationIds: string[] = [];
     let missing = 0;
     for (const entry of local) {
       if (remote.has(entry.externalConversationRef)) {
@@ -245,6 +261,10 @@ export class MessageService {
       const missingSinceMs = marked.missingSince ? Date.parse(marked.missingSince) : Date.now();
       const overGrace = Date.now() - missingSinceMs >= SYNC_DELETED_MISSING_GRACE_MS;
       if (missingCount < SYNC_DELETED_MISSING_THRESHOLD && !overGrace) continue;
+      if (input.markOnly) {
+        wouldDeleteConversationIds.push(entry.conversationId);
+        continue;
+      }
       const deleted = await this.store.softDeleteConversation(input.adminId, entry.conversationId, 'remote_missing');
       if (!deleted) continue;
       await this.audit({ actorId: input.adminId, action: 'conversation.deleted', targetRef: entry.conversationId, requestId: input.requestId, traceId: input.traceId, payload: { reason: 'remote_missing' as ConversationDeletedReason, missingCount, missingSince: marked.missingSince }, accountId: deleted.conversation.accountId });
@@ -252,7 +272,7 @@ export class MessageService {
       try { void Promise.resolve(this.publishExternal?.(deleted.event)).catch(() => undefined); } catch { /* Redis transport must not fail a committed sync */ }
       deletedConversationIds.push(entry.conversationId);
     }
-    const result: SyncDeletedConversationsResult = { accountId: input.accountId, checked: local.length, missing, deleted: deletedConversationIds.length, deletedConversationIds };
+    const result: SyncDeletedConversationsResult = { accountId: input.accountId, checked: local.length, missing, deleted: deletedConversationIds.length, deletedConversationIds, wouldDelete: wouldDeleteConversationIds.length, wouldDeleteConversationIds, ...(input.markOnly ? { markOnly: true } : {}) };
     await this.audit({ actorId: input.adminId, action: 'conversation.sync-deleted', targetRef: input.accountId, requestId: input.requestId, traceId: input.traceId, payload: result, accountId: input.accountId });
     return result;
   }

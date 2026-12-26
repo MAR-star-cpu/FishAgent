@@ -70,6 +70,7 @@ export function ConversationList({ conversations, activeConversationId, onSelect
           <span className="messages-conversation-meta">
             <small>{formatTime(conversation.lastMessageAt)}</small>
             {conversation.unreadCount > 0 && <b aria-label={`${conversation.unreadCount} 条未读`}>{conversation.unreadCount > 99 ? '99+' : conversation.unreadCount}</b>}
+            {(conversation.missingCount ?? 0) > 0 && <span className="messages-remote-missing-badge" title={`该会话在闲鱼服务端列表中已连续缺失 ${conversation.missingCount} 次${conversation.missingSince ? `（首次缺失 ${formatTime(conversation.missingSince)}）` : ''}，仅标记观察，尚未隐藏`}>远端缺失×{conversation.missingCount}</span>}
             {conversation.itemImageUrl && <img className="messages-conversation-item" src={conversation.itemImageUrl} alt={conversation.itemTitle || '商品缩略图'} />}
           </span>
         </button>

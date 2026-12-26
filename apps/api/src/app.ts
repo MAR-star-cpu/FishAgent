@@ -30,6 +30,7 @@ import { XianyuVerificationRecoveryBridge } from './xianyu-verification-recovery
 import { IM_OWNER_RPC_PATH, XianyuImOwnerClient, XianyuImOwnerServer } from './xianyu-im-owner-rpc.js';
 import { RateLimiter, RedisRateLimitStore, classifyRateLimitTier, rateLimitKey } from './rate-limit.js';
 import { MessageRealtimeHub, MessageService } from './messages.js';
+import { MessageRetentionService } from './message-retention.js';
 import { RedisConversationEventBridge } from './messages-realtime.js';
 import { decodeMessageHistoryCursor, encodeMessageHistoryCursor } from './message-history-cursor.js';
 import { InProcessAgentRuntime, isTerminalRunStatus, WorkspaceService, type WorkspaceRuntime } from './workspace.js';
@@ -109,6 +110,8 @@ export interface AppRuntime {
   modelProviderRuntime: ModelProviderRuntimePool;
   dashboard: DashboardService;
   messages: MessageService;
+  /** Stage 7 D-18: 180-day message retention (archive to object storage, then delete). */
+  messageRetention: MessageRetentionService;
   autoReply: AutoReplyService;
   autoReplyRepair: AutoReplyRepairRuntime;
   autoReplyAgentSettings: AutoReplyAgentSettingsService;
@@ -382,6 +385,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     ? new RedisConversationEventBridge(config.redisUrl, (event) => realtime.publish(event))
     : undefined;
   redisRealtime?.start();
+  const messageRetention = new MessageRetentionService(store, objectStorage, { retentionDays: config.messageRetentionDays });
   const messages = new MessageService(store, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
@@ -726,7 +730,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   );
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, accounts, accountProxy, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, autoListing, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, imageProviderSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm, rateLimiter,
+    config, store, auth, invites, accounts, accountProxy, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, autoListing, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, imageProviderSettings, modelProviderRuntime, dashboard, messages, messageRetention, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm, rateLimiter,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -997,7 +1001,7 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
 }
 
 async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: ServerResponse): Promise<{ statusCode: number; body: unknown } | undefined> {
-  const { auth, invites, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
+  const { auth, invites, accounts, coupons, orders, products, productAutomation, productSync, credentials, apiKeyCredentials, dashboard, messages, messageRetention, workspace, piSkills, store, config, xianyuIm, modelProviderRuntime } = runtime;
   if (ctx.path === '/healthz' && ctx.method === 'GET') {
     const health = await store.health();
     const redis = !config.redisUrl || !runtime.redisRealtime
@@ -1389,6 +1393,20 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   if (ctx.path === '/api/v1/conversations/deleted' && ctx.method === 'GET') {
     const result = await messages.listDeletedConversations(authContext.admin.id, parseConversationListQuery(ctx.query));
     return { statusCode: 200, body: success(ctx, result).body };
+  }
+  if (ctx.path === '/api/v1/messages/archives' && ctx.method === 'GET') {
+    // Stage 7 D-18: list archived (retention-expired) messages, scope-checked to this admin.
+    const limit = Math.min(100, Math.max(1, Number(ctx.query.limit ?? 50) || 50));
+    const result = await messageRetention.listArchives(authContext.admin.id, { accountId: optionalString(ctx.query.accountId), limit });
+    return { statusCode: 200, body: success(ctx, { items: result }).body };
+  }
+  const messageArchiveRestoreMatch = ctx.path.match(/^\/api\/v1\/messages\/archives\/([^/]+)\/restore$/);
+  if (messageArchiveRestoreMatch && ctx.method === 'POST') {
+    // Stage 7 D-18: restore one archived message to messages.messages (original id, no duplicate if a live row already exists).
+    const archiveId = decodeURIComponent(messageArchiveRestoreMatch[1]);
+    const restored = await messageRetention.restoreArchive(authContext.admin.id, archiveId);
+    if (!restored) throw new ServiceError(404, 'MESSAGE_ARCHIVE_NOT_FOUND', 'message archive not found');
+    return { statusCode: 200, body: success(ctx, restored).body };
   }
   const conversationDeleteMatch = ctx.path.match(/^\/api\/v1\/conversations\/([^/]+)$/);
   if (conversationDeleteMatch && ctx.method === 'DELETE') {
@@ -2173,6 +2191,10 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
         postageMode: ctx.body.postageMode === undefined ? undefined : parsePublishPostageMode(ctx.body.postageMode),
         postageMinor: parseOptionalPublishMinor(ctx.body.postageMinor),
         location: optionalString(ctx.body.location),
+        // Stage 7 N-1: the Idempotency-Key header wins (the web client
+        // already sends one per publish call); a body field is accepted
+        // too; absent both, the service generates a key and returns it.
+        idempotencyKey: ctx.headers['idempotency-key'] ?? optionalString(ctx.body.idempotencyKey),
         requestId: ctx.requestId,
         traceId: ctx.traceId,
       });

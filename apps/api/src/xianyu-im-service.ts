@@ -285,6 +285,38 @@ export class XianyuImService {
     return { hasMore: Boolean(page.hasMore), nextCursor: numeric(page.nextCursor) };
   }
 
+  /**
+   * Stage 7 B (message-level diff): read-only remote message refs for one
+   * conversation — the latest page only, nothing imported, nothing written.
+   * Unlike listMessages() above, this never calls importExternalMessage:
+   * the timed comparison worker must observe the remote list without
+   * changing local state first (importing would make the diff compare the
+   * remote list against itself). Returns the refs plus the oldest message
+   * time on the fetched page, which bounds the local comparison window —
+   * local messages older than that page are never treated as recalled.
+   * Throws on any fetch failure so the caller skips the conversation
+   * instead of mistaking a failed read for an empty remote list.
+   */
+  async listRemoteMessageRefs(adminId: string, accountId: string, conversationId: string, limit = 100): Promise<{ refs: string[]; oldestCreatedAt?: string; hasMore: boolean }> {
+    if (this.ownerClient) return this.ownerClient.call('listRemoteMessageRefs', [adminId, accountId, conversationId, limit]);
+    const conversation = await this.getConversation(adminId, accountId, conversationId);
+    const externalRef = conversation.externalConversationRef;
+    if (!externalRef) throw new ServiceError(409, 'EXTERNAL_CONVERSATION_MISSING', 'conversation is not linked to xianyu');
+    const client = await this.ensureClient(adminId, accountId);
+    const page = await this.withAccountFailure(adminId, accountId, () => client.listMessages(externalRef, undefined, limit), 'im_read');
+    const models = Array.isArray(page.userMessageModels) ? page.userMessageModels : [];
+    const refs: string[] = [];
+    let oldestCreatedAt: string | undefined;
+    for (const item of models) {
+      const parsed = normalizeHistoryMessage(item, client.selfUserIds);
+      if (!parsed) continue;
+      refs.push(parsed.externalMessageRef);
+      if (parsed.externalMessageRefAliases) refs.push(...parsed.externalMessageRefAliases);
+      if (!oldestCreatedAt || parsed.createdAt < oldestCreatedAt) oldestCreatedAt = parsed.createdAt;
+    }
+    return { refs: [...new Set(refs)], oldestCreatedAt, hasMore: Boolean(page.hasMore) };
+  }
+
   async markConversationRead(adminId: string, accountId: string, conversationId: string, requestId: string, traceId: string): Promise<unknown> {
     if (this.ownerClient) return this.ownerClient.call('markConversationRead', [adminId, accountId, conversationId, requestId, traceId]);
     const conversation = await this.getConversation(adminId, accountId, conversationId);

@@ -26,6 +26,9 @@ export interface ConversationVM {
   handlingMode: 'ai' | 'human';
   version: number;
   deletedAt?: string;
+  /** Stage 7 B: remote-missing marking from the timed comparison worker (missingSince = first absence, missingCount = consecutive absences). Shown as a badge in the conversation list; the conversation is only hidden after the 3-miss / 24h rule and only by the manual sync path while observation runs. */
+  missingSince?: string;
+  missingCount?: number;
   createdAt: string;
   updatedAt: string;
 }
