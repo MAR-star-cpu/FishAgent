@@ -63,6 +63,8 @@ export interface AppConfig {
   objectStorageRegion: string;
   autoReplySendMode?: AutoReplySendMode;
   autoReplyMaxMessageAgeSeconds: number;
+  /** Stage 7 D-18: message retention window in days (default 180, clamped 1–3650 in MessageRetentionService). */
+  messageRetentionDays: number;
   buyerAllowlist?: string[];
   /** Product automation external writes remain blocked until all live gates pass. */
   productAutomationExecutionMode: ProductAutomationExecutionMode;
@@ -159,6 +161,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     objectStorageRegion: env.OBJECT_STORAGE_REGION?.trim() || 'us-east-1',
     autoReplySendMode,
     autoReplyMaxMessageAgeSeconds: resolveAutoReplyMaxMessageAgeSeconds(env.AUTO_REPLY_MAX_MESSAGE_AGE_SECONDS),
+    messageRetentionDays: positiveNumber(env.MESSAGE_RETENTION_DAYS, 180),
     buyerAllowlist,
     autoReplyRepairMode,
     autoReplyPolicyJson: env.AUTO_REPLY_POLICY_JSON?.trim() || undefined,

@@ -6,7 +6,7 @@ import { purgeMemoryAccount } from './account-purge-memory.js';
 import type { AccountDeletionCleanup } from './account-purge-postgres.js';
 import { inviteAccessStatus } from './invite-access.js';
 import type { AccountProxyRecord } from './account-proxy-policy.js';
-import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, ConversationTradeRole, ConversationTradeRoleSource, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, DeliveryStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductAutoReplyGate, ProductPatch, ProductRecord, ProductSkuInput, ProductSkuPatch, ProductSkuRecord, ProductStatus, RecordAccountProxyCheckInput, SessionRecord, Store, UpsertAccountProxyInput, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord, ListingDraftImageRecord, ListingDraftListQuery, ListingDraftListResult, ListingDraftRecord, ListingPrompt, ListingReferenceSummary } from './domain.js';
+import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ClaimPublishIdempotencyResult, ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, ConversationTradeRole, ConversationTradeRoleSource, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, DeliveryStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageArchiveRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductAutoReplyGate, ProductPatch, ProductRecord, ProductSkuInput, ProductSkuPatch, ProductSkuRecord, ProductStatus, PublishIdempotencyRecord, PublishIdempotencyResult, RecordAccountProxyCheckInput, SessionRecord, Store, UpsertAccountProxyInput, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord, ListingDraftImageRecord, ListingDraftListQuery, ListingDraftListResult, ListingDraftRecord, ListingPrompt, ListingReferenceSummary } from './domain.js';
 import { autoReplyStageForStatus } from './domain.js';
 import type { AccountVerificationRisk, CredentialRefreshUpdate, VerificationRecoveryRequest } from './domain.js';
 import { projectAutoReplyRun } from './auto-reply-activity-projection.js';
@@ -132,6 +132,8 @@ export class MemoryStore implements Store {
   private readonly listingDrafts = new Map<string, ListingDraftRecord>();
   private readonly listingDraftImages = new Map<string, ListingDraftImageRecord>();
   private readonly listingDraftClaims = new Map<string, string>();
+  private readonly publishIdempotency = new Map<string, PublishIdempotencyRecord>();
+  private readonly messageArchives = new Map<string, MessageArchiveRecord>();
   private readonly productAutomations = new Map<string, ProductAutomationConfigRecord>();
   private readonly orders = new Map<string, OrderRecord>();
   private readonly paymentEvents = new Map<string, PaymentEventJob & { leaseUntil?: string }>();
@@ -1213,6 +1215,117 @@ export class MemoryStore implements Store {
   async getLastListingPublishAt(adminId: string, accountId: string): Promise<string | undefined> {
     const published = [...this.listingDrafts.values()].filter((draft) => draft.adminId === adminId && draft.accountId === accountId && draft.status === 'published' && draft.publishedAt).sort((a, b) => (b.publishedAt ?? '').localeCompare(a.publishedAt ?? ''));
     return published[0]?.publishedAt;
+  }
+
+  /**
+   * Stage 7 N-1 (memory mirror of the Postgres claim). The whole decision
+   * runs with no await between the read and the write, so one event-loop
+   * turn cannot interleave a second claim on the same key — the same
+   * atomicity the row lock gives in Postgres.
+   */
+  async claimListingPublishIdempotency(input: { adminId: string; draftId: string; idempotencyKey: string; requestFingerprint: string; leaseMs: number; ttlMs: number; now: string }): Promise<ClaimPublishIdempotencyResult> {
+    const nowMs = Date.parse(input.now);
+    if (!Number.isFinite(nowMs)) throw new Error('PUBLISH_IDEMPOTENCY_TIME_INVALID');
+    const mapKey = `${input.draftId}:${input.idempotencyKey}`;
+    const existing = this.publishIdempotency.get(mapKey);
+    if (!existing) {
+      const record: PublishIdempotencyRecord = { id: createId(), adminId: input.adminId, draftId: input.draftId, idempotencyKey: input.idempotencyKey, requestFingerprint: input.requestFingerprint, status: 'in_progress', createdAt: input.now, updatedAt: input.now, expiresAt: new Date(nowMs + input.leaseMs).toISOString() };
+      this.publishIdempotency.set(mapKey, record);
+      return { outcome: 'claimed', record: { ...record } };
+    }
+    const expired = Date.parse(existing.expiresAt) <= nowMs;
+    if (existing.requestFingerprint !== input.requestFingerprint && !expired) return { outcome: 'conflict', record: { ...existing } };
+    if (existing.status === 'completed' && !expired) return { outcome: 'replay', record: { ...existing } };
+    if (existing.status === 'in_progress' && !expired) return { outcome: 'in_progress', record: { ...existing } };
+    const reclaimed: PublishIdempotencyRecord = { ...existing, requestFingerprint: input.requestFingerprint, status: 'in_progress', result: undefined, updatedAt: input.now, expiresAt: new Date(nowMs + input.leaseMs).toISOString() };
+    this.publishIdempotency.set(mapKey, reclaimed);
+    return { outcome: 'claimed', record: { ...reclaimed } };
+  }
+
+  async completeListingPublishIdempotency(input: { adminId: string; draftId: string; idempotencyKey: string; result: PublishIdempotencyResult; ttlMs: number; now: string }): Promise<PublishIdempotencyRecord | undefined> {
+    const mapKey = `${input.draftId}:${input.idempotencyKey}`;
+    const existing = this.publishIdempotency.get(mapKey);
+    if (!existing || existing.adminId !== input.adminId || existing.status !== 'in_progress') return undefined;
+    const completed: PublishIdempotencyRecord = { ...existing, status: 'completed', result: { ...input.result }, updatedAt: input.now, expiresAt: new Date(Date.parse(input.now) + input.ttlMs).toISOString() };
+    this.publishIdempotency.set(mapKey, completed);
+    return { ...completed };
+  }
+
+  async failListingPublishIdempotency(input: { adminId: string; draftId: string; idempotencyKey: string }): Promise<PublishIdempotencyRecord | undefined> {
+    const mapKey = `${input.draftId}:${input.idempotencyKey}`;
+    const existing = this.publishIdempotency.get(mapKey);
+    if (!existing || existing.adminId !== input.adminId || existing.status !== 'in_progress') return undefined;
+    const failed: PublishIdempotencyRecord = { ...existing, status: 'failed', updatedAt: new Date().toISOString() };
+    this.publishIdempotency.set(mapKey, failed);
+    return { ...failed };
+  }
+
+  async softDeleteMessagesNotInSince(adminId: string, conversationId: string, externalRefsKept: string[], since: string, reason: ConversationDeletedReason): Promise<number> {
+    const conversation = await this.getConversation(adminId, conversationId);
+    if (!conversation) return 0;
+    const kept = new Set(externalRefsKept);
+    let count = 0;
+    for (const message of this.messages.values()) {
+      if (message.conversationId !== conversationId || message.deletedAt || !message.externalMessageRef || kept.has(message.externalMessageRef) || message.createdAt < since) continue;
+      message.deletedAt = new Date().toISOString();
+      message.deletedReason = reason;
+      count += 1;
+    }
+    return count;
+  }
+
+  async listExpiredMessages(input: { createdBefore: string; limit?: number }): Promise<MessageRecord[]> {
+    const limit = Math.max(1, Math.min(1000, Math.trunc(input.limit ?? 100)));
+    return [...this.messages.values()]
+      .filter((message) => message.createdAt < input.createdBefore)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+      .slice(0, limit)
+      .map((message) => ({ ...message, riskFlags: [...message.riskFlags] }));
+  }
+
+  async recordMessageArchives(rows: MessageArchiveRecord[]): Promise<number> {
+    let inserted = 0;
+    for (const row of rows) {
+      if ([...this.messageArchives.values()].some((existing) => existing.messageId === row.messageId)) continue;
+      this.messageArchives.set(row.id, { ...row, payload: { ...row.payload, riskFlags: [...row.payload.riskFlags] } });
+      inserted += 1;
+    }
+    return inserted;
+  }
+
+  async deleteMessagesByIds(ids: string[]): Promise<number> {
+    let deleted = 0;
+    for (const id of ids) if (this.messages.delete(id)) deleted += 1;
+    return deleted;
+  }
+
+  async listMessageArchives(adminId: string, input: { accountId?: string; limit?: number }): Promise<MessageArchiveRecord[]> {
+    if (input.accountId && !(await this.hasAccountScope(adminId, input.accountId))) return [];
+    const scoped = new Set((await this.listScopes(adminId)).map((scope) => scope.accountId));
+    const limit = Math.max(1, Math.min(100, Math.trunc(input.limit ?? 50)));
+    return [...this.messageArchives.values()]
+      .filter((archive) => scoped.has(archive.accountId) && (!input.accountId || archive.accountId === input.accountId))
+      .sort((a, b) => b.archivedAt.localeCompare(a.archivedAt) || b.id.localeCompare(a.id))
+      .slice(0, limit)
+      .map((archive) => ({ ...archive, payload: { ...archive.payload, riskFlags: [...archive.payload.riskFlags] } }));
+  }
+
+  async getMessageArchive(adminId: string, archiveId: string): Promise<MessageArchiveRecord | undefined> {
+    const archive = this.messageArchives.get(archiveId);
+    if (!archive || !(await this.hasAccountScope(adminId, archive.accountId))) return undefined;
+    return { ...archive, payload: { ...archive.payload, riskFlags: [...archive.payload.riskFlags] } };
+  }
+
+  async restoreMessageArchive(adminId: string, archiveId: string): Promise<MessageRecord | undefined> {
+    const archive = await this.getMessageArchive(adminId, archiveId);
+    if (!archive) return undefined;
+    if (this.messages.has(archive.messageId)) return undefined;
+    if ([...this.messages.values()].some((message) => message.conversationId === archive.conversationId && message.externalMessageRef && archive.externalMessageRef && message.externalMessageRef === archive.externalMessageRef)) return undefined;
+    const restored: MessageRecord = { ...archive.payload, riskFlags: [...archive.payload.riskFlags] };
+    this.messages.set(restored.id, restored);
+    const stored = this.messageArchives.get(archiveId);
+    if (stored) stored.restoredAt = new Date().toISOString();
+    return { ...restored, riskFlags: [...restored.riskFlags] };
   }
 
   async listCouponBatches(adminId: string, query: CouponBatchListQuery): Promise<CouponBatchListResult> {

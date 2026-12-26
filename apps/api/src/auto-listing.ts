@@ -4,6 +4,7 @@ import type { ModelClient } from './model-client.js';
 import type { ObjectStorage } from './object-storage.js';
 import { normalizeProductCatalogSearchText } from './auto-reply-product-search.js';
 import type { ProductPublishService, ProductPublishSpecOverride } from './product-publish.js';
+import { PUBLISH_IDEMPOTENCY_LEASE_MS, PUBLISH_IDEMPOTENCY_TTL_MS, normalizePublishIdempotencyKey, publishRequestFingerprint } from './publish-idempotency.js';
 import { ProductService, ServiceError } from './services.js';
 import {
   IMAGE_GENERATION_INITIAL_COUNT,
@@ -37,6 +38,10 @@ import type { ImageProviderResolvedConfig } from './image-provider-settings.js';
  * - MTOP 429 pause (30 min/account) is enforced inside
  *   XianyuMtopClient.callApi for the publish API (D-05); this service
  *   does not re-implement it.
+ * - Stage 7 N-1 publish idempotency key: same key + same parameters
+ *   replays the first result, a concurrent duplicate gets 409
+ *   IDEMPOTENCY_IN_PROGRESS, the same key with different parameters gets
+ *   409 IDEMPOTENCY_CONFLICT (see publish-idempotency.ts).
  * - AI images: per-draft generation budget 6 attempts (initial + retries);
  *   a failed generation never blocks the draft — copy stays, the failure is
  *   a warning, and the human retries one image or uploads their own photo.
@@ -111,6 +116,8 @@ export interface ListingDraftPublishInput {
   postageMode?: 'free' | 'distance' | 'fixed' | 'none';
   postageMinor?: number;
   location?: string;
+  /** Stage 7 N-1: client-supplied idempotency key (`Idempotency-Key` header or body). Absent -> the server generates one and returns it. */
+  idempotencyKey?: string;
   requestId: string;
   traceId: string;
 }
@@ -122,6 +129,10 @@ export interface ListingDraftPublishResult {
   itemUrl: string;
   priceMinor: number;
   imageCount: number;
+  /** The key this execution ran under (client-supplied or server-generated). Reuse it to retry safely. */
+  idempotencyKey: string;
+  /** True when this response replays a previous execution under the same key (no second item was published). */
+  replayed?: boolean;
 }
 
 export function parseGoofishItemId(link: string): string | undefined {
@@ -566,16 +577,66 @@ export class ListingDraftService {
 
   /**
    * Human-confirmed publish (M1). The ONLY path from a draft to Xianyu.
-   * Guards run before any MTOP call; on any guard failure the draft goes
-   * back to 'draft' with the error recorded (nothing is half-published).
+   * Stage 7 N-1: the publish runs under an idempotency key (client
+   * `Idempotency-Key` header/body, or server-generated). A replay returns
+   * the first result; a concurrent duplicate gets 409
+   * IDEMPOTENCY_IN_PROGRESS; the same key with different parameters gets
+   * 409 IDEMPOTENCY_CONFLICT. Guards run before any MTOP call; on any
+   * guard failure the draft goes back to 'draft' with the error recorded
+   * (nothing is half-published) and the key is marked failed so the same
+   * request can be retried. A failure inside publisher.publish() itself
+   * leaves the key in_progress until its lease expires — the Xianyu
+   * outcome is unknown then (see publish-idempotency.ts). Once
+   * publisher.publish() has succeeded, the audit and idempotency
+   * completion below are best-effort bookkeeping (review R2): their
+   * failure is logged, never reported as a failed publish.
    */
   async publish(input: ListingDraftPublishInput): Promise<ListingDraftPublishResult> {
     const draft = await this.requireDraft(input.adminId, input.draftId);
+    const idempotencyKey = normalizePublishIdempotencyKey(input.idempotencyKey);
+    // Stage 7 review N-2: fingerprint the EFFECTIVE publish parameters,
+    // not the raw request. categoryCode / postageMode / postageMinor /
+    // location fall back to the draft / prompt defaults when omitted, so
+    // "omitted" and "explicitly the same value" must hash identically —
+    // otherwise the same request reused under one key gets a false 409
+    // IDEMPOTENCY_CONFLICT. input.location is not sent to the publisher
+    // at all (the draft prompt location is), so it must not enter the
+    // fingerprint either. imageIds / specOverrides / confirmPriceDeviation
+    // have no draft default, so they still fingerprint as supplied.
+    const fingerprint = publishRequestFingerprint({
+      imageIds: input.imageIds,
+      confirmPriceDeviation: input.confirmPriceDeviation,
+      categoryCode: input.categoryCode ?? draft.categoryCode,
+      specOverrides: input.specOverrides,
+      postageMode: input.postageMode ?? parsePostageMode(draft.prompt.postageMode),
+      postageMinor: input.postageMinor ?? draft.prompt.postageMinor,
+      location: parseLocationLabel(draft.prompt.location)?.area,
+    });
+    const claim = await this.store.claimListingPublishIdempotency({
+      adminId: input.adminId, draftId: draft.id, idempotencyKey, requestFingerprint: fingerprint,
+      leaseMs: PUBLISH_IDEMPOTENCY_LEASE_MS, ttlMs: PUBLISH_IDEMPOTENCY_TTL_MS, now: new Date(this.now()).toISOString(),
+    });
+    if (claim.outcome === 'replay') {
+      const stored = claim.record.result;
+      if (!stored) throw new ServiceError(500, 'IDEMPOTENCY_RESULT_MISSING', '幂等记录缺少首次发布结果，请联系管理员核对');
+      // Stage 7 review N-1: the replay must not return the pre-publish
+      // snapshot (status 'draft'). Re-read the draft so the replayed
+      // result shows the published state; if the re-read itself fails,
+      // the stored first result is still returned with the snapshot
+      // rather than failing a publish that already succeeded.
+      const fresh = await this.store.getListingDraft(input.adminId, draft.id).catch(() => undefined);
+      return { draft: fresh ?? draft, productId: stored.productId, itemId: stored.itemId, itemUrl: stored.itemUrl, priceMinor: stored.priceMinor, imageCount: stored.imageCount, idempotencyKey, replayed: true };
+    }
+    if (claim.outcome === 'in_progress') throw new ServiceError(409, 'IDEMPOTENCY_IN_PROGRESS', '相同幂等键的发布正在进行中，请稍候再试');
+    if (claim.outcome === 'conflict') throw new ServiceError(409, 'IDEMPOTENCY_CONFLICT', '该幂等键已用于另一组发布参数，请换一个幂等键重试');
+    const failKey = () => this.store.failListingPublishIdempotency({ adminId: input.adminId, draftId: draft.id, idempotencyKey }).catch(() => undefined);
     if (draft.status === 'published') {
+      await failKey();
       throw new ServiceError(409, 'DRAFT_ALREADY_PUBLISHED', '该草稿已发布', { itemId: draft.externalProductRef, itemUrl: draft.externalProductRef ? `https://www.goofish.com/item?id=${encodeURIComponent(draft.externalProductRef)}` : undefined, productId: draft.publishProductId });
     }
     const claimed = await this.store.claimListingDraftForPublish(input.adminId, input.draftId);
     if (!claimed) {
+      await failKey();
       if (draft.status === 'publishing') throw new ServiceError(409, 'DRAFT_PUBLISHING', '该草稿正在发布中，请稍候再试');
       throw new ServiceError(409, 'DRAFT_NOT_READY', `当前状态（${draft.status}）的草稿不能发布`);
     }
@@ -584,6 +645,7 @@ export class ListingDraftService {
     };
     let published: { product: { id: string }; itemId: string; itemUrl: string };
     let publishImages: Array<{ filename: string; contentType: string; data: Buffer }> = [];
+    let publishAttempted = false;
     try {
       const images = await this.store.listListingDraftImages(input.adminId, draft.id);
       const selected = input.imageIds ? images.filter((image) => input.imageIds!.includes(image.id)) : images;
@@ -623,6 +685,7 @@ export class ListingDraftService {
       // MTOP 429 pause (D-05, 30 min/account) is enforced inside
       // XianyuMtopClient.callApi for the publish API; a paused account
       // fails here with the circuit error and the draft stays editable.
+      publishAttempted = true;
       published = await this.publisher.publish({
         adminId: input.adminId,
         accountId: draft.accountId,
@@ -641,7 +704,11 @@ export class ListingDraftService {
       });
     } catch (error) {
       // Nothing reached Xianyu before publisher.publish(); if publish()
-      // itself threw, the draft goes back to editable 'draft'.
+      // itself threw, the draft goes back to editable 'draft'. A guard
+      // failure (publishAttempted === false) marks the key failed so the
+      // same request can be retried; a failure inside publish() leaves the
+      // key in_progress until its lease expires (outcome unknown).
+      if (!publishAttempted) await failKey();
       await revert(error instanceof ServiceError ? error.code : 'XIANYU_PUBLISH_FAILED', error instanceof Error ? error.message : '发布失败');
       throw error;
     }
@@ -650,8 +717,28 @@ export class ListingDraftService {
     const publishedAt = new Date(this.now()).toISOString();
     const updated = await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { status: 'published', publishProductId: published.product.id, externalProductRef: published.itemId, publishedAt, errorCode: null, errorMessage: null } });
     if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
-    await this.audit({ actorId: input.adminId, action: 'listing.draft.published', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: draft.accountId, payload: { productId: published.product.id, itemId: published.itemId, itemUrl: published.itemUrl, priceMinor: draft.priceMinor, imageCount: publishImages.length, generationVersion: draft.generationVersion } });
-    return { draft: updated, productId: published.product.id, itemId: published.itemId, itemUrl: published.itemUrl, priceMinor: draft.priceMinor, imageCount: publishImages.length };
+    const result = { draft: updated, productId: published.product.id, itemId: published.itemId, itemUrl: published.itemUrl, priceMinor: draft.priceMinor, imageCount: publishImages.length };
+    // Stage 7 review R2: the publish has already succeeded on Xianyu, so
+    // the bookkeeping below is best-effort — an audit or idempotency
+    // write failure must not report the successful publish as failed.
+    // Both failures are logged (short error code only, never product
+    // body text) and the success result is still returned, including
+    // the first-publish result so the client holds it for replay. If
+    // `complete` failed, the key stays in_progress until its lease
+    // expires; a later retry then hits DRAFT_ALREADY_PUBLISHED (the
+    // draft is already published) instead of replaying — accepted
+    // degradation, documented in publish-idempotency.ts.
+    try {
+      await this.audit({ actorId: input.adminId, action: 'listing.draft.published', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: draft.accountId, payload: { productId: published.product.id, itemId: published.itemId, itemUrl: published.itemUrl, priceMinor: draft.priceMinor, imageCount: publishImages.length, generationVersion: draft.generationVersion } });
+    } catch (error) {
+      console.error(JSON.stringify({ component: 'auto-listing', event: 'publish_audit_failed', draftId: draft.id, error: shortBookkeepingError(error) }));
+    }
+    try {
+      await this.store.completeListingPublishIdempotency({ adminId: input.adminId, draftId: draft.id, idempotencyKey, result: { productId: result.productId, itemId: result.itemId, itemUrl: result.itemUrl, priceMinor: result.priceMinor, imageCount: result.imageCount }, ttlMs: PUBLISH_IDEMPOTENCY_TTL_MS, now: new Date(this.now()).toISOString() });
+    } catch (error) {
+      console.error(JSON.stringify({ component: 'auto-listing', event: 'publish_idempotency_complete_failed', draftId: draft.id, idempotencyKey, error: shortBookkeepingError(error) }));
+    }
+    return { ...result, idempotencyKey };
   }
 
   private async requireDraft(adminId: string, draftId: string): Promise<ListingDraftRecord> {
@@ -747,6 +834,17 @@ function parseLocationLabel(value: string | undefined): { area?: string } | unde
 function imageFailureMessage(error: unknown): string {
   if (error instanceof ImageGenerationError) return error.message;
   return error instanceof Error ? error.message : '未知错误';
+}
+
+/**
+ * Stage 7 review R2: short sanitized error code for the post-publish
+ * bookkeeping log. Same charset rule as message-retention.ts `shortError`
+ * — letters/digits and a few separators only, so no product body text or
+ * database detail can leak into the log line.
+ */
+function shortBookkeepingError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/[^A-Za-z0-9_:\-.]/g, '_').slice(0, 120) || 'UNKNOWN';
 }
 
 export function mapListingStoreError(error: unknown): Error {

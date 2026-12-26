@@ -24,6 +24,8 @@
 .messages-role-badge.seller { background: var(--success-bg, #EAF4EF); color: var(--success, #2E7D5B); }
 .messages-role-badge.buyer { background: var(--warn-bg, #FEF3E2); color: var(--warn, #B7791F); }
 .messages-role-badge.unknown { background: var(--bg, #F6F7F9); color: var(--muted, #475569); border: 1px solid var(--border, #E5E7EB); }
+/* Stage 7 B: remote-missing mark badge — amber like the buyer badge, never red: this is an observation mark, not a deletion. */
+.messages-remote-missing-badge { flex: 0 0 auto; display: inline-flex; align-items: center; height: 20px; min-height: 20px; padding: 0 7px; border-radius: 4px; font-size: var(--font-size-meta, 12px); font-weight: 600; line-height: 1; white-space: nowrap; background: var(--warn-bg, #FEF3E2); color: var(--warn, #B7791F); }
 .messages-conversation-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; }
 .messages-conversation-list { display: flex; flex-direction: column; }
 .messages-conversation-row { display: flex; align-items: stretch; border-bottom: 1px solid #eef1f5; }

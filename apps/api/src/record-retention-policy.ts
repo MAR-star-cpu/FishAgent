@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import type { AuditEventRecord } from './domain.js';
 
 export const RECORD_RETENTION_DAYS = 3;
+/** Stage 7 D-18: messages older than this are archived to object storage, then deleted. Configurable via MESSAGE_RETENTION_DAYS (default 180). */
+export const MESSAGE_RETENTION_DAYS = 180;
 const HOUR_MS = 60 * 60 * 1000;
 const ROUTINE_ACTIONS = new Set([
   'product.automation.trigger.payment_paid',
@@ -38,6 +40,19 @@ export function retentionCutoff(now: string): string {
   const millis = Date.parse(now);
   if (!Number.isFinite(millis)) throw new Error('RECORD_RETENTION_TIME_INVALID');
   return new Date(millis - RECORD_RETENTION_DAYS * 24 * HOUR_MS).toISOString();
+}
+
+/** Clamp a configured message-retention window (days) to 1–3650. */
+export function messageRetentionDays(requested?: number): number {
+  if (requested === undefined) return MESSAGE_RETENTION_DAYS;
+  return Number.isFinite(requested) ? Math.max(1, Math.min(3650, Math.trunc(requested))) : MESSAGE_RETENTION_DAYS;
+}
+
+/** Cutoff for the message retention sweep: created_at older than this is expired. */
+export function messageRetentionCutoff(now: string, days: number = MESSAGE_RETENTION_DAYS): string {
+  const millis = Date.parse(now);
+  if (!Number.isFinite(millis)) throw new Error('RECORD_RETENTION_TIME_INVALID');
+  return new Date(millis - messageRetentionDays(days) * 24 * HOUR_MS).toISOString();
 }
 
 export function cleanupBatchLimit(requested = 10_000): number {

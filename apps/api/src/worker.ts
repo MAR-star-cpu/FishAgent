@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { createApp } from './app.js';
 import { loadConfig, validateProductionConfig } from './config.js';
 import { InboundInboxWorker } from './inbound-inbox-worker.js';
+import { ConversationSyncWorker } from './conversation-sync-worker.js';
 import { RecordRetentionWorker } from './record-retention-worker.js';
 import { RECORD_RETENTION_DAYS } from './record-retention-policy.js';
 import { ProductAutomationOrderRefreshWorker } from './product-automation-order-worker.js';
@@ -31,7 +32,17 @@ const worker = new InboundInboxWorker(runtime.store, runtime.xianyuIm, {
 const recordRetentionWorker = new RecordRetentionWorker(runtime.store, {
   pollMs: recordCleanupPollMs,
   batchSize: recordCleanupBatchSize,
+  // Stage 7 D-18: the message pass archives expired messages to object
+  // storage before deleting them; its failure never blocks quarantine/audit.
+  messageRetention: (now) => runtime.messageRetention.archiveExpired(now),
   onError: (error) => console.error('record retention cleanup failed', error),
+});
+const conversationSyncWorker = new ConversationSyncWorker(runtime.store, runtime.messages, (adminId, accountId, conversationId, limit) => runtime.xianyuIm.listRemoteMessageRefs(adminId, accountId, conversationId, limit), {
+  enabled: process.env.CONVERSATION_SYNC_WORKER_ENABLED?.trim().toLowerCase() !== 'false',
+  recentConversations: positiveNumber(process.env.CONVERSATION_SYNC_RECENT_CONVERSATIONS, 20),
+  remoteMessageLimit: positiveNumber(process.env.CONVERSATION_SYNC_REMOTE_MESSAGE_LIMIT, 100),
+  messageCompareIntervalMs: positiveNumber(process.env.CONVERSATION_SYNC_MESSAGE_COMPARE_INTERVAL_MS, 24 * 60 * 60 * 1000),
+  onError: (error) => console.error('conversation sync worker poll failed', error),
 });
 const outcomeReviewWorkerId = `outcome-review:${process.pid}:${crypto.randomUUID()}`;
 const outcomeReviewWorker = config.autoReplyOutcomeReviewWorkerEnabled
@@ -62,9 +73,10 @@ const autoListingGenerationWorker = new AutoListingGenerationWorker(runtime.stor
   batchSize: positiveNumber(process.env.AUTO_LISTING_GENERATION_WORKER_BATCH_SIZE, 5),
   onError: (error) => console.error('auto listing generation worker poll failed', error),
 });
-console.log(`xianyu-agent-worker started; redis=${config.redisUrl ?? 'not_configured'} workerId=${workerId} repairMode=${runtime.autoReplyRepair.currentMode} recordRetentionDays=${RECORD_RETENTION_DAYS} recordCleanupPollMs=${recordCleanupPollMs} recordCleanupBatchSize=${recordCleanupBatchSize} outcomeReviewWorker=${outcomeReviewWorker ? 'enabled' : 'disabled'} productAutomationOrderRefreshWorker=${productAutomationOrderRefreshWorker ? 'enabled' : 'disabled'} productAutomationReminderWorker=${productAutomationReminderWorker ? 'enabled' : 'disabled'}`);
+console.log(`xianyu-agent-worker started; redis=${config.redisUrl ?? 'not_configured'} workerId=${workerId} repairMode=${runtime.autoReplyRepair.currentMode} recordRetentionDays=${RECORD_RETENTION_DAYS} messageRetentionDays=${config.messageRetentionDays} recordCleanupPollMs=${recordCleanupPollMs} recordCleanupBatchSize=${recordCleanupBatchSize} outcomeReviewWorker=${outcomeReviewWorker ? 'enabled' : 'disabled'} productAutomationOrderRefreshWorker=${productAutomationOrderRefreshWorker ? 'enabled' : 'disabled'} productAutomationReminderWorker=${productAutomationReminderWorker ? 'enabled' : 'disabled'} conversationSyncWorker=${process.env.CONVERSATION_SYNC_WORKER_ENABLED?.trim().toLowerCase() !== 'false' ? 'enabled' : 'disabled'}`);
 worker.start();
 recordRetentionWorker.start();
+conversationSyncWorker.start();
 outcomeReviewWorker?.start();
 productAutomationOrderRefreshWorker.start();
 runtime.paymentEventWorker.start();
@@ -75,6 +87,7 @@ const shutdown = (signal: string) => {
   void (async () => {
     await outcomeReviewWorker?.stop();
     await recordRetentionWorker.stop();
+    await conversationSyncWorker.stop();
     await productAutomationOrderRefreshWorker.stop();
     await runtime.paymentEventWorker.stop();
     await accountRiskAlertWorker.stop();

@@ -94,6 +94,11 @@ export class OpenAISettingsService {
 
   async save(input: OpenAIConfigInput): Promise<OpenAIConfigView> {
     const normalized = normalizeInput(input, this.wireApi);
+    // Stage 7 (same fix as stage 6 N-6 for the image provider): a short
+    // key must be rejected at save time, and maskApiKey must never leak a
+    // short key in apiKeyHint. Only new saves are affected — already
+    // stored configs keep working and are read back unchanged.
+    if (normalized.apiKey && normalized.apiKey.length < 8) throw new ServiceError(422, 'VALIDATION_FAILED', 'API Key 长度至少 8 位');
     const restrictedEndpoints = await this.endpointPolicy.restricted(input.adminId, normalized);
     if (!(await this.store.hasAccountScope(input.adminId, input.accountId))) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
     const current = input.configId ? await this.store.getCredentialRef(input.adminId, input.configId) : undefined;
@@ -349,11 +354,18 @@ function toView(ref: CredentialRefRecord, wireApi: ModelWireApi): OpenAIConfigVi
   };
 }
 
-function maskApiKey(value: string): string {
+/**
+ * Stage 7: short keys must never leak plaintext in apiKeyHint. Keys of 8
+ * chars or fewer are fully masked (same length, all asterisks); longer
+ * keys keep first/last up to 4 chars visible with the middle masked.
+ * Exported so tests can cover the 2-char case directly — save() now
+ * rejects keys under 8 chars, so a 2-char hint can no longer be produced
+ * through a save.
+ */
+export function maskApiKey(value: string): string {
   const key = value.trim();
   if (!key) return '';
-  if (key.length === 1) return '*';
-  if (key.length === 2) return key;
+  if (key.length <= 8) return '*'.repeat(key.length);
   const visibleEach = Math.min(4, Math.max(1, Math.floor((key.length - 1) / 2)));
   const middleLength = key.length - visibleEach * 2;
   return `${key.slice(0, visibleEach)}${'*'.repeat(middleLength)}${key.slice(-visibleEach)}`;
