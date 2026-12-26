@@ -6,7 +6,7 @@ import { purgeMemoryAccount } from './account-purge-memory.js';
 import type { AccountDeletionCleanup } from './account-purge-postgres.js';
 import { inviteAccessStatus } from './invite-access.js';
 import type { AccountProxyRecord } from './account-proxy-policy.js';
-import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, ConversationTradeRole, ConversationTradeRoleSource, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, DeliveryStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductAutoReplyGate, ProductPatch, ProductRecord, ProductSkuInput, ProductSkuPatch, ProductSkuRecord, ProductStatus, RecordAccountProxyCheckInput, SessionRecord, Store, UpsertAccountProxyInput, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord } from './domain.js';
+import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, ConversationTradeRole, ConversationTradeRoleSource, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, DeliveryStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductAutoReplyGate, ProductPatch, ProductRecord, ProductSkuInput, ProductSkuPatch, ProductSkuRecord, ProductStatus, RecordAccountProxyCheckInput, SessionRecord, Store, UpsertAccountProxyInput, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord, ListingDraftImageRecord, ListingDraftListQuery, ListingDraftListResult, ListingDraftRecord, ListingPrompt, ListingReferenceSummary } from './domain.js';
 import { autoReplyStageForStatus } from './domain.js';
 import type { AccountVerificationRisk, CredentialRefreshUpdate, VerificationRecoveryRequest } from './domain.js';
 import { projectAutoReplyRun } from './auto-reply-activity-projection.js';
@@ -129,6 +129,9 @@ export class MemoryStore implements Store {
   private readonly autoReplyAgentConfigs = new Map<string, AutoReplyAgentConfigRecord>();
   private readonly autoReplyRepairPolicies = new Map<string, Map<string, MemoryRepairPolicyRecord>>();
   private readonly products = new Map<string, ProductRecord>();
+  private readonly listingDrafts = new Map<string, ListingDraftRecord>();
+  private readonly listingDraftImages = new Map<string, ListingDraftImageRecord>();
+  private readonly listingDraftClaims = new Map<string, string>();
   private readonly productAutomations = new Map<string, ProductAutomationConfigRecord>();
   private readonly orders = new Map<string, OrderRecord>();
   private readonly paymentEvents = new Map<string, PaymentEventJob & { leaseUntil?: string }>();
@@ -1089,6 +1092,124 @@ export class MemoryStore implements Store {
     if (patch.status !== undefined) sku.status = patch.status;
     return { ...sku };
   }
+
+  // Stage 5 M1: auto-listing drafts (migration 086).
+  private listingDraftView(draft: ListingDraftRecord): ListingDraftRecord {
+    return { ...draft, prompt: structuredClone(draft.prompt), sellingPoints: draft.sellingPoints ? [...draft.sellingPoints] : undefined, referenceSummary: draft.referenceSummary ? structuredClone(draft.referenceSummary) : undefined, warnings: [...draft.warnings] };
+  }
+
+  async createListingDraft(input: { adminId: string; accountId: string; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord> {
+    if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+    const now = new Date().toISOString();
+    const draft: ListingDraftRecord = { id: createId(), adminId: input.adminId, accountId: input.accountId, prompt: structuredClone(input.prompt), referenceSummary: input.referenceSummary ? structuredClone(input.referenceSummary) : undefined, warnings: [], status: 'generating', generationVersion: 1, createdAt: now, updatedAt: now };
+    this.listingDrafts.set(draft.id, draft);
+    return this.listingDraftView(draft);
+  }
+
+  async getListingDraft(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined> {
+    const draft = this.listingDrafts.get(draftId);
+    if (!draft || draft.adminId !== adminId) return undefined;
+    return this.listingDraftView(draft);
+  }
+
+  async listListingDrafts(adminId: string, query: ListingDraftListQuery): Promise<ListingDraftListResult> {
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 20;
+    const filtered = [...this.listingDrafts.values()].filter((draft) => {
+      if (draft.adminId !== adminId) return false;
+      if (query.accountId && draft.accountId !== query.accountId) return false;
+      if (query.status && draft.status !== query.status) return false;
+      return true;
+    }).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+    const start = (page - 1) * pageSize;
+    return { items: filtered.slice(start, start + pageSize).map((draft) => this.listingDraftView(draft)), page, pageSize, total: filtered.length, totalPages: Math.max(1, Math.ceil(filtered.length / pageSize)) };
+  }
+
+  async listGeneratingListingDrafts(limit: number): Promise<ListingDraftRecord[]> {
+    return [...this.listingDrafts.values()].filter((draft) => draft.status === 'generating').sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)).slice(0, Math.max(1, limit)).map((draft) => this.listingDraftView(draft));
+  }
+
+  async claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<boolean> {
+    const draft = this.listingDrafts.get(draftId);
+    if (!draft || draft.status !== 'generating') return false;
+    const claimedAt = this.listingDraftClaims.get(draftId);
+    if (claimedAt && Date.now() - Date.parse(claimedAt) < leaseMs) return false;
+    this.listingDraftClaims.set(draftId, new Date().toISOString());
+    return true;
+  }
+
+  async updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null } }): Promise<ListingDraftRecord | undefined> {
+    const draft = this.listingDrafts.get(input.draftId);
+    if (!draft || draft.adminId !== input.adminId) return undefined;
+    if (input.expectedGenerationVersion !== undefined && input.expectedGenerationVersion !== draft.generationVersion) throw new Error('LISTING_DRAFT_VERSION_CONFLICT');
+    const patch = input.patch;
+    if (patch.title !== undefined) draft.title = patch.title;
+    if (patch.sellingPoints !== undefined) draft.sellingPoints = patch.sellingPoints ? [...patch.sellingPoints] : undefined;
+    if (patch.description !== undefined) draft.description = patch.description;
+    if (patch.priceMinor !== undefined) draft.priceMinor = patch.priceMinor;
+    if (patch.originalPriceMinor !== undefined) draft.originalPriceMinor = patch.originalPriceMinor;
+    if (patch.priceReason !== undefined) draft.priceReason = patch.priceReason;
+    if (patch.categoryCode !== undefined) draft.categoryCode = patch.categoryCode;
+    if (patch.referenceSummary !== undefined) draft.referenceSummary = patch.referenceSummary ? structuredClone(patch.referenceSummary) : undefined;
+    if (patch.warnings !== undefined) draft.warnings = [...patch.warnings];
+    if (patch.status !== undefined) draft.status = patch.status;
+    if (patch.publishProductId !== undefined) draft.publishProductId = patch.publishProductId;
+    if (patch.externalProductRef !== undefined) draft.externalProductRef = patch.externalProductRef;
+    if (patch.publishedAt !== undefined) draft.publishedAt = patch.publishedAt ?? undefined;
+    if (patch.errorCode !== undefined) draft.errorCode = patch.errorCode ?? undefined;
+    if (patch.errorMessage !== undefined) draft.errorMessage = patch.errorMessage ?? undefined;
+    if (patch.generationVersion !== undefined) draft.generationVersion = patch.generationVersion;
+    if (patch.claimedAt !== undefined) {
+      if (patch.claimedAt === null) this.listingDraftClaims.delete(input.draftId);
+      else this.listingDraftClaims.set(input.draftId, patch.claimedAt);
+    }
+    draft.updatedAt = new Date().toISOString();
+    return this.listingDraftView(draft);
+  }
+
+  async claimListingDraftForPublish(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined> {
+    const draft = this.listingDrafts.get(draftId);
+    if (!draft || draft.adminId !== adminId) return undefined;
+    if (draft.status !== 'draft' && draft.status !== 'ready') return undefined;
+    draft.status = 'publishing';
+    draft.updatedAt = new Date().toISOString();
+    return this.listingDraftView(draft);
+  }
+
+  async addListingDraftImage(input: { adminId: string; draftId: string; storageKey?: string; source: ListingDraftImageRecord['source']; isCover?: boolean; sourceUrl?: string; sourceSeller?: string; generationPrompt?: string; checksum?: string; mimeType?: string; sortOrder?: number }): Promise<ListingDraftImageRecord> {
+    const draft = this.listingDrafts.get(input.draftId);
+    if (!draft || draft.adminId !== input.adminId) throw new Error('LISTING_DRAFT_NOT_FOUND');
+    const now = new Date().toISOString();
+    const image: ListingDraftImageRecord = { id: createId(), draftId: input.draftId, storageKey: input.storageKey, source: input.source, isCover: input.isCover ?? false, sourceUrl: input.sourceUrl, sourceSeller: input.sourceSeller, generationPrompt: input.generationPrompt, checksum: input.checksum, mimeType: input.mimeType, sortOrder: input.sortOrder ?? 0, createdAt: now };
+    this.listingDraftImages.set(image.id, image);
+    return { ...image };
+  }
+
+  async listListingDraftImages(adminId: string, draftId: string): Promise<ListingDraftImageRecord[]> {
+    const draft = this.listingDrafts.get(draftId);
+    if (!draft || draft.adminId !== adminId) return [];
+    return [...this.listingDraftImages.values()].filter((image) => image.draftId === draftId).sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)).map((image) => ({ ...image }));
+  }
+
+  async updateListingDraftImage(input: { adminId: string; draftId: string; imageId: string; patch: { isCover?: boolean; sortOrder?: number } }): Promise<ListingDraftImageRecord | undefined> {
+    const draft = this.listingDrafts.get(input.draftId);
+    if (!draft || draft.adminId !== input.adminId) return undefined;
+    const image = this.listingDraftImages.get(input.imageId);
+    if (!image || image.draftId !== input.draftId) return undefined;
+    if (input.patch.isCover !== undefined) image.isCover = input.patch.isCover;
+    if (input.patch.sortOrder !== undefined) image.sortOrder = input.patch.sortOrder;
+    return { ...image };
+  }
+
+  async countListingDraftsPublishedSince(adminId: string, accountId: string, dayStart: string): Promise<number> {
+    return [...this.listingDrafts.values()].filter((draft) => draft.adminId === adminId && draft.accountId === accountId && draft.status === 'published' && draft.publishedAt && draft.publishedAt >= dayStart).length;
+  }
+
+  async getLastListingPublishAt(adminId: string, accountId: string): Promise<string | undefined> {
+    const published = [...this.listingDrafts.values()].filter((draft) => draft.adminId === adminId && draft.accountId === accountId && draft.status === 'published' && draft.publishedAt).sort((a, b) => (b.publishedAt ?? '').localeCompare(a.publishedAt ?? ''));
+    return published[0]?.publishedAt;
+  }
+
   async listCouponBatches(adminId: string, query: CouponBatchListQuery): Promise<CouponBatchListResult> {
     const scopedAccounts = new Set((await this.listScopes(adminId)).map((scope) => scope.accountId));
     const normalizedKeyword = query.keyword?.trim().toLowerCase();
