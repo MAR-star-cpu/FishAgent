@@ -11,7 +11,7 @@ import type { XianyuMtopClient } from '../src/xianyu-mtop.js';
 
 type Harness = Awaited<ReturnType<typeof createHarness>>;
 
-async function createHarness(options: { metadata?: Record<string, unknown>; purpose?: 'text' | 'data' | 'api' | 'image'; skuSpec?: string; quantity?: number; failFirstTextSend?: boolean; failTextSendAttempts?: number; failFirstImageSend?: boolean; withoutConversation?: boolean; detailUnavailable?: boolean } = {}) {
+async function createHarness(options: { metadata?: Record<string, unknown>; purpose?: 'text' | 'data' | 'api' | 'image'; skuSpec?: string; quantity?: number; failFirstTextSend?: boolean; failTextSendAttempts?: number; failFirstImageSend?: boolean; withoutConversation?: boolean; detailUnavailable?: boolean; shipmentFailure?: 'lost' | 'already_delivered' } = {}) {
   const store = new MemoryStore();
   const admin = await store.createAdmin({ email: `coupon-e2e-${Math.random()}@example.com`, passwordHash: 'hash', displayName: 'Coupon E2E' });
   const account = await store.createAccount({ adminId: admin.id, platform: 'xianyu', sellerRef: `seller-${Math.random()}`, displayName: '卖家昵称' });
@@ -51,7 +51,10 @@ async function createHarness(options: { metadata?: Record<string, unknown>; purp
       ? ({ success: false, accountInvalid: false, errorCode: 'MTOP_RETRY_EXHAUSTED', message: 'detail unavailable', cookieHeader: '' })
       : ({ success: true, accountInvalid: false, cookieHeader: '', detail: { orderNo, itemId: current?.itemId, itemTitle: current?.itemTitle, buyerId: current?.buyerId, conversationId: current?.conversationId, paymentStatus: current?.paymentStatus, orderStatus: current?.orderStatus, deliveryStatus: current?.deliveryStatus, skuSpec: current?.skuSpec, quantity: options.quantity } });
     },
-    confirmShipment: async (_adminId: string, _accountId: string, _orderNo: string, tradeText = '') => { shipmentCalls.push(tradeText); return { status: 'succeeded', externalRef: `shipment-${shipmentCalls.length}`, cookieHeader: '' }; },
+    confirmShipment: async (_adminId: string, _accountId: string, _orderNo: string, tradeText = '') => { shipmentCalls.push(tradeText);
+      if (options.shipmentFailure === 'lost') throw new Error('socket hang up');
+      if (options.shipmentFailure === 'already_delivered') return { status: 'failed', errorCode: 'ORDER_ALREADY_DELIVERED', message: '订单已发货', cookieHeader: '' };
+      return { status: 'succeeded', externalRef: `shipment-${shipmentCalls.length}`, cookieHeader: '' }; },
   } as unknown as XianyuMtopClient;
   const adapter = new XianyuProductAutomationExecutionAdapter(store, () => fakeMtop, () => fakeIm);
   const workflow = new AutomationWorkflowService(adapter);
@@ -341,3 +344,40 @@ test('多选卡券逐批发送四类内容，且无需邮寄批次只用于确�
 
 async function listen(server: Server): Promise<void> { await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve)); }
 async function close(server: Server): Promise<void> { await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); }
+
+test('无需邮寄必须先确认再核销且同一订单不重复提交', async () => {
+  const h = await createHarness({ metadata: { textContent: '免邮凭证', useNoLogisticsForm: true } });
+  const commit = h.store.commitCouponReservation.bind(h.store);
+  let commits = 0;
+  h.store.commitCouponReservation = async input => {
+    assert.deepEqual(h.shipmentCalls, ['免邮凭证']);
+    commits++;
+    return commit(input);
+  };
+  const run = () => h.workflow.handlePaymentPaid({ adminId: h.admin.id, config: paidConfig([h.batch.id], { autoConfirm: true }),
+    order: h.order, eventId: 'no-logistics-confirm-first' });
+  const results = await Promise.all([run(), run()]);
+  assert.equal(results[0].status, 'succeeded');
+  assert.equal(results[1].externalRef, 'shipment-1');
+  assert.equal((await run()).status, 'succeeded');
+  assert.equal(commits, 1);
+  assert.deepEqual(h.shipmentCalls, ['免邮凭证']);
+  assert.deepEqual(h.sentText, []);
+});
+
+test('无需邮寄没有本次凭证回执时隔离预留，重放不再提交', async () => {
+  for (const shipmentFailure of ['lost', 'already_delivered'] as const) {
+    const h = await createHarness({ metadata: { textContent: '免邮凭证', useNoLogisticsForm: true }, shipmentFailure });
+    let commits = 0;
+    h.store.commitCouponReservation = async () => { commits++; throw new Error('must not commit'); };
+    const run = () => h.workflow.handlePaymentPaid({ adminId: h.admin.id, config: paidConfig([h.batch.id], { autoConfirm: true }),
+      order: h.order, eventId: 'no-logistics-missing-receipt' });
+    const first = await run();
+    assert.equal(first.status, 'manual_review');
+    assert.equal((await run()).status, 'manual_review');
+    assert.equal(commits, 0);
+    assert.deepEqual(h.shipmentCalls, ['免邮凭证']);
+    assert.deepEqual(h.sentText, []);
+    assert.notEqual((await h.store.getOrder(h.admin.id, h.order.orderNo, h.account.id))?.deliveryStatus, 'delivered');
+  }
+});

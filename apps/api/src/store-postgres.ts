@@ -2287,8 +2287,9 @@ export class PostgresStore implements Store {
       let consumedOrderNo: string | undefined;
       if (row.purpose === 'delivery') {
         const proof = await client.query(`select g.order_no from orders.delivery_send_guards g
-          where g.execution_key=$1 and g.status='active'
-            and exists (select 1 from orders.delivery_send_steps s where s.execution_key=$1 and s.status='succeeded') limit 1`, [input.executionKey]);
+          where g.execution_key=$1 and g.status='active' and g.account_id=$2
+            and exists (select 1 from orders.delivery_send_steps s where s.execution_key=g.execution_key
+              and s.account_id=g.account_id and s.order_no=g.order_no and s.status='succeeded') limit 1`, [input.executionKey, row.account_id]);
         if (!proof.rows[0]) throw new Error('COUPON_COMMIT_WITHOUT_SEND_PROOF');
         consumedOrderNo = String(proof.rows[0].order_no);
       }

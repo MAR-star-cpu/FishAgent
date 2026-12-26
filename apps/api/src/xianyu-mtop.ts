@@ -477,6 +477,19 @@ export class XianyuMtopClient {
       {},
       { referer: SELLER_ORDER_MANAGE_REFERER },
     );
+    const acknowledged = nestedBoolean(result.response, ['data', 'success']) ?? nestedBoolean(result.response, ['data']);
+    if (result.success && acknowledged === undefined) {
+      return { status: 'unknown', externalRef: normalizedOrderNo, errorCode: 'SHIPMENT_ACK_MISSING',
+        message: '闲鱼未返回明确的发货回执', cookieHeader: result.cookieHeader };
+    }
+    if (result.success && acknowledged === false) {
+      return { status: 'failed', externalRef: normalizedOrderNo, errorCode: 'MTOP_BUSINESS_ERROR',
+        message: '闲鱼未确认发货成功', response: result.response, cookieHeader: result.cookieHeader };
+    }
+    if (result.errorCode === 'MTOP_INVALID_RESPONSE') {
+      return { status: 'unknown', externalRef: normalizedOrderNo, errorCode: result.errorCode,
+        message: result.message, cookieHeader: result.cookieHeader };
+    }
     return classifyMutationResult(result, normalizedOrderNo);
   }
 
@@ -599,7 +612,7 @@ export class XianyuMtopClient {
       if (circuitOpened) {
         await this.reportFailure({ adminId, accountId, api, recoveryRequest, credential, errorCode: 'MTOP_RATE_LIMIT_CIRCUIT_OPEN', message: `xianyu write paused for this account until ${new Date(pausedUntil).toISOString()} after repeated rate limiting`, accountInvalid: false });
       }
-      if (api === PRODUCT_PUBLISH_API || rateLimitRetries >= MTOP_RATE_LIMIT_MAX_RETRIES) return false;
+      if (api === PRODUCT_PUBLISH_API || api === CONSIGN_API || rateLimitRetries >= MTOP_RATE_LIMIT_MAX_RETRIES) return false;
       await this.sleepMs(MTOP_RATE_LIMIT_BACKOFF_MS[rateLimitRetries]);
       rateLimitRetries += 1;
       return true;
@@ -746,9 +759,9 @@ export class XianyuMtopClient {
           return bindMtopCredential(result, credential);
         }
         lastError = error instanceof Error ? error.message : String(error);
-        // Publish has no upstream idempotency guarantee. A lost response,
+        // Publishing and shipment lack an upstream idempotency guarantee. A lost response,
         // unreadable body or failed cookie commit must never resend the POST.
-        if (api === PRODUCT_PUBLISH_API) break;
+        if (api === PRODUCT_PUBLISH_API || api === CONSIGN_API) break;
         // Plain transport failures (fetch throwing) retry at most twice:
         // without this cap the widened loop bound above would retry them
         // 6 times. The loop exits with MTOP_RETRY_EXHAUSTED either way.

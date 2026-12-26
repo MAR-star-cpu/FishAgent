@@ -52,6 +52,7 @@ export class OrderDeliveryService {
       for (const batchId of couponBatchIds) {
         const batch = await this.deps.store.getCouponBatch(input.adminId, batchId);
         if (!batch || batch.accountId !== input.accountId) checks.push(block('COUPON_BATCH_SCOPE_MISMATCH', `卡券批次 ${batchId} 不属于当前账号`));
+        else if (deliveryType === 'coupon_only' && batch.metadata?.useNoLogisticsForm) checks.push(block('NO_LOGISTICS_CONFIRMATION_REQUIRED', '无需邮寄凭证需要同时确认发货'));
         else if (batch.status !== 'active') checks.push(block('COUPON_BATCH_NOT_ACTIVE', `卡券批次 ${batchId} 当前未启用`));
       }
     }
@@ -172,16 +173,16 @@ export class OrderDeliveryService {
     let reservationId: string | undefined;
     let couponItemId: string | undefined;
     if (['coupon_only', 'mixed'].includes(input.deliveryType)) {
-      const reservation = await this.deps.execution.reserveCoupon({ adminId: input.adminId, accountId: input.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, skuSpec: input.order.skuSpec, batchIds: input.couponBatchIds, quantity: 1, executionKey: `manual-delivery:${input.accountId}:${input.orderNo}`, purpose: 'delivery' });
+      const reservation = await this.deps.execution.reserveCoupon({ adminId: input.adminId, accountId: input.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, skuSpec: input.order.skuSpec, batchIds: input.couponBatchIds, quantity: 1, orderNo: input.orderNo, executionKey: `manual-delivery:${input.accountId}:${input.orderNo}`, purpose: 'delivery' });
       reservationId = reservation.reservationId;
       const reservationRecord = await this.deps.store.getCouponReservation({ adminId: input.adminId, reservationId, executionKey: `manual-delivery:${input.accountId}:${input.orderNo}` });
       couponItemId = reservationRecord?.items[0]?.itemId;
       if (reservation.quantity < 1) return { status: 'failed', errorCode: 'COUPON_UNAVAILABLE', message: '没有可用卡券' };
-      const sent = await this.deps.execution.sendCoupon({ adminId: input.adminId, accountId: input.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.orderNo, reservationId, executionKey: `manual-delivery:${input.accountId}:${input.orderNo}`, purpose: 'delivery' });
+      const sent = await this.deps.execution.sendCoupon({ adminId: input.adminId, accountId: input.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.orderNo, reservationId, executionKey: `manual-delivery:${input.accountId}:${input.orderNo}`, purpose: 'delivery', allowFormShipment: input.deliveryType === 'mixed' });
       if (sent.status !== 'succeeded') return { ...sent, couponItemId };
       externalRef = sent.externalRef;
       await this.deps.execution.commitCoupon({ adminId: input.adminId, reservationId, executionKey: `manual-delivery:${input.accountId}:${input.orderNo}` });
-      if (input.deliveryType === 'coupon_only') return { status: 'succeeded', externalRef, couponItemId };
+      if (input.deliveryType === 'coupon_only' || sent.shipmentConfirmed) return { status: 'succeeded', externalRef, couponItemId };
     }
     const shipped = await this.deps.execution.confirmShipment({ adminId: input.adminId, accountId: input.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.orderNo, executionKey: `manual-delivery:${input.accountId}:${input.orderNo}`, noLogisticsForm: input.deliveryType === 'no_logistics', tradeText: input.tradeText ?? input.trackingRef });
     return { ...shipped, externalRef: shipped.externalRef ?? externalRef, couponItemId };

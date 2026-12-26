@@ -203,6 +203,8 @@ export interface AutomationExternalResult {
   externalRef?: string;
   /** The reserved CouponItem involved in this delivery attempt, when applicable. */
   couponItemId?: string;
+  /** A form-only delivery already has its own successful shipment checkpoint. */
+  shipmentConfirmed?: true;
   errorCode?: string;
   message?: string;
   /** The request can be retried with the same idempotency key without manual review. */
@@ -219,10 +221,10 @@ export interface AutomationOrderSnapshot extends OrderRecord {
 
 export interface AutomationExecutionPort {
   reserveCoupon(input: { adminId?: string; accountId: string; productId?: string; itemId?: string; itemTitle?: string; skuSpec?: string; batchIds: string[]; quantity: number; executionKey: string; purpose: 'delivery' | 'gift'; orderNo?: string }): Promise<{ reservationId: string; quantity: number; noLogisticsForm?: boolean; tradeText?: string }>;
-  sendCoupon(input: { adminId?: string; accountId: string; productId?: string; itemId?: string; itemTitle?: string; orderNo: string; reservationId: string; executionKey: string; purpose: 'delivery' | 'gift' }): Promise<AutomationExternalResult>;
+  sendCoupon(input: { adminId?: string; accountId: string; productId?: string; itemId?: string; itemTitle?: string; orderNo: string; reservationId: string; executionKey: string; purpose: 'delivery' | 'gift'; allowFormShipment?: boolean }): Promise<AutomationExternalResult>;
   commitCoupon(input: { adminId?: string; reservationId: string; executionKey: string }): Promise<void>;
   releaseCoupon(input: { adminId?: string; reservationId: string; executionKey: string; reason: string }): Promise<void>;
-  confirmShipment(input: { adminId?: string; accountId: string; productId?: string; itemId?: string; itemTitle?: string; orderNo: string; executionKey: string; noLogisticsForm?: boolean; tradeText?: string }): Promise<AutomationExternalResult>;
+  confirmShipment(input: { adminId?: string; accountId: string; productId?: string; itemId?: string; itemTitle?: string; orderNo: string; executionKey: string; noLogisticsForm?: boolean; tradeText?: string; requireFormReceipt?: boolean }): Promise<AutomationExternalResult>;
   repriceOrder(input: { adminId?: string; accountId: string; productId?: string; itemId?: string; itemTitle?: string; orderNo: string; targetPriceMinor: number; executionKey: string }): Promise<AutomationExternalResult>;
   sendText(input: { adminId?: string; accountId: string; productId?: string; itemId?: string; itemTitle?: string; conversationId: string; text: string; executionKey: string }): Promise<AutomationExternalResult>;
   persistReviewFact(input: { adminId?: string; accountId: string; productId?: string; itemId?: string; itemTitle?: string; orderNo: string; eventId: string; executionKey: string }): Promise<{ created: boolean }>;
@@ -314,7 +316,8 @@ export class AutomationWorkflowService {
     if (!rule.enabled) return skipped(key, 'rule_disabled');
     const existing = await this.ledger.get(key);
     if (existing?.result.status === 'succeeded') return existing.result;
-    const recoverShipmentOnly = Boolean(existing?.result.status === 'manual_review' && existing.result.reason?.startsWith('shipment_confirmation_') && existing.result.externalRef && rule.autoConfirm && input.order.deliveryStatus !== 'delivered');
+    const recoverShipmentOnly = Boolean(existing?.result.status === 'manual_review' && (existing.result.reason?.startsWith('shipment_confirmation_')
+      || (input.manualRetry && existing.result.reason === 'AUTHORITATIVE_ORDER_UNAVAILABLE')) && existing.result.externalRef && rule.autoConfirm && input.order.deliveryStatus !== 'delivered');
     return this.once(key, { orderNo: input.order.orderNo, rule }, async () => {
       if (recoverShipmentOnly) {
         const confirmed = await this.port.confirmShipment({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, executionKey: key });
@@ -349,7 +352,7 @@ export class AutomationWorkflowService {
         await this.port.releaseCoupon({ adminId: input.adminId, reservationId: reservation.reservationId, executionKey: key, reason: 'no_logistics_requires_auto_confirm' });
         return failed(key, 'no_logistics_requires_auto_confirm');
       }
-      const sent = await this.port.sendCoupon({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, reservationId: reservation.reservationId, executionKey: key, purpose: 'delivery' });
+      const sent = await this.port.sendCoupon({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, reservationId: reservation.reservationId, executionKey: key, purpose: 'delivery', allowFormShipment: rule.autoConfirm });
       if (sent.status === 'unknown') {
         if (sent.retryable) return { status: 'unknown', executionKey: key, reason: sent.errorCode ?? 'coupon_send_retryable', externalRef: sent.externalRef };
         await this.port.markManualReview({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, executionKey: key, reason: sent.errorCode ?? 'coupon_send_result_unknown' });
@@ -367,7 +370,7 @@ export class AutomationWorkflowService {
         await this.port.markManualReview({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, executionKey: key, reason: 'coupon_commit_unknown' });
       }
       if (commitError) return { status: 'manual_review', executionKey: key, reason: failureReason(commitError, 'coupon_commit_unknown'), externalRef: sent.externalRef };
-      if (!rule.autoConfirm) {
+      if (!rule.autoConfirm || sent.shipmentConfirmed) {
         return { status: 'succeeded', executionKey: key, externalRef: sent.externalRef };
       }
       const confirmed = await this.port.confirmShipment({ adminId: input.adminId, accountId: input.order.accountId, productId: input.order.productId, itemId: input.order.itemId, itemTitle: input.order.itemTitle, orderNo: input.order.orderNo, executionKey: key, noLogisticsForm: reservation.noLogisticsForm, tradeText: reservation.tradeText });
@@ -551,7 +554,7 @@ function shipmentConfirmationReason(kind: 'failed' | 'unknown', errorCode?: stri
   const prefix = kind === 'unknown' ? 'shipment_confirmation_unknown' : 'shipment_confirmation_failed';
   const normalized = errorCode?.trim();
   if (!normalized) return prefix;
-  if (normalized.startsWith('shipment_confirmation_')) return normalized;
+  if (normalized === 'AUTHORITATIVE_ORDER_UNAVAILABLE' || normalized.startsWith('shipment_confirmation_')) return normalized;
   return `${prefix}:${normalized}`;
 }
 

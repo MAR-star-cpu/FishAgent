@@ -1683,8 +1683,10 @@ export class MemoryStore implements Store {
       // caller routes the reservation to manual review.
       let consumedOrderNo: string | undefined;
       if (reservation.purpose === 'delivery') {
-        const guardEntry = [...this.deliveryGuards.entries()].find(([, guard]) => guard.executionKey === input.executionKey && guard.status === 'active');
-        const sent = [...this.deliverySteps.values()].some((step) => step.executionKey === input.executionKey && step.status === 'succeeded');
+        const guardEntry = [...this.deliveryGuards.entries()].find(([key, guard]) =>
+          key.startsWith(reservation.accountId + ':') && guard.executionKey === input.executionKey && guard.status === 'active');
+        const sent = guardEntry && [...this.deliverySteps.entries()].some(([key, step]) =>
+          key.startsWith(guardEntry[0] + ':') && step.executionKey === input.executionKey && step.status === 'succeeded');
         if (!guardEntry || !sent) throw new Error('COUPON_COMMIT_WITHOUT_SEND_PROOF');
         consumedOrderNo = guardEntry[0].slice(guardEntry[0].indexOf(':') + 1) || undefined;
       }
