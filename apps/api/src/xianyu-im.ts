@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { classifyXianyuFailure } from './xianyu-account-health.js';
 import { isXianyuSystemUser } from './xianyu-system-users.js';
 import { WebSocket } from 'ws';
 import { XIANYU_USER_AGENT, xianyuImUserAgent, xianyuSessionUserAgent } from './xianyu-browser-identity.js';
@@ -106,6 +107,8 @@ export interface XianyuImClientOptions {
   fetch?: typeof fetch;
   webSocketFactory?: (url: string, options: { headers: Record<string, string> }) => ImWebSocket;
   refreshCredential?: () => Promise<XianyuImCredential>;
+  /** Recheck account ownership and credential generation before a reconnect. */
+  canReconnect?: () => Promise<boolean>;
   onStatusChange?: (status: XianyuImConnectionStatus) => Promise<void> | void;
   /** Only a successful, mid-matched platform heartbeat on the registered socket. */
   onHeartbeat?: (receivedAt: string, connectionEpoch: number) => Promise<void> | void;
@@ -153,6 +156,8 @@ export class XianyuImClient {
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private reconnectAttempt = 0;
+  private missedHeartbeats = 0;
+  private readonly canReconnect?: XianyuImClientOptions['canReconnect'];
   private disposed = false;
   private reconnectEnabled = true;
   private connectionGeneration = 0;
@@ -170,6 +175,7 @@ export class XianyuImClient {
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.webSocketFactory = options.webSocketFactory ?? ((url, wsOptions) => new WebSocket(url, wsOptions) as unknown as ImWebSocket);
     this.refreshCredential = options.refreshCredential;
+    this.canReconnect = options.canReconnect;
     this.onStatusChange = options.onStatusChange;
     this.onHeartbeat = options.onHeartbeat;
     this.onFailure = options.onFailure;
@@ -182,6 +188,7 @@ export class XianyuImClient {
     if (!this.credential.deviceId) this.credential.deviceId = createDeviceId(this.myId);
   }
 
+  get reconnectPending(): boolean { return !!this.reconnectTimer; }
   get connectionEpoch(): number { return this.connectionGeneration; }
   get status(): XianyuImConnectionStatus { return this._status; }
   get connected(): boolean { return this._status === 'connected' && this.socket?.readyState === 1; }
@@ -205,7 +212,10 @@ export class XianyuImClient {
   }
 
   private async notifyFailure(error: unknown): Promise<void> {
-    await this.onFailure?.(error);
+    try { await this.onFailure?.(error); }
+    catch (callbackError) {
+      console.warn(JSON.stringify({ component: 'xianyu-im-listener', event: 'failure_callback_failed', accountId: this.accountId, errorCode: eventErrorCode(callbackError) }));
+    }
   }
 
   async connect(): Promise<void> {
@@ -218,23 +228,24 @@ export class XianyuImClient {
     if (this.connected) return;
     if (this.connectPromise) return this.connectPromise;
     this.connectPromise = this.connectInternal();
-    let failed = false;
+    let retry = false;
     try {
       await this.connectPromise;
     } catch (error) {
-      failed = true;
+      retry = retryableTransportFailure(error);
       throw error;
     } finally {
       this.connectPromise = undefined;
       // connectInternal cannot schedule while this single-flight promise is
       // still present. Schedule once the owner is released, otherwise a first
       // 503 leaves the listener permanently failed.
-      if (failed && !this.disposed && this.reconnectEnabled) this.scheduleReconnect();
+      if (retry || this.status === 'disconnected') this.scheduleReconnect();
     }
   }
 
   async disconnect(): Promise<void> {
     this.reconnectEnabled = false;
+    this.reconnectAttempt = 0;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
     this.setStatus('disconnected');
@@ -346,6 +357,12 @@ export class XianyuImClient {
     this.setStatus(this._status === 'disconnected' ? 'reconnecting' : 'connecting');
     let refreshedAfter401 = false;
     try {
+      if (this.socket) await this.cleanupSocket();
+      if ((this.reconnectAttempt > 0 || this.connectionGeneration > 0) && this.canReconnect) {
+        const allowed = await this.canReconnect();
+        if (this.disposed || !this.reconnectEnabled) return;
+        if (!allowed) throw new Error('XIANYU_IM_RECONNECT_CANCELLED');
+      }
       if (!this.credential.accessToken) await this.refreshToken();
       if (this.disposed || !this.reconnectEnabled) return;
       while (true) {
@@ -397,7 +414,7 @@ export class XianyuImClient {
         return;
       }
       this.setStatus('connected');
-      this.reconnectAttempt = 0;
+      this.missedHeartbeats = 0;
       this.connectionGeneration += 1;
       // Registration alone is not fresh liveness evidence. Match a subsequent
       // platform /! acknowledgement before publishing a heartbeat to the owner.
@@ -410,8 +427,7 @@ export class XianyuImClient {
       }
       this.setStatus('failed');
       await this.cleanupSocket();
-      this.scheduleReconnect();
-      await this.notifyFailure(error);
+      if (!(error instanceof Error && error.message === 'XIANYU_IM_RECONNECT_CANCELLED')) await this.notifyFailure(error);
       throw error;
     }
   }
@@ -421,14 +437,31 @@ export class XianyuImClient {
     if (!this.connected) return Promise.resolve();
     const socket = this.socket;
     const generation = this.connectionGeneration;
+    const live = () => this.connected && this.socket === socket && this.connectionGeneration === generation;
     const task = (async () => {
       try {
         const mid = createMid();
-        await this.sendAndWait(mid, { lwp: '/!', headers: { mid } }, Math.min(this.timeoutMs, this.heartbeatIntervalMs));
-        const receivedAt = new Date().toISOString();
-        await this.statusCallbackTail;
-        if (this.connected && this.socket === socket && this.connectionGeneration === generation) await this.onHeartbeat?.(receivedAt, generation);
-      } catch { /* Missing acknowledgements never manufacture a fresh heartbeat. */ }
+        const response = await this.sendAndWait(mid, { lwp: '/!', headers: { mid } }, Math.min(this.timeoutMs, this.heartbeatIntervalMs));
+        if (Number(response.code) !== 200) throw new Error('XIANYU_IM_HEARTBEAT_ACK_INVALID');
+      } catch (error) {
+        if (!live()) return;
+        const retry = retryableTransportFailure(error);
+        // Tolerate a single dropped probe. A gateway refusal is conclusive.
+        if (retry && !(error instanceof XianyuImRequestRejected) && ++this.missedHeartbeats < 2) return;
+        await this.failTransport(socket, error);
+        return;
+      }
+      if (!live()) return;
+      this.reconnectAttempt = 0;
+      this.missedHeartbeats = 0;
+      const receivedAt = new Date().toISOString();
+      await this.statusCallbackTail;
+      if (!live()) return;
+      try { await this.onHeartbeat?.(receivedAt, generation); }
+      catch (error) {
+        // Persistence errors are not evidence that the gateway stopped responding.
+        console.warn(JSON.stringify({ component: 'xianyu-im-listener', event: 'heartbeat_callback_failed', accountId: this.accountId, errorCode: eventErrorCode(error) }));
+      }
     })().finally(() => { if (this.heartbeatInFlight === task) this.heartbeatInFlight = undefined; });
     this.heartbeatInFlight = task;
     return task;
@@ -444,6 +477,7 @@ export class XianyuImClient {
     });
     this.socket = socket;
     socket.on('message', (raw: unknown) => {
+      if (this.socket !== socket) return;
       const parsed = parseIncomingFrame(raw);
       if (!parsed.message) {
         this.incomingChain = this.incomingChain.then(() => this.emitQuarantine('INVALID_FRAME_JSON', parsed.text, new Date().toISOString())).catch((error) => {
@@ -469,14 +503,9 @@ export class XianyuImClient {
       if (this._status !== 'failed') this.setStatus('disconnected');
       this.scheduleReconnect();
     });
-    socket.on('error', (error: unknown) => {
-      if (this.socket === socket && this._status === 'connecting') {
-        void this.notifyFailure(error).catch((callbackError) => {
-          console.warn(JSON.stringify({ component: 'xianyu-im-listener', event: 'failure_callback_failed', accountId: this.accountId, errorCode: eventErrorCode(callbackError) }));
-        });
-        this.setStatus('failed');
-      }
-    });
+    // Opening failures reject waitForSocketOpen. After opening, ws emits
+    // close after error and that single path owns teardown and retry.
+    socket.on('error', () => undefined);
     return socket;
   }
 
@@ -514,6 +543,7 @@ export class XianyuImClient {
       if (this.disposed || !this.reconnectEnabled) return;
       void this.connect().catch(() => undefined);
     }, delayMs);
+    this.reconnectTimer.unref?.();
   }
 
   private async refreshToken(): Promise<void> {
@@ -558,6 +588,7 @@ export class XianyuImClient {
     const retryAfterReconnect = options.retryAfterReconnect ?? true;
     if (!this.connected) await this.connect();
     const generation = this.connectionGeneration;
+    const socket = this.socket;
     const mid = createMid();
     // Async admission may wait on storage; recheck local policy synchronously
     // afterward so a hot configuration update cannot slip into that wait.
@@ -570,8 +601,7 @@ export class XianyuImClient {
       const transientRejected = retryAfterReconnect && error instanceof XianyuImRequestRejected && error.code === 400;
       if (!authRejected && !transientRejected) {
         if (!(options.preserveConnectionOnRejection && error instanceof XianyuImRequestRejected && error.code === 400)) {
-          this.setStatus('failed');
-          await this.notifyFailure(error);
+          await this.failTransport(socket, error);
         }
         throw error;
       }
@@ -585,11 +615,20 @@ export class XianyuImClient {
         throw retryError;
       }
       const retryMid = createMid();
+      const retrySocket = this.socket;
       await options.beforeSend?.();
       options.beforeWrite?.();
       try { return await this.sendAndWait(retryMid, { lwp, headers: { mid: retryMid }, body }); }
-      catch (retryError) { this.setStatus('failed'); await this.notifyFailure(retryError); throw retryError; }
+      catch (retryError) { await this.failTransport(retrySocket, retryError); throw retryError; }
     }
+  }
+
+  private async failTransport(socket: ImWebSocket | undefined, error: unknown): Promise<void> {
+    if (!socket || socket !== this.socket || !this.reconnectEnabled || this.disposed) return;
+    this.setStatus('failed');
+    await this.cleanupSocket();
+    if (retryableTransportFailure(error)) this.scheduleReconnect();
+    await this.notifyFailure(error);
   }
 
   private async reconnectWithFreshToken(): Promise<void> {
@@ -660,7 +699,7 @@ export class XianyuImClient {
     const pending = this.pending.get(mid)!;
     this.pending.delete(mid);
     clearTimeout(pending.timer);
-    const code = typeof message.code === 'number' ? message.code : 200;
+    const code = message.code === undefined ? 200 : Number(message.code);
     if (code !== 200) pending.reject(new XianyuImRequestRejected(`XIANYU_IM_REQUEST_REJECTED:${code}`, code));
     else pending.resolve(message);
   }
@@ -1278,12 +1317,36 @@ function decodeContent(msg1: Record<string, unknown>): { text?: string; images: 
   return { images: [] };
 }
 
+function retryableTransportFailure(error: unknown): boolean {
+  const detail = error as { code?: unknown; statusCode?: number; message?: string };
+  const code = typeof detail?.code === 'string' ? detail.code : '';
+  const message = String(detail?.message ?? '');
+  const status = error instanceof XianyuImRequestRejected ? error.code
+    : detail?.statusCode ?? Number(/Unexpected server response:\s*(\d+)/i.exec(message)?.[1]);
+  if (status >= 400 && status < 500 && status !== 408) return false;
+  if (/CREDENTIAL_(?:CHANGED|REVOKED|REFRESH_SUPERSEDED)|IM_(?:TOKEN_MISSING|CLIENT_(?:DISPOSED|RESET)|RECONNECT_CANCELLED)|ACCOUNT_(?:DISABLED|REVOKED)|VERIFICATION_REQUIRED|RATE_LIMITED/.test(code + ' ' + message)) return false;
+  return classifyXianyuFailure({ errorCode: code, message }).kind === 'degraded';
+}
+
 function waitForSocketOpen(socket: ImWebSocket, timeoutMs: number): Promise<void> {
   if (socket.readyState === 1) return Promise.resolve();
+  if (socket.readyState >= 2) return Promise.reject(new Error('XIANYU_IM_WS_CLOSED_BEFORE_OPEN'));
   return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('XIANYU_IM_WS_OPEN_TIMEOUT')), timeoutMs);
-    const onOpen = () => { clearTimeout(timer); resolve(); };
-    socket.once?.('open', onOpen) ?? socket.on('open', onOpen);
+    const finish = (error?: unknown) => {
+      clearTimeout(timer);
+      socket.removeListener?.('open', onOpen);
+      socket.removeListener?.('error', onError);
+      socket.removeListener?.('close', onClose);
+      if (error) reject(error);
+      else resolve();
+    };
+    const timer = setTimeout(() => finish(new Error('XIANYU_IM_WS_OPEN_TIMEOUT')), timeoutMs);
+    const onOpen = () => finish();
+    const onError = (error: unknown) => finish(error);
+    const onClose = () => finish(new Error('XIANYU_IM_WS_CLOSED_BEFORE_OPEN'));
+    socket.on('open', onOpen);
+    socket.on('error', onError);
+    socket.on('close', onClose);
   });
 }
 

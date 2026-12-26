@@ -1003,6 +1003,12 @@ export class XianyuImService {
     const existing = this.clients.get(key);
     if (existing) {
       try { await existing.connect(); return existing; } catch (error) {
+        if (existing.reconnectPending) throw error;
+        if (error instanceof Error && error.message === 'XIANYU_IM_RECONNECT_CANCELLED') {
+          if (this.clients.get(key) === existing) this.clients.delete(key);
+          await existing.dispose();
+          throw error;
+        }
         await this.markAccountFailure(adminId, accountId, error, 'im_listener');
         if (this.clients.get(key) === existing) this.clients.delete(key);
         // Existing clients can schedule their own reconnect timer before
@@ -1036,8 +1042,20 @@ export class XianyuImService {
         const proxyTransport = this.accountProxy
           ? await this.accountProxy.getWebSocketFactoryForAccount(adminId, accountId)
           : undefined;
+        const ownsListener = () => !this.closed && !this.deletedAccounts.has(accountId)
+          && (this.clientResetEpoch.get(key) ?? 0) === resetEpoch;
         const client = this.imClientFactory({
           accountId,
+          canReconnect: async () => {
+            if (!ownsListener() || this.clients.get(key) !== client) return false;
+            const [latest, active] = await Promise.all([
+              this.store.getAccount(adminId, accountId), this.store.getCredential(adminId, accountId),
+            ]);
+            return ownsListener() && this.clients.get(key) === client && !!latest
+              && !['disabled', 'expired', 'verification_required'].includes(latest.status)
+              && !!active?.cookieHeader && active.status === 'active' && active.generation === credential.generation
+              && (latest.credentialGeneration ?? 1) === (credential.generation ?? 1);
+          },
           credential: toImCredential(credential),
           ...(proxyTransport?.resolved.mode === 'proxy' ? {
             fetch: proxyTransport.fetch,
@@ -1062,7 +1080,8 @@ export class XianyuImService {
             return this.serializeClientHealth(key, async () => {
               // An old client cannot publish after reset/replacement. All
               // heartbeat and status writes for this account share this lane.
-              if (this.clients.has(key) && this.clients.get(key) !== client) return;
+              if ((this.clients.has(key) && this.clients.get(key) !== client)
+                || (!ownsListener() && status !== 'disconnected')) return;
               const generationNow = await this.store.getCredential(adminId, accountId);
               if (generationNow?.generation !== generation || generationNow?.status !== 'active') return;
               if (status === 'connected' && !client.connected) return;
@@ -1083,7 +1102,7 @@ export class XianyuImService {
             const startedAt = connectionAttemptStartedAt;
             const tokenVerified = tokenRechecked;
             const connectionEpoch = epoch ?? client.connectionEpoch;
-            const live = () => client.connected && client.connectionEpoch === connectionEpoch
+            const live = () => ownsListener() && client.connected && client.connectionEpoch === connectionEpoch
               && (!this.clients.has(key) || this.clients.get(key) === client)
               && Date.now() - Date.parse(receivedAt) <= 5_000;
             return this.serializeClientHealth(key, async () => {
@@ -1116,6 +1135,12 @@ export class XianyuImService {
           saveCredential: async (next) => { credential = structuredClone(await this.saveCredential(adminId, account, next, credential)); },
         });
         try { await client.connect(); } catch (error) {
+          if (client.reconnectPending && !verificationSessionId && ownsListener() && !this.clients.has(key)) {
+            // Keep the single client that owns this transient bootstrap retry.
+            // No send is retried. Callers still receive the original error.
+            this.clients.set(key, client);
+            throw error;
+          }
           if (verificationSessionId) await this.verificationBrowser?.failSession?.(verificationSessionId, 'VERIFICATION_IM_REGISTRATION_FAILED');
           if (this.clients.get(key) === client) this.clients.delete(key);
           await (typeof client.dispose === 'function' ? client.dispose() : client.disconnect()).catch(() => undefined);
