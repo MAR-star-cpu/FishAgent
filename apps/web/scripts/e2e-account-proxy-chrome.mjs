@@ -266,7 +266,7 @@ async function run() {
     '--no-default-browser-check',
     '--disable-gpu',
     '--window-size=1440,900',
-    `${webUrl}/accounts`,
+    'about:blank',
   ]);
 
   const cdp = await createCdpClient(debugPort);
@@ -275,6 +275,8 @@ async function run() {
     await cdp.send('Runtime.enable');
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 
+    // Navigate the actual CDP target. Chrome may open a separate blank startup tab.
+    await cdp.send('Page.navigate', { url: `${webUrl}/accounts` });
     // Log in via UI
     await waitFor(() => evaluate(cdp, `Boolean(document.querySelector('input[type="email"]'))`), 'login form');
     await setControlValue(cdp, 'input[type="email"]', email);
@@ -321,7 +323,7 @@ async function run() {
     try {
       const rows = await database.query('select mode, host, password_ciphertext from accounts.account_proxy_configs where account_id=$1', [acc2Id]);
       if (rows.rowCount !== 1 || rows.rows[0].mode !== 'proxy' || rows.rows[0].host !== '127.0.0.1'
-        || !rows.rows[0].password_ciphertext?.startsWith('v1.') || rows.rows[0].password_ciphertext.includes('super-secret-pass')) {
+        || !rows.rows[0].password_ciphertext?.startsWith('v2.') || rows.rows[0].password_ciphertext.includes('super-secret-pass')) {
         throw new Error('PostgreSQL proxy persistence/encryption assertion failed');
       }
     } finally { await database.end(); }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import pg from 'pg';
 import net from 'node:net';
 import { createApp } from '../dist/app.js';
+import { decryptCredentialValue } from '../dist/credential-crypto.js';
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) throw new Error('DATABASE_URL is required');
@@ -41,8 +42,9 @@ try {
   assert.equal(stored.rowCount, 1);
   const row = stored.rows[0];
   const ciphertext = Buffer.isBuffer(row.ciphertext) ? row.ciphertext.toString('utf8') : String(row.ciphertext);
-  assert.notEqual(ciphertext, apiKey);
-  assert.ok(ciphertext.startsWith('v1.'));
+  assert.equal(ciphertext.includes(apiKey), false);
+  assert.ok(ciphertext.startsWith('v2.'));
+  assert.ok(decryptCredentialValue(ciphertext, runtime.config.credentialEncryptionKey) === apiKey, 'stored credential must round-trip');
   assert.equal(row.version, 1);
   assert.equal(row.checksum, created.body.data.fingerprint);
   const listed = await request(`/api/v1/credentials?accountId=${encodeURIComponent(accountId)}`, { headers: { cookie } });

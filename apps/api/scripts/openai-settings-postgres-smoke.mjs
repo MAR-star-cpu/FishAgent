@@ -3,6 +3,7 @@ import http from 'node:http';
 import net from 'node:net';
 import pg from 'pg';
 import { createApp } from '../dist/app.js';
+import { decryptCredentialValue } from '../dist/credential-crypto.js';
 import { hashPassword } from '../dist/security.js';
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -64,8 +65,9 @@ try {
   const accountId = account.body.data.id;
 
   const create = async (role, apiKey, model) => request('/api/v1/settings/openai', { method: 'POST', headers: { cookie, 'X-CSRF-Token': csrf, 'Idempotency-Key': `openai-pg-${role}-${runRef}` }, body: JSON.stringify({ accountId, role, provider: `${role}-provider`, alias: role, baseUrl: providerBaseUrl, model, wireApi: 'responses', timeoutMs: 5000, apiKey }) });
-  const primary = await create('primary', 'sk-pg-primary-secret-123456', 'pg-provider-model');
-  const backup = await create('backup', 'sk-pg-backup-secret-123456', 'pg-provider-model');
+  const fixtureKeys = { primary: 'sk-pg-primary-secret-123456', backup: 'sk-pg-backup-secret-123456' };
+  const primary = await create('primary', fixtureKeys.primary, 'pg-provider-model');
+  const backup = await create('backup', fixtureKeys.backup, 'pg-provider-model');
   assert.equal(primary.response.status, 201);
   assert.equal(backup.response.status, 201);
   assert.notEqual(primary.body.data.id, backup.body.data.id);
@@ -82,8 +84,12 @@ try {
     order by r.role`, [accountId]);
   assert.equal(rows.rowCount, 2);
   assert.deepEqual(rows.rows.map((row) => row.role), ['backup', 'primary']);
-  assert.ok(rows.rows.every((row) => String(row.ciphertext).startsWith('v1.')));
-  assert.ok(rows.rows.every((row) => !String(row.ciphertext).includes('sk-pg-')));
+  for (const row of rows.rows) {
+    const ciphertext = String(row.ciphertext);
+    assert.ok(ciphertext.startsWith('v2.'));
+    assert.equal(ciphertext.includes('sk-pg-'), false);
+    assert.ok(decryptCredentialValue(ciphertext, runtime.config.credentialEncryptionKey) === fixtureKeys[row.role], 'credential must round-trip for its provider role');
+  }
   assert.equal(rows.rows.find((row) => row.role === 'primary')?.metadata_json.model, 'pg-provider-model');
 
   const listed = await request(`/api/v1/settings/openai?accountId=${encodeURIComponent(accountId)}`, { headers: { cookie } });
@@ -91,7 +97,7 @@ try {
   assert.equal(listed.body.data.items.length, 2);
   assert.equal(JSON.stringify(listed.body).includes('sk-pg-'), false);
   for (const item of listed.body.data.items) {
-    assert.equal(item.apiKeyHint.length, item.role === 'primary' ? 'sk-pg-primary-secret-123456'.length : 'sk-pg-backup-secret-123456'.length);
+    assert.equal(item.apiKeyHint.length, fixtureKeys[item.role].length);
     assert.match(item.apiKeyHint, /^.{4}\*+.{4}$/);
   }
 

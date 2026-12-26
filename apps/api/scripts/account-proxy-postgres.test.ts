@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
+import { decryptCredentialValue } from '../src/credential-crypto.js';
 import { PostgresStore } from '../src/store-postgres.js';
 import { AccountProxyService } from '../src/account-proxy-service.js';
 
@@ -27,9 +28,9 @@ test('PostgresStore persists encrypted account proxy config (078), enforces opti
     accAId = accA.id;
     accBId = accB.id;
 
-    const service = new AccountProxyService(store, {
-      encryptionKey: 'pg-test-encryption-key-0123456789',
-    });
+    const encryptionKey = 'pg-test-encryption-key-0123456789';
+    const password = randomUUID();
+    const service = new AccountProxyService(store, { encryptionKey });
 
     // Save proxy for Account A
     const savedA = await service.update({
@@ -41,7 +42,7 @@ test('PostgresStore persists encrypted account proxy config (078), enforces opti
         host: '100.115.48.3',
         port: 10808,
         username: 'xyproxy',
-        password: 'pg-secret-password',
+        password,
       },
     });
     assert.equal(savedA.mode, 'proxy');
@@ -56,8 +57,10 @@ test('PostgresStore persists encrypted account proxy config (078), enforces opti
     assert.equal(raw.rows[0].protocol, 'socks5h');
     assert.equal(raw.rows[0].host, '100.115.48.3');
     assert.equal(raw.rows[0].port, 10808);
-    assert.ok(String(raw.rows[0].password_ciphertext).startsWith('v1.'));
-    assert.equal(String(raw.rows[0].password_ciphertext).includes('pg-secret-password'), false);
+    const ciphertext = String(raw.rows[0].password_ciphertext);
+    assert.ok(ciphertext.startsWith('v2.'));
+    assert.equal(ciphertext.includes(password), false);
+    assert.ok(decryptCredentialValue(ciphertext, encryptionKey) === password, 'proxy password must round-trip');
 
     // Save same endpoint on Account B and verify sharedEndpointAccountCount === 1
     await service.update({
