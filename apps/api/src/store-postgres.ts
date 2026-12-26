@@ -1,3 +1,4 @@
+import { postgresDashboardMetrics, type DashboardPeriod } from './dashboard-metrics.js';
 import { isDeepStrictEqual } from 'node:util';
 import { accountArtifactKey } from './object-storage.js';
 import { isRecoverableAutomationSkip, isRecoverableManualRetryFailure, RECOVERABLE_AUTOMATION_SKIP_REASONS, RECOVERABLE_MANUAL_RETRY_REASONS } from './product-automation-execution-policy.js';
@@ -27,6 +28,7 @@ import type { PaymentEventJob } from './domain.js';
 
 type Row = Record<string, unknown>;
 const PRODUCT_COUPON_BATCHES_SELECT = `(select coalesce(json_agg(json_build_object('id', cb.sequence_id, 'label', cb.label) order by binding.priority desc, binding.created_at, cb.sequence_id), '[]'::json) from coupons.coupon_bindings binding join coupons.coupon_batches cb on cb.id=binding.coupon_batch_id where binding.product_id=p.id and binding.status='active' and cb.status <> 'voided') as coupon_batches`;
+const VISIBLE_PRODUCT_SQL = "p.deleted_at is null and p.archived_at is null and p.status <> 'archived'";
 const AUTO_REPLY_PRODUCT_SELECT = `p.id,p.external_product_ref,p.title,
         coalesce(nullif(btrim(p.description), ''), nullif(btrim(p.attributes_json #>> '{xianyu,detail,summary,description}'), '')) as description,
         p.default_reply_template,p.knowledge_base,p.price_minor,p.status,
@@ -493,7 +495,7 @@ export class PostgresStore implements Store {
     const conditions = ["EXISTS (SELECT 1 FROM auth.account_scopes scope WHERE scope.account_id=p.account_id AND scope.admin_id=$1 AND scope.status='active' AND (scope.expires_at IS NULL OR scope.expires_at>now()))", 'p.deleted_at IS NULL'];
     if (query.accountId) { params.push(query.accountId); conditions.push(`p.account_id=$${params.length}`); }
     if (query.status) { params.push(query.status); conditions.push(`p.status=$${params.length}`); }
-    else if (!query.includeArchived) conditions.push(`p.status <> 'archived'`);
+    if (query.status !== 'archived' && (query.status || !query.includeArchived)) conditions.push(VISIBLE_PRODUCT_SQL);
     if (query.keyword) {
       const rawKeyword = query.keyword.trim().toLowerCase();
       const normalizedKeyword = normalizeProductCatalogSearchText(query.keyword);
@@ -520,6 +522,7 @@ export class PostgresStore implements Store {
     const params: unknown[] = [adminId, query.accountId];
     const conditions = [
       'p.account_id=$2',
+      VISIBLE_PRODUCT_SQL,
       "EXISTS (SELECT 1 FROM auth.account_scopes scope WHERE scope.account_id=p.account_id AND scope.admin_id=$1 AND scope.status='active' AND (scope.expires_at IS NULL OR scope.expires_at>now()))",
     ];
     if (query.productId) {
@@ -540,7 +543,7 @@ export class PostgresStore implements Store {
   async findProductAutoReplyEnabled(adminId: string, accountId: string, itemRef: string): Promise<ProductAutoReplyGate> {
     const ref = itemRef.trim();
     if (!ref) return { enabled: true };
-    const result = await this.pool.query(`select p.auto_reply_enabled, p.auto_reply_enabled_at
+    const result = await this.pool.query(`select (${VISIBLE_PRODUCT_SQL}) and p.auto_reply_enabled as auto_reply_enabled, p.auto_reply_enabled_at
       from products.products p
       where p.account_id=$2
         and (
@@ -556,6 +559,7 @@ export class PostgresStore implements Store {
           where scope.account_id=p.account_id and scope.admin_id=$1 and scope.status='active'
             and (scope.expires_at is null or scope.expires_at>now())
         )
+      order by auto_reply_enabled asc, p.auto_reply_enabled_at desc nulls last
       limit 1`, [adminId, accountId, ref]);
     if (!result.rows[0]) return { enabled: true };
     const enabled = result.rows[0].auto_reply_enabled !== false;
@@ -567,6 +571,7 @@ export class PostgresStore implements Store {
     const baseParams: unknown[] = [adminId, query.accountId];
     const baseConditions = [
       'p.account_id=$2',
+      VISIBLE_PRODUCT_SQL,
       "EXISTS (SELECT 1 FROM auth.account_scopes scope WHERE scope.account_id=p.account_id AND scope.admin_id=$1 AND scope.status='active' AND (scope.expires_at IS NULL OR scope.expires_at>now()))",
     ];
     if (query.productId) {
@@ -802,6 +807,10 @@ export class PostgresStore implements Store {
     }
     return this.getProduct(input.adminId, input.productId);
   }
+  async dashboardMetrics(adminId: string, period: DashboardPeriod) {
+    return postgresDashboardMetrics(this.pool, adminId, period);
+  }
+
   async listOrders(adminId: string, query: OrderListQuery): Promise<OrderListResult> {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
@@ -1315,7 +1324,7 @@ export class PostgresStore implements Store {
   }
 
   async restoreDeletedProduct(adminId: string, productId: string): Promise<ProductRecord | undefined> {
-    const updated = await this.pool.query(`update products.products set deleted_at=null, deleted_reason=null, config_version=config_version+1, updated_at=now() where id=$1 and deleted_at is not null and exists (select 1 from auth.account_scopes scope where scope.account_id=products.products.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning *`, [productId, adminId]);
+    const updated = await this.pool.query(`update products.products set deleted_at=null, deleted_reason=null, auto_reply_enabled_at=case when auto_reply_enabled then now() else null end, config_version=config_version+1, updated_at=now() where id=$1 and deleted_at is not null and exists (select 1 from auth.account_scopes scope where scope.account_id=products.products.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning *`, [productId, adminId]);
     if (!updated.rows[0]) return undefined;
     return this.getProduct(adminId, productId);
   }
@@ -1379,16 +1388,29 @@ export class PostgresStore implements Store {
     let action: ProductUpsertResult['action'] = 'created';
     try {
       await client.query('begin');
+      // Serialise alias discovery with other syncs for this account.
+      await client.query("select pg_advisory_xact_lock(hashtextextended('catalog-sync:' || $1::text, 0))", [input.accountId]);
       const existingResult = await client.query(`select *
         from products.products
-        where account_id=$1 and external_product_ref = any($2::text[])
-        order by (external_product_ref=$3) desc, updated_at desc, id
+        where account_id=$1 and (external_product_ref = any($2::text[])
+          or (attributes_json #> '{xianyu,externalProductRefs}') ?| $2::text[])
+        order by (external_product_ref=$3) desc nulls last, (external_product_ref = any($2::text[])) desc nulls last, updated_at desc, id
         limit 1 for update`, [input.accountId, knownRefs, input.item.externalProductRef]);
       const existing = existingResult.rows[0] as Row | undefined;
       // Stage 4 (D-08): a soft-deleted product is never resurrected by sync.
       if (existing?.deleted_at) {
-        productId = String(existing.id);
-        await client.query('rollback');
+        const attributes = (existing.attributes_json ?? {}) as Record<string, unknown>;
+        const data = attributes.xianyu;
+        const xianyu = data && typeof data === 'object' && !Array.isArray(data) ? data as Record<string, unknown> : {};
+        const aliases = Array.isArray(xianyu.externalProductRefs) ? xianyu.externalProductRefs.map(String) : [];
+        const refs = [...new Set([...aliases, String(existing.external_product_ref ?? ''), ...knownRefs].filter(Boolean))];
+        if (refs.length !== aliases.length) {
+          const next = { ...attributes, xianyu: { ...xianyu, externalProductRefs: refs } };
+          await client.query('update products.products set attributes_json=$2::jsonb where id=$1 and deleted_at is not null',
+            [existing.id, JSON.stringify(next)]);
+          existing.attributes_json = next;
+        }
+        await client.query('commit');
         return { action: 'skipped_deleted', product: this.toProduct({ ...existing, sku_count: 0, asset_count: 0, coupon_batches: null }) };
       }
       if (existing && String(existing.source ?? 'local') === 'local' && String(existing.status) === 'draft') {
@@ -1426,7 +1448,7 @@ export class PostgresStore implements Store {
             category_code=$6,
             attributes_json=$5::jsonb,
             price_minor=$7,
-            status='published',
+            status=case when status='archived' or archived_at is not null then 'archived' else 'published' end,
             source='xianyu',
             last_synced_at=$8,
             xianyu_updated_at=coalesce($9, xianyu_updated_at),
@@ -1438,9 +1460,19 @@ export class PostgresStore implements Store {
       } else {
         const inserted = await client.query(`insert into products.products (id,account_id,external_product_ref,title,description,category_code,attributes_json,price_minor,status,source,last_synced_at,xianyu_updated_at,xianyu_list_rank,source_payload_digest,auto_reply_enabled_at)
           values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,'published','xianyu',$9,$10,$11,$12,$13)
-          on conflict (account_id,external_product_ref) where external_product_ref is not null do update set title=excluded.title,description=coalesce(nullif(btrim(excluded.description), ''), nullif(btrim(products.products.description), ''), nullif(btrim(excluded.attributes_json #>> '{xianyu,detail,summary,description}'), '')),category_code=excluded.category_code,attributes_json=excluded.attributes_json,price_minor=excluded.price_minor,status='published',source='xianyu',last_synced_at=excluded.last_synced_at,xianyu_updated_at=coalesce(excluded.xianyu_updated_at,products.products.xianyu_updated_at),xianyu_list_rank=coalesce(excluded.xianyu_list_rank,products.products.xianyu_list_rank),source_payload_digest=excluded.source_payload_digest,config_version=products.products.config_version+1,updated_at=now()
+          on conflict (account_id,external_product_ref) where external_product_ref is not null do update set title=excluded.title,description=coalesce(nullif(btrim(excluded.description), ''), nullif(btrim(products.products.description), ''), nullif(btrim(excluded.attributes_json #>> '{xianyu,detail,summary,description}'), '')),category_code=excluded.category_code,attributes_json=excluded.attributes_json,price_minor=excluded.price_minor,
+            status=case when products.products.status='archived' or products.products.archived_at is not null then 'archived' else 'published' end,
+            source='xianyu',last_synced_at=excluded.last_synced_at,xianyu_updated_at=coalesce(excluded.xianyu_updated_at,products.products.xianyu_updated_at),xianyu_list_rank=coalesce(excluded.xianyu_list_rank,products.products.xianyu_list_rank),source_payload_digest=excluded.source_payload_digest,config_version=products.products.config_version+1,updated_at=now()
+          where products.products.deleted_at is null and not (products.products.source='local' and products.products.status='draft')
           returning id, (xmax = 0) as inserted`, [productId, input.accountId, input.item.externalProductRef, input.item.title, input.item.description ?? null, input.item.categoryCode ?? null, JSON.stringify(attributes), input.item.priceMinor ?? null, input.syncedAt, input.item.xianyuUpdatedAt ?? null, input.item.xianyuListRank ?? null, input.item.sourcePayloadDigest, input.syncedAt]);
-        productId = String(inserted.rows[0]?.id ?? productId);
+        if (!inserted.rowCount) {
+          const conflict = await client.query('select * from products.products where account_id=$1 and external_product_ref=$2', [input.accountId, input.item.externalProductRef]);
+          const product = conflict.rows[0];
+          if (!product) throw new Error('PRODUCT_SYNC_READBACK_FAILED');
+          await client.query('rollback');
+          return { action: product.deleted_at ? 'skipped_deleted' : 'skipped_local_draft', product: this.toProduct({ ...product, sku_count: 0, asset_count: 0 }) };
+        }
+        productId = String(inserted.rows[0].id);
         action = inserted.rows[0]?.inserted ? 'created' : 'updated';
       }
       await client.query('commit');
@@ -2323,6 +2355,7 @@ export class PostgresStore implements Store {
     const params: unknown[] = [adminId];
     const conditions = ["c.deleted_at is null", "exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))"];
     if (query.accountId) { params.push(query.accountId); conditions.push(`c.account_id=$${params.length}`); }
+    if (query.unreadOnly) conditions.push('c.unread_count>0');
     const cursor = query.cursor ? decodeConversationCursor(query.cursor) : undefined;
     if (cursor) {
       const updatedAtIndex = params.length + 1;

@@ -73,6 +73,16 @@ export function useDashboardController(options: { api?: DashboardApi; accountId?
     setQueryState(nextQuery);
   }, []);
 
-  useEffect(() => { void reload(); }, [reload]);
+  useEffect(() => {
+    void reload();
+    if (!accountId || typeof document === 'undefined') return;
+    const refreshVisible = () => { if (document.visibilityState === 'visible') void reload(); };
+    const timer = setInterval(refreshVisible, 60_000);
+    document.addEventListener('visibilitychange', refreshVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshVisible);
+    };
+  }, [accountId, reload]);
   return { state: getVisibleDashboardState(state, loadedAccountId, accountId), query, setQuery, reload };
 }

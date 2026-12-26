@@ -1399,6 +1399,7 @@ export interface ConversationEventRecord {
 }
 
 export interface ConversationListQuery {
+  unreadOnly?: boolean;
   accountId?: string;
   cursor?: string;
   limit?: number;
@@ -1836,6 +1837,7 @@ export interface Store {
   updateProductAutomation(input: { adminId: string; productId: string; expectedConfigVersion: number; config: ProductAutomationConfig; configDigest: string; syncCouponBindings?: boolean }): Promise<ProductAutomationConfigRecord | undefined>;
   updateProductAutomationsBatch(input: { adminId: string; productIds: string[]; expectedConfigVersions: Record<string, number>; config?: ProductAutomationConfig; configDigest?: string; configByProductId?: Record<string, ProductAutomationConfig>; configDigests?: Record<string, string>; syncCouponBindingsByProduct?: Record<string, boolean> }): Promise<ProductAutomationBatchResult>;
   persistXianyuItemDetail(input: XianyuItemDetailPersistenceInput): Promise<ProductRecord | undefined>;
+  dashboardMetrics(adminId: string, period: import('./dashboard-metrics.js').DashboardPeriod): Promise<import('./dashboard-metrics.js').DashboardMetrics>;
   listOrders(adminId: string, query: OrderListQuery): Promise<OrderListResult>;
   listAutoReplyOrders(adminId: string, query: AutoReplyOrderListQuery): Promise<AutoReplyOrderListResult>;
   getOrder(adminId: string, orderNo: string, accountId?: string): Promise<OrderRecord | undefined>;

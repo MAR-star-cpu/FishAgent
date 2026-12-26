@@ -321,7 +321,7 @@ export class XianyuProductAutomationExecutionAdapter implements ProductAutomatio
     if (itemId && order.itemId !== itemId) return undefined;
     if (!order.productId) return undefined;
     const product = await this.store.getProduct(adminId, order.productId);
-    if (!product || product.accountId !== accountId) return undefined;
+    if (!product || product.accountId !== accountId || product.deletedAt || product.archivedAt || product.status === 'archived') return undefined;
     if (product.externalProductRef && product.externalProductRef !== order.itemId) return undefined;
     return order;
   }

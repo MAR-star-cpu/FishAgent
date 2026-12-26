@@ -1,3 +1,4 @@
+import { memoryDashboardMetrics, type DashboardPeriod } from './dashboard-metrics.js';
 import { isDeepStrictEqual } from 'node:util';
 import { accountArtifactKey } from './object-storage.js';
 import { auditDedupeKey, cleanupBatchLimit, quarantineDedupeKey } from './record-retention-policy.js';
@@ -39,6 +40,16 @@ function productImageUrl(product: ProductRecord | undefined): string | undefined
   const attributes = product?.attributes ?? {};
   const xianyu = attributes.xianyu && typeof attributes.xianyu === 'object' && !Array.isArray(attributes.xianyu) ? attributes.xianyu as Record<string, unknown> : {};
   return firstImageUrl(xianyu.imageUrls) ?? firstImageUrl(xianyu.imageUrl) ?? firstImageUrl(attributes.imageUrls) ?? firstImageUrl(attributes.imageUrl);
+}
+
+function visibleProduct(product: ProductRecord): boolean {
+  return !product.deletedAt && !product.archivedAt && product.status !== 'archived';
+}
+
+function productAliases(product: ProductRecord): string[] {
+  const xianyu = product.attributes.xianyu;
+  const refs = xianyu && typeof xianyu === 'object' && !Array.isArray(xianyu) ? (xianyu as { externalProductRefs?: unknown }).externalProductRefs : undefined;
+  return Array.isArray(refs) ? refs.map(String) : [];
 }
 
 function externalProductRefs(item: XianyuProductItem): string[] {
@@ -441,7 +452,7 @@ export class MemoryStore implements Store {
       if (product.deletedAt) return false;
       if (query.accountId && product.accountId !== query.accountId) return false;
       if (query.status && product.status !== query.status) return false;
-      if (!query.status && !query.includeArchived && product.status === 'archived') return false;
+      if (query.status !== 'archived' && (query.status || !query.includeArchived) && !visibleProduct(product)) return false;
       const description = readAutoReplyProductDescription(product.attributes, product.description) ?? '';
       if (normalizedKeyword && ![product.title, product.externalProductRef ?? '', description].some((value) => value.toLowerCase().includes(normalizedKeyword) || (normalizedCatalogKeyword && normalizeProductCatalogSearchText(value).includes(normalizedCatalogKeyword)))) return false;
       return true;
@@ -475,7 +486,7 @@ export class MemoryStore implements Store {
     const scopedAccountIds = new Set((await this.listScopes(adminId)).map((scope) => scope.accountId));
     if (!scopedAccountIds.has(query.accountId)) return undefined;
     const product = [...this.products.values()].find((candidate) => {
-      if (candidate.accountId !== query.accountId) return false;
+      if (candidate.accountId !== query.accountId || !visibleProduct(candidate)) return false;
       if (query.productId && candidate.id !== query.productId) return false;
       if (query.externalProductRef && candidate.externalProductRef !== query.externalProductRef) return false;
       if (query.title && candidate.title !== query.title) return false;
@@ -486,15 +497,11 @@ export class MemoryStore implements Store {
   async findProductAutoReplyEnabled(adminId: string, accountId: string, itemRef: string): Promise<ProductAutoReplyGate> {
     const ref = itemRef.trim();
     if (!ref || !(await this.hasAccountScope(adminId, accountId))) return { enabled: true };
-    const product = [...this.products.values()].find((candidate) => {
-      if (candidate.accountId !== accountId) return false;
-      if (candidate.id === ref || candidate.externalProductRef === ref) return true;
-      const xianyu = candidate.attributes.xianyu;
-      const refs = xianyu && typeof xianyu === 'object' && !Array.isArray(xianyu) ? (xianyu as { externalProductRefs?: unknown }).externalProductRefs : undefined;
-      return Array.isArray(refs) && refs.some((value) => String(value) === ref);
-    });
-    if (!product || product.autoReplyEnabled === false) return { enabled: product ? false : true };
-    return product.autoReplyEnabledAt ? { enabled: true, enabledAt: product.autoReplyEnabledAt } : { enabled: true };
+    const matches = [...this.products.values()].filter((candidate) => candidate.accountId === accountId
+      && (candidate.id === ref || candidate.externalProductRef === ref || productAliases(candidate).includes(ref)));
+    if (matches.some(product => !visibleProduct(product) || product.autoReplyEnabled === false)) return { enabled: false };
+    const enabledAt = matches.map(product => product.autoReplyEnabledAt).filter(Boolean).sort().at(-1);
+    return enabledAt ? { enabled: true, enabledAt } : { enabled: true };
   }
   async listAutoReplyProducts(adminId: string, query: AutoReplyProductListQuery): Promise<AutoReplyProductListResult> {
     const scopedAccountIds = new Set((await this.listScopes(adminId)).map((scope) => scope.accountId));
@@ -502,7 +509,7 @@ export class MemoryStore implements Store {
     const explicitKeywords = normalizeProductSearchTerms(query.keywords);
     const limit = Math.min(50, Math.max(1, query.limit ?? 10));
     const candidates = [...this.products.values()].filter((product) => scopedAccountIds.has(product.accountId)
-      && product.accountId === query.accountId
+      && product.accountId === query.accountId && visibleProduct(product)
       && (!query.productId || product.id === query.productId));
     const fieldsFor = (product: ProductRecord): string[] => [
       product.title,
@@ -656,6 +663,14 @@ export class MemoryStore implements Store {
     product.assets = assets;
     return this.productDetail(product);
   }
+  async dashboardMetrics(adminId: string, period: DashboardPeriod) {
+    const allowed = await this.hasAccountScope(adminId, period.accountId);
+    const scoped = (item: { accountId: string }) => allowed && item.accountId === period.accountId;
+    return memoryDashboardMetrics(period, [...this.orders.values()].filter(scoped),
+      [...this.products.values()].filter(p => scoped(p) && visibleProduct(p)).map(p => this.productDetail(p)),
+      this.automationExecutions, [...this.conversations.values()].filter(c => scoped(c) && !c.deletedAt && c.unreadCount > 0).length);
+  }
+
   async listOrders(adminId: string, query: OrderListQuery): Promise<OrderListResult> {
     const scopedAccountIds = new Set((await this.listScopes(adminId)).map((scope) => scope.accountId));
     const normalizedKeyword = query.keyword?.trim().toLowerCase();
@@ -952,9 +967,24 @@ export class MemoryStore implements Store {
   async upsertExternalProduct(input: { adminId: string; accountId: string; item: XianyuProductItem; syncedAt: string }): Promise<ProductUpsertResult> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const knownRefs = externalProductRefs(input.item);
-    const existing = [...this.products.values()].find((product) => product.accountId === input.accountId && product.externalProductRef && knownRefs.includes(product.externalProductRef));
+    const candidates = [...this.products.values()].filter(product => product.accountId === input.accountId);
+    const existing = candidates.find(product => product.externalProductRef === input.item.externalProductRef)
+      ?? candidates.find(product => product.externalProductRef && knownRefs.includes(product.externalProductRef))
+      ?? candidates.find(product => productAliases(product).some(ref => knownRefs.includes(ref)));
     // Stage 4 (D-08): a soft-deleted product is never resurrected by sync.
-    if (existing?.deletedAt) return { action: 'skipped_deleted', product: this.productDetail(existing) };
+    if (existing?.deletedAt) {
+      // Identity can change while a product is in the recycle bin. Remember
+      // new platform aliases without applying remote text, prices or status.
+      const previous = productAliases(existing);
+      const refs = [...new Set([...previous, existing.externalProductRef, ...knownRefs].filter((ref): ref is string => !!ref))];
+      if (refs.length !== previous.length) {
+        const data = existing.attributes.xianyu;
+        existing.attributes = { ...existing.attributes, xianyu: {
+          ...(data && typeof data === 'object' && !Array.isArray(data) ? data : {}), externalProductRefs: refs,
+        } };
+      }
+      return { action: 'skipped_deleted', product: this.productDetail(existing) };
+    }
     if (existing?.source === 'local' && existing.status === 'draft') return { action: 'skipped_local_draft', product: this.productDetail(existing) };
     const now = new Date().toISOString();
     const existingAttributes = existing?.attributes && typeof existing.attributes === 'object' ? existing.attributes : {};
@@ -991,7 +1021,7 @@ export class MemoryStore implements Store {
       existing.lastSyncedAt = input.syncedAt;
       existing.xianyuUpdatedAt = input.item.xianyuUpdatedAt ?? existing.xianyuUpdatedAt;
       existing.xianyuListRank = input.item.xianyuListRank ?? existing.xianyuListRank;
-      existing.status = 'published';
+      existing.status = visibleProduct(existing) ? 'published' : 'archived';
       existing.configVersion += 1;
       existing.updatedAt = now;
       return { action: 'updated', product: this.productDetail(existing) };
@@ -1062,6 +1092,7 @@ export class MemoryStore implements Store {
     if (!(await this.hasAccountScope(adminId, product.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     product.deletedAt = undefined;
     product.deletedReason = undefined;
+    if (product.autoReplyEnabled !== false) product.autoReplyEnabledAt = new Date().toISOString();
     product.configVersion += 1;
     product.updatedAt = new Date().toISOString();
     return this.productDetail(product);
@@ -1718,7 +1749,7 @@ export class MemoryStore implements Store {
     const limit = Math.min(100, Math.max(1, query.limit ?? 50));
     const cursor = query.cursor ? decodeConversationCursor(query.cursor) : undefined;
     const filtered = [...this.conversations.values()]
-      .filter((item) => !item.deletedAt && scoped.has(item.accountId) && (!query.accountId || item.accountId === query.accountId))
+      .filter((item) => !item.deletedAt && (!query.unreadOnly || item.unreadCount > 0) && scoped.has(item.accountId) && (!query.accountId || item.accountId === query.accountId))
       .sort((left, right) => conversationSortKey(right).localeCompare(conversationSortKey(left)) || right.id.localeCompare(left.id));
     const candidates = filtered.filter((item) => !cursor || isAfterConversationCursor(conversationSortKey(item), item.id, cursor));
     const page = candidates.slice(0, limit);

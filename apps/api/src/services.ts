@@ -482,6 +482,7 @@ export class ProductService {
         patch.status = current.archivedFromStatus ?? patch.status;
         patch.archivedAt = null;
         patch.archivedFromStatus = null;
+        if ((patch.autoReplyEnabled ?? current.autoReplyEnabled) !== false) patch.autoReplyEnabledAt = new Date().toISOString();
       } else {
         throw new ServiceError(422, 'INVALID_PRODUCT_STATUS_TRANSITION', 'product status can only change through archive and restore');
       }
@@ -615,7 +616,7 @@ export class ProductSyncService {
     }
     for (const syncedItem of syncedItems) {
       const upserted = await this.store.upsertExternalProduct({ adminId: input.adminId, accountId: input.accountId, item: syncedItem, syncedAt });
-      products.push(upserted.product);
+      if (!upserted.product.deletedAt && !upserted.product.archivedAt && upserted.product.status !== 'archived') products.push(upserted.product);
       if (upserted.action === 'created') createdCount += 1;
       else if (upserted.action === 'updated') updatedCount += 1;
       else if (upserted.action === 'skipped_deleted') skippedDeletedCount += 1;

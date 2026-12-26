@@ -108,7 +108,9 @@ describe('OrderDetailDrawer', () => {
     expect(html).toContain('交付记录（1）');
     expect(html).toContain('已发货');
     expect(html).toContain('测试卡券');
-    expect(html).toContain('核销于 2026-09-20 10:00');
+    const instant = new Date('2026-09-20T10:00:00Z');
+    const two = (n: number) => String(n).padStart(2, '0');
+    expect(html).toContain(`核销于 ${instant.getFullYear()}-${two(instant.getMonth() + 1)}-${two(instant.getDate())} ${two(instant.getHours())}:${two(instant.getMinutes())}`);
     expect(html).toContain('第 1 次尝试');
   });
 

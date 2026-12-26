@@ -27,10 +27,13 @@ export class ProductAutomationService {
     private readonly audit: (input: { actorId: string; action: string; targetRef?: string; requestId: string; traceId: string; payload: unknown; accountId?: string }) => Promise<string>,
   ) {}
 
-  async get(adminId: string, productId: string): Promise<ProductAutomationConfigRecord & { product: Pick<ProductRecord, 'id' | 'accountId' | 'title'> }> {
+  async get(adminId: string, productId: string, options?: { forExecution: boolean }): Promise<ProductAutomationConfigRecord & { product: Pick<ProductRecord, 'id' | 'accountId' | 'title'> }> {
     if (!UUID_PATTERN.test(productId)) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
     const product = await this.store.getProduct(adminId, productId);
     if (!product) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+    if (options?.forExecution && (product.status === 'archived' || product.archivedAt || product.deletedAt)) {
+      throw new ServiceError(409, 'PRODUCT_ARCHIVED', '商品已归档，请先恢复后再执行自动化');
+    }
     const current = await this.store.getProductAutomation(adminId, productId);
     if (current) {
       const sanitized = await this.sanitizeCouponReferences(adminId, product.accountId, normalizeStoredConfig(current.config));

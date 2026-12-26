@@ -57,9 +57,9 @@ async function seed(store) {
 }
 
 async function cleanup(store) {
-  const pool = store.pool;
-  await pool.query('begin');
+  const pool = await store.pool.connect();
   try {
+    await pool.query('begin');
     for (const scopedAccountId of [accountId, otherAccountId].filter(Boolean)) {
       await pool.query('delete from messages.events where account_id=$1', [scopedAccountId]);
       await pool.query('delete from messages.messages where account_id=$1', [scopedAccountId]);
@@ -73,6 +73,7 @@ async function cleanup(store) {
       await pool.query('delete from products.products where account_id=$1', [scopedAccountId]);
       await pool.query('delete from observability.audit_events where account_id=$1', [scopedAccountId]);
       await pool.query('delete from auth.account_credentials where account_id=$1', [scopedAccountId]);
+      await pool.query('delete from settings.auto_reply_repair_policies where account_id=$1', [scopedAccountId]);
       await pool.query('delete from auth.account_scopes where account_id=$1', [scopedAccountId]);
       await pool.query('delete from accounts.accounts where id=$1', [scopedAccountId]);
     }
@@ -85,7 +86,7 @@ async function cleanup(store) {
   } catch (error) {
     await pool.query('rollback');
     throw error;
-  }
+  } finally { pool.release(); }
 }
 
 try {
@@ -111,8 +112,12 @@ try {
   assert.equal(snapshot.response.status, 200);
   assert.equal(snapshot.body.data.totalSales, 179);
   assert.equal(snapshot.body.data.todayOrderAmount, 179);
-  assert.equal(snapshot.body.data.autoProcessRate, 50);
-  assert.equal(snapshot.body.data.pendingManualCount, 2);
+  assert.equal(snapshot.body.data.autoProcessRate, 0);
+  assert.equal(snapshot.body.data.autoDeliveryAttempts, 0);
+  assert.equal(snapshot.body.data.autoDeliverySuccesses, 0);
+  assert.equal(snapshot.body.data.pendingManualCount, 3, 'one pending order, unread conversation and unverified IM connection');
+  assert.equal(snapshot.body.data.health[0]?.value, '已断开');
+  assert.ok(snapshot.body.data.riskTodos.some((todo) => todo.id.startsWith('account-')));
   assert.equal('availableCouponCount' in snapshot.body.data, false);
   assert.equal(snapshot.body.data.productRank[0].title, 'Dashboard PostgreSQL 商品');
   assert.ok(snapshot.body.data.recentActivity.some((item) => item.text.includes('PENDING')));
@@ -139,7 +144,8 @@ try {
   console.log(JSON.stringify({ status: 'PASS', storage: 'postgres', persistedAfterRestart: true, todayOrderAmount: reread.body.data.todayOrderAmount, riskTodoCount: reread.body.data.riskTodos.length }, null, 2));
 } finally {
   if (runtime?.store?.pool) {
-    try { await cleanup(runtime.store); } catch (error) { console.error(`dashboard cleanup failed: ${error instanceof Error ? error.message : String(error)}`); }
+    try { await cleanup(runtime.store); } finally { await runtime.close(); }
+    runtime = undefined;
   }
   if (runtime) await runtime.close();
 }

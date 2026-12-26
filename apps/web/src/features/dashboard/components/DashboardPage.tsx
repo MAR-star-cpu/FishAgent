@@ -41,7 +41,6 @@ export function DashboardPage({ api, onNavigate }: { api?: DashboardApi; apiMode
   return <div className="dashboard-experience">
     <div className="dashboard-desktop-content"><DashboardDesktopContent state={viewState} query={controller.query} onOpenTodo={openTodo} onRefresh={refresh} onTrendQueryChange={controller.setQuery}/></div>
     <div className="dashboard-mobile-content">
-      <div className="dashboard-mobile-status"><span>9:41</span><span>5G 100%</span></div>
       <header className="dashboard-mobile-head"><div><strong>今日总览</strong></div><div className="dashboard-mobile-head-actions"><button type="button" className="dashboard-mobile-account-chip" onClick={() => onNavigate('accounts')}>{accountLabel}</button></div></header>
       <main className="dashboard-mobile-main"><DashboardMobileContent state={viewState} accountLabel={accountLabel} onOpenTodo={openTodo} onRefresh={refresh}/></main>
     </div>
