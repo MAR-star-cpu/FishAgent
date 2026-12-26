@@ -63,6 +63,7 @@ import { CouponAssetService } from './coupon-assets.js';
 import { ProductPublishService } from './product-publish.js';
 import { ProductKnowledgeBaseService } from './product-knowledge-base.js';
 import { ListingDraftService } from './auto-listing.js';
+import { ImageProviderSettingsService } from './image-provider-settings.js';
 import { classifyXianyuFailure } from './xianyu-account-health.js';
 import { PiSkillManager, PiSkillError } from './pi-skills.js';
 import { PaymentEventWorker } from './payment-event-worker.js';
@@ -103,6 +104,8 @@ export interface AppRuntime {
   credentials: CredentialService;
   apiKeyCredentials: ApiKeyCredentialService;
   openaiSettings: OpenAISettingsService;
+  /** Stage 6 M2: one OpenAI-compatible image provider config per account. */
+  imageProviderSettings: ImageProviderSettingsService;
   modelProviderRuntime: ModelProviderRuntimePool;
   dashboard: DashboardService;
   messages: MessageService;
@@ -304,6 +307,11 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
     return auditId;
   }, fetch, config.modelWireApi, config.credentialLegacyFallbackEnabled);
+  const imageProviderSettings = new ImageProviderSettingsService(store, apiKeyCredentials, config.credentialEncryptionKey, async (input) => {
+    const auditId = createId();
+    await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
+    return auditId;
+  }, fetch, config.credentialLegacyFallbackEnabled);
   const modelProviderRuntime = new ModelProviderRuntimePool({
     withAccountGuard: (accountId, work) => store.withAccountWriteGuard(accountId, work),
     accountAvailable: (adminId, accountId) => store.hasAccountScope(adminId, accountId),
@@ -569,7 +577,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   };
   const productPublisher = new ProductPublishService(xianyu, products, resolveAccountModelClient, productAudit);
   const productKnowledgeBase = new ProductKnowledgeBaseService(store, products, resolveAccountModelClient, productAudit);
-  const autoListing = new ListingDraftService(store, products, productPublisher, resolveAccountModelClient, productAudit, objectStorage);
+  const autoListing = new ListingDraftService(store, products, productPublisher, resolveAccountModelClient, productAudit, objectStorage, Date.now, (adminId, accountId) => imageProviderSettings.resolve({ adminId, accountId }));
   const xianyuItemDetail = new XianyuItemDetailService(store, xianyu, objectStorage, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
@@ -718,7 +726,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   );
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, accounts, accountProxy, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, autoListing, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm, rateLimiter,
+    config, store, auth, invites, accounts, accountProxy, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, autoListing, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, imageProviderSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm, rateLimiter,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -1231,6 +1239,38 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
         models,
       }).body,
     };
+  }
+  // Stage 6 M2: image provider settings (one OpenAI-compatible image
+  // config per account; secret stays in the credential store, never in the
+  // response). Test only lists the provider's models — it generates no
+  // image and costs nothing.
+  if (ctx.path === '/api/v1/settings/image-provider' && ctx.method === 'GET') {
+    const accountId = String(ctx.query.accountId ?? '').trim();
+    if (!accountId) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required');
+    const config = await runtime.imageProviderSettings.get({ adminId: authContext.admin.id, accountId });
+    return { statusCode: 200, body: success(ctx, { accountId, config: config ?? null }).body };
+  }
+  if (ctx.path === '/api/v1/settings/image-provider/test' && ctx.method === 'POST') {
+    const accountId = String(ctx.body.accountId ?? '').trim();
+    if (!accountId) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required');
+    const result = await runtime.imageProviderSettings.test({ ...readImageProviderConfigInput(ctx.body), adminId: authContext.admin.id, accountId, requestId: ctx.requestId, traceId: ctx.traceId });
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  if (ctx.path === '/api/v1/settings/image-provider' && (ctx.method === 'POST' || ctx.method === 'PATCH')) {
+    const key = requireIdempotencyKey(ctx);
+    const result = await idempotent(store, {
+      scope: `${authContext.admin.id}:settings:image-provider:${String(ctx.body.accountId ?? '').trim()}`,
+      key,
+      fingerprint: fingerprint(ctx.method, ctx.path, ctx.body),
+      traceId: ctx.traceId,
+      handler: async () => {
+        const accountId = String(ctx.body.accountId ?? '').trim();
+        if (!accountId) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required');
+        const saved = await runtime.imageProviderSettings.save({ ...readImageProviderConfigInput(ctx.body), adminId: authContext.admin.id, accountId, requestId: ctx.requestId, traceId: ctx.traceId });
+        return success(ctx, saved, ctx.body.configId ? 200 : 201);
+      },
+    });
+    return { statusCode: result.statusCode, body: result.body };
   }
   const openAiConfigMatch = ctx.path.match(/^\/api\/v1\/settings\/openai(?:\/([^/]+))?$/);
   if (openAiConfigMatch && (ctx.method === 'POST' || ctx.method === 'PATCH')) {
@@ -2028,11 +2068,11 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       return success(ctx, optimized);
     });
   }
-  // Stage 5 M1: auto-listing drafts (AUTO_LISTING_DESIGN §6.1). M1 never
-  // auto-publishes; publish() only runs from the draft page after a human
-  // confirms. regenerate-image is M2 and is deliberately not routed here.
+  // Stage 5 M1: auto-listing drafts (AUTO_LISTING_DESIGN §6.1). M1/M2 never
+  // auto-publish; publish() only runs from the draft page after a human
+  // confirms. Stage 6 M2 wires regenerate-image here.
   const autoListingMatch = ctx.path.match(/^\/api\/v1\/products\/auto-listing\/([^/]+)$/);
-  const autoListingActionMatch = ctx.path.match(/^\/api\/v1\/products\/auto-listing\/([^/]+)\/(reference-search|regenerate-copy|publish|archive)$/);
+  const autoListingActionMatch = ctx.path.match(/^\/api\/v1\/products\/auto-listing\/([^/]+)\/(reference-search|regenerate-copy|regenerate-image|publish|archive)$/);
   const autoListingImageMatch = ctx.path.match(/^\/api\/v1\/products\/auto-listing\/([^/]+)\/images\/([^/]+)$/);
   if (ctx.path === '/api/v1/products/auto-listing/generate' && ctx.method === 'POST') {
     const accountId = optionalString(ctx.body.accountId);
@@ -2110,6 +2150,14 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       if (action === 'regenerate-copy') {
         const updated = await runtime.autoListing.regenerateCopy({ adminId: authContext.admin.id, draftId, requestId: ctx.requestId, traceId: ctx.traceId });
         return success(ctx, toListingDraftView({ draft: updated, images: [] }));
+      }
+      if (action === 'regenerate-image') {
+        // Stage 6 M2: one AI image is replaced in place (or one is appended
+        // when no imageId is given); other images and the copy are untouched.
+        // A failed generation leaves the old image in place and returns the
+        // provider error — the draft stays editable.
+        const view = await runtime.autoListing.regenerateImage({ adminId: authContext.admin.id, draftId, imageId: optionalString(ctx.body.imageId), requestId: ctx.requestId, traceId: ctx.traceId });
+        return success(ctx, toListingDraftView(view));
       }
       if (action === 'archive') {
         const updated = await runtime.autoListing.archiveDraft({ adminId: authContext.admin.id, draftId, requestId: ctx.requestId, traceId: ctx.traceId });
@@ -2823,6 +2871,24 @@ function readAutoReplyAgentPatch(body: Record<string, unknown>): import('./domai
   for (const field of stringFields) if (typeof body[field] === 'string') patch[field] = body[field] as never;
   for (const field of numberFields) if (typeof body[field] === 'number') patch[field] = body[field] as never;
   return patch;
+}
+
+function readImageProviderConfigInput(body: Record<string, unknown>): import('./image-provider-settings.js').ImageProviderConfigInput {
+  return {
+    adminId: '',
+    accountId: '',
+    configId: typeof body.configId === 'string' && body.configId.trim() ? body.configId.trim() : undefined,
+    provider: String(body.provider ?? ''),
+    alias: typeof body.alias === 'string' && body.alias.trim() ? body.alias.trim() : undefined,
+    label: typeof body.label === 'string' ? body.label : undefined,
+    baseUrl: String(body.baseUrl ?? ''),
+    model: String(body.model ?? ''),
+    timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : Number(body.timeoutMs ?? NaN),
+    apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+    expectedVersion: typeof body.expectedVersion === 'number' ? body.expectedVersion : Number(body.expectedVersion ?? NaN),
+    requestId: '',
+    traceId: '',
+  };
 }
 
 function readOpenAiConfigInput(body: Record<string, unknown>): import('./openai-settings.js').OpenAIConfigBody {

@@ -46,6 +46,8 @@ export interface ListingDraftVM {
   errorCode?: string;
   errorMessage?: string;
   generationVersion: number;
+  /** Stage 6 M2: AI image generation attempts used (initial + retries). Cap is 6 per draft. */
+  imageGenerationCount: number;
   createdAt: string;
   updatedAt: string;
   images: ListingDraftImageVM[];

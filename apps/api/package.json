@@ -48,6 +48,7 @@
     "test:xianyu-image-upload": "npm run build && node scripts/xianyu-image-upload-smoke.mjs && node --import tsx --test scripts/xianyu-im-credential.test.ts",
     "test:product-publish": "node --import tsx --test scripts/product-publish.test.ts",
     "test:auto-listing-m1": "node --import tsx --test scripts/stage5-auto-listing-m1.test.ts",
+    "test:auto-listing-m2": "node --import tsx --test scripts/stage6-auto-listing-m2.test.ts",
     "test:auto-reply": "npm run build && node scripts/auto-reply-smoke.mjs",
     "test:auto-reply:e2e": "node --import tsx --test scripts/auto-reply-e2e.test.ts",
     "test:auto-reply:settings": "node --import tsx --test scripts/auto-reply-agent-settings.test.ts",

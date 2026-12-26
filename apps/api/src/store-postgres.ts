@@ -1477,6 +1477,7 @@ export class PostgresStore implements Store {
       errorCode: row.error_code ? String(row.error_code) : undefined,
       errorMessage: row.error_message ? String(row.error_message) : undefined,
       generationVersion: Number(row.generation_version ?? 1),
+      imageGenerationCount: Number(row.image_generation_count ?? 0),
       createdAt: new Date(String(row.created_at)).toISOString(),
       updatedAt: new Date(String(row.updated_at)).toISOString(),
     };
@@ -1547,7 +1548,7 @@ export class PostgresStore implements Store {
     return (result.rowCount ?? 0) > 0;
   }
 
-  async updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null } }): Promise<ListingDraftRecord | undefined> {
+  async updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null; imageGenerationCount?: number } }): Promise<ListingDraftRecord | undefined> {
     const scope = await this.listingDraftScopeCheck(input.adminId, input.draftId);
     if (!scope) return undefined;
     const patch = input.patch;
@@ -1571,6 +1572,7 @@ export class PostgresStore implements Store {
     if (patch.errorCode !== undefined) add('error_code', patch.errorCode);
     if (patch.errorMessage !== undefined) add('error_message', patch.errorMessage);
     if (patch.generationVersion !== undefined) add('generation_version', patch.generationVersion);
+    if (patch.imageGenerationCount !== undefined) add('image_generation_count', Math.max(0, Math.trunc(patch.imageGenerationCount)));
     if (patch.claimedAt !== undefined) add('claimed_at', patch.claimedAt);
     if (fields.length === 0) return this.getListingDraft(input.adminId, input.draftId);
     fields.push('updated_at=now()');
@@ -1605,7 +1607,7 @@ export class PostgresStore implements Store {
     return rows.rows.map((row) => this.toListingDraftImage(row as Row));
   }
 
-  async updateListingDraftImage(input: { adminId: string; draftId: string; imageId: string; patch: { isCover?: boolean; sortOrder?: number } }): Promise<ListingDraftImageRecord | undefined> {
+  async updateListingDraftImage(input: { adminId: string; draftId: string; imageId: string; patch: { isCover?: boolean; sortOrder?: number; storageKey?: string; checksum?: string; generationPrompt?: string; mimeType?: string } }): Promise<ListingDraftImageRecord | undefined> {
     const scope = await this.listingDraftScopeCheck(input.adminId, input.draftId);
     if (!scope) return undefined;
     const fields: string[] = [];
@@ -1613,6 +1615,10 @@ export class PostgresStore implements Store {
     const add = (column: string, value: unknown) => { values.push(value); fields.push(`${column}=$${values.length}`); };
     if (input.patch.isCover !== undefined) add('is_cover', input.patch.isCover);
     if (input.patch.sortOrder !== undefined) add('sort_order', input.patch.sortOrder);
+    if (input.patch.storageKey !== undefined) add('storage_key', input.patch.storageKey);
+    if (input.patch.checksum !== undefined) add('checksum', input.patch.checksum);
+    if (input.patch.generationPrompt !== undefined) add('generation_prompt', input.patch.generationPrompt);
+    if (input.patch.mimeType !== undefined) add('mime_type', input.patch.mimeType);
     if (fields.length === 0) {
       const current = await this.pool.query('select * from products.listing_draft_images where id=$1 and draft_id=$2', [input.imageId, input.draftId]);
       return current.rows[0] ? this.toListingDraftImage(current.rows[0] as Row) : undefined;
@@ -2817,14 +2823,18 @@ export class PostgresStore implements Store {
     if (!ciphertext) return undefined;
     return { ref, secretCiphertext: ciphertext };
   }
-  async createCredentialRef(input: { adminId: string; accountId: string; provider: string; alias: string; label?: string; secretCiphertext: string; fingerprint: string; metadata?: Record<string, string> }): Promise<CredentialRefRecord> {
+  async createCredentialRef(input: { adminId: string; accountId: string; provider: string; alias: string; label?: string; secretCiphertext: string; fingerprint: string; metadata?: Record<string, string>; purpose?: 'model_client' | 'image_model_client' }): Promise<CredentialRefRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const client = await this.pool.connect();
     try {
       await client.query('begin');
       const id = createId();
+      // Stage 6 M2: purpose is a parameter now (migration 087 widened the
+      // CHECK); text configs keep 'model_client', the image provider uses
+      // 'image_model_client'. The one-per-account/per-role duplicate rule
+      // lives in the memory store and in ImageProviderSettingsService.
       const ref = await client.query(`insert into accounts.credential_refs (id,account_id,kind,purpose,label,status,version,provider,alias,last_rotated_at)
-        values ($1,$2,'api_key','model_client',$3,'active',1,$4,$5,now()) returning *`, [id, input.accountId, input.label?.trim() || null, input.provider.trim(), input.alias.trim()]);
+        values ($1,$2,'api_key',$3,$4,'active',1,$5,$6,now()) returning *`, [id, input.accountId, input.purpose ?? 'model_client', input.label?.trim() || null, input.provider.trim(), input.alias.trim()]);
       await client.query(`insert into accounts.credential_values (credential_ref_id,ciphertext,key_version,checksum,metadata_json)
         values ($1,$2,1,$3,$4::jsonb)`, [id, Buffer.from(input.secretCiphertext, 'utf8'), input.fingerprint, JSON.stringify(input.metadata ?? {})]);
       await client.query('commit');
