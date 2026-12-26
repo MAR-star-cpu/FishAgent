@@ -218,10 +218,18 @@ export class XianyuImClient {
     if (this.connected) return;
     if (this.connectPromise) return this.connectPromise;
     this.connectPromise = this.connectInternal();
+    let failed = false;
     try {
       await this.connectPromise;
+    } catch (error) {
+      failed = true;
+      throw error;
     } finally {
       this.connectPromise = undefined;
+      // connectInternal cannot schedule while this single-flight promise is
+      // still present. Schedule once the owner is released, otherwise a first
+      // 503 leaves the listener permanently failed.
+      if (failed && !this.disposed && this.reconnectEnabled) this.scheduleReconnect();
     }
   }
 
@@ -493,6 +501,12 @@ export class XianyuImClient {
 
   private scheduleReconnect(): void {
     if (this.disposed || !this.reconnectEnabled || this.reconnectTimer || this.connectPromise) return;
+    // Stop autonomous retries after a bounded episode. Verification, revoked
+    // and missing-credential failures are surfaced to the account worker.
+    if (this.reconnectAttempt >= 6) {
+      this.setStatus('failed');
+      return;
+    }
     const delayMs = Math.min(30_000, 500 * 2 ** Math.min(this.reconnectAttempt, 6));
     this.reconnectAttempt += 1;
     this.reconnectTimer = setTimeout(() => {

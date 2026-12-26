@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Redis } from 'ioredis';
 
 /**
@@ -32,13 +33,27 @@ export const LOGIN_RATE_LIMIT_PATHS = [
 ] as const;
 
 export function classifyRateLimitTier(method: string, path: string): RateLimitTier {
-  // Session checks and verification streams are read-only polls, not
-  // credential-guessing attempts: they must not consume the login budget.
-  if ((method === 'GET' || method === 'HEAD')
-    && (path === '/api/v1/auth/session' || path.startsWith('/api/v1/verification-sessions'))) return 'read';
-  if (LOGIN_RATE_LIMIT_PATHS.some((prefix) => path === prefix || path.startsWith(prefix))) return 'login';
   if (method === 'GET' || method === 'HEAD') return 'read';
-  return 'write';
+  // Existing, authenticated sessions need many controller operations during a
+  // single login. Submitting credentials, verification answers or retries is
+  // still restricted even when the account is identified in the route.
+  if (/^\/api\/v1\/verification-sessions\/[^/]+\/(presentation|claim|release|auto|request-human)$/.test(path)
+    || /^\/api\/v1\/(accounts\/password-login|auth\/qr-sessions)\/[^/]+\/cancel$/.test(path)
+    || path === '/api/v1/auth/logout' || path.startsWith('/api/v1/auth/invites/')) return 'write';
+  if (/^\/api\/v1\/accounts\/[^/]+\/(password-login\/retry|login-sessions(?:\/[^/]+\/(renew|complete))?)$/i.test(path)) return 'login';
+  return LOGIN_RATE_LIMIT_PATHS.some((prefix) => path.startsWith(prefix)) ? 'login' : 'write';
+}
+
+/** Use only the identity the matched handler actually authenticates. */
+export function loginRateLimitSubject(path: string, body: Record<string, unknown>): string | undefined {
+  const owner = /^\/api\/v1\/accounts\/([^/]+)\/(?:password-login\/retry|login-sessions)(?:\/|$)/i.exec(path);
+  if (owner) {
+    try { return decodeURIComponent(owner[1]); } catch { return undefined; }
+  }
+  const id = path === '/api/v1/accounts/password-login' ? body.account
+    : path === '/api/v1/verification-sessions/retry' ? body.accountId ?? body.loginSessionId
+    : /^\/api\/v1\/auth\/(password-login|register|bootstrap)$/.test(path) ? body.email : undefined;
+  return typeof id === 'string' && id.trim() ? id : undefined;
 }
 
 export interface RateLimitResult {
@@ -169,6 +184,9 @@ export class RateLimiter {
 
 /** Builds the identity key for a request: login tier uses IP + account id, other tiers use the session cookie hash (or IP when anonymous). */
 export function rateLimitKey(tier: RateLimitTier, input: { ip?: string; sessionHash?: string; accountId?: string }): string {
-  if (tier === 'login') return `ip:${input.ip ?? 'unknown'}:acct:${(input.accountId ?? 'unknown').slice(0, 64)}`;
+  if (tier === 'login') {
+    const subject = createHash('sha256').update(input.accountId?.trim().toLowerCase() || 'unknown').digest('hex').slice(0, 32);
+    return `ip:${input.ip ?? 'unknown'}:acct:${subject}`;
+  }
   return `session:${input.sessionHash ?? `ip:${input.ip ?? 'unknown'}`}`;
 }

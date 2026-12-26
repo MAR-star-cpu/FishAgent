@@ -15,6 +15,7 @@ export class ApiError extends Error {
     message: string,
     public readonly status: number,
     public readonly payload?: unknown,
+    public readonly retryAfterSeconds?: number,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -73,12 +74,13 @@ export function createHttpClient(options: HttpClientOptions = {}) {
       : await response.text();
 
     if (!response.ok) {
-      const message = response.status === 429
-        ? `操作太频繁，${retryAfterSeconds(response, payload)} 秒后重试`
+      const retryAfter = response.status === 429 ? retryAfterSeconds(response, payload) : undefined;
+      const message = retryAfter !== undefined
+        ? `操作太频繁，${retryAfter} 秒后重试`
         : typeof payload === 'object' && payload && 'message' in payload
           ? String((payload as { message?: unknown }).message ?? '请求失败')
           : `请求失败（${response.status}）`;
-      const error = new ApiError(message, response.status, payload);
+      const error = new ApiError(message, response.status, payload, retryAfter);
       if (response.status === 401 && !path.startsWith('/api/v1/auth/') && isRecord(payload) && isRecord(payload.error) && payload.error.code === 'UNAUTHENTICATED' && requestGeneration !== undefined) {
         options.sessionBoundary?.expire(requestGeneration);
       }

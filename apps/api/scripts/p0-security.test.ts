@@ -5,7 +5,7 @@ import { loadConfig, validateProductionConfig } from '../src/config.js';
 import { DEFAULT_CREDENTIAL_ENCRYPTION_KEY, decryptCredentialValue, decryptCredentialValueWithLegacyFallback, encryptCredentialValue, isLegacyCredentialCiphertext, reencryptCredentialValue } from '../src/credential-crypto.js';
 import { ApiKeyCredentialService } from '../src/credential-store.js';
 import { MemoryStore } from '../src/store-memory.js';
-import { classifyRateLimitTier, RateLimiter } from '../src/rate-limit.js';
+import { classifyRateLimitTier, loginRateLimitSubject, rateLimitKey, RateLimiter } from '../src/rate-limit.js';
 import { isMtopRateLimited, MtopRateLimitCircuit, MTOP_RATE_LIMIT_BACKOFF_MS } from '../src/mtop-rate-limit.js';
 import { hasImOwnerSecret, XianyuImOwnerClient } from '../src/xianyu-im-owner-rpc.js';
 import { XianyuMtopClient } from '../src/xianyu-mtop.js';
@@ -76,6 +76,31 @@ test('owner RPC: the public default key is never a valid owner secret', () => {
   assert.equal(hasImOwnerSecret('short'), false);
   assert.equal(hasImOwnerSecret('a'.repeat(32)), true);
   assert.throws(() => new XianyuImOwnerClient('http://127.0.0.1:8080', DEFAULT_CREDENTIAL_ENCRYPTION_KEY), /XIANYU_IM_OWNER_SECRET_REQUIRED/);
+});
+
+test('status polls, cancellations and authenticated controller operations preserve the login budget', async () => {
+  const limiter = new RateLimiter();
+  for (const path of ['accounts/password-login/pending', 'accounts/password-login/session', 'accounts/a/password-login/saved',
+    'auth/qr-sessions/qr', 'auth/invites', 'accounts/a/login-sessions/qr', 'verification-sessions/v']) {
+    for (const method of ['GET', 'HEAD']) assert.equal(classifyRateLimitTier(method, '/api/v1/' + path), 'read');
+  }
+  for (let i = 0; i < 40; i++) {
+    assert.equal((await limiter.check(classifyRateLimitTier('GET', '/api/v1/accounts/password-login/session'), 'same')).allowed, true);
+  }
+  for (const path of ['accounts/password-login/session/cancel', 'auth/qr-sessions/qr/cancel', 'auth/logout',
+    ...['claim', 'release', 'auto', 'presentation', 'request-human'].map(action => 'verification-sessions/v/' + action)]) {
+    assert.equal(classifyRateLimitTier('POST', '/api/v1/' + path), 'write');
+  }
+  for (const path of ['accounts/password-login', 'accounts/password-login/session/verification', 'verification-sessions/retry',
+    'accounts/a/password-login/retry', 'accounts/a/login-sessions', 'accounts/a/login-sessions/qr/renew', 'auth/qr-sessions', 'auth/cookie-login']) {
+    assert.equal(classifyRateLimitTier('POST', '/api/v1/' + path), 'login');
+  }
+  const subject = loginRateLimitSubject('/api/v1/auth/password-login', { email: 'Buyer@Example.org', accountId: 'irrelevant' });
+  const key = rateLimitKey('login', { accountId: subject });
+  assert.equal(key, rateLimitKey('login', { accountId: ' buyer@example.org ' }));
+  assert.doesNotMatch(key, /buyer|example/i);
+  assert.equal(loginRateLimitSubject('/api/v1/accounts/owner/password-login/retry', { accountId: 'other' }), 'owner');
+  assert.equal(loginRateLimitSubject('/api/v1/accounts/password-login', { account: 'actual', accountId: 'other' }), 'actual');
 });
 
 test('rate limiter: tiers are classified and enforced with Retry-After', async () => {

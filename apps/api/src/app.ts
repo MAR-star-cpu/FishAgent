@@ -28,7 +28,7 @@ import { metadataWithCookieSnapshot } from './xianyu-cookie-jar.js';
 import { XianyuImService } from './xianyu-im-service.js';
 import { XianyuVerificationRecoveryBridge } from './xianyu-verification-recovery-bridge.js';
 import { IM_OWNER_RPC_PATH, XianyuImOwnerClient, XianyuImOwnerServer } from './xianyu-im-owner-rpc.js';
-import { RateLimiter, RedisRateLimitStore, classifyRateLimitTier, rateLimitKey } from './rate-limit.js';
+import { RateLimiter, RedisRateLimitStore, classifyRateLimitTier, loginRateLimitSubject, rateLimitKey } from './rate-limit.js';
 import { MessageRealtimeHub, MessageService } from './messages.js';
 import { MessageRetentionService } from './message-retention.js';
 import { RedisConversationEventBridge } from './messages-realtime.js';
@@ -969,7 +969,7 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
     if (ctx.path.startsWith('/api/')) {
       const tier = classifyRateLimitTier(method, ctx.path);
       const sessionId = ctx.cookies.session_id;
-      const accountId = [ctx.body.accountId, ctx.body.account, ctx.body.email, ctx.query.accountId].find((value): value is string => typeof value === 'string' && Boolean(value.trim()));
+      const accountId = tier === 'login' ? loginRateLimitSubject(ctx.path, ctx.body) : undefined;
       const decision = await runtime.rateLimiter.check(tier, rateLimitKey(tier, {
         ip: clientIp(request),
         sessionHash: sessionId ? createHash('sha256').update(sessionId).digest('hex').slice(0, 16) : undefined,
