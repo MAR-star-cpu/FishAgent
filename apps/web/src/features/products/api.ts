@@ -1,10 +1,11 @@
-import type { ProductAssetVM, ProductCouponVM, ProductDraftInput, ProductDraftPatch, ProductFilters, ProductSkuVM, ProductStatus, ProductSyncResultVM, ProductVM, ProductsPageVM, XianyuItemDetailVM, XianyuItemImageVM, XianyuItemSellerVM } from './types';
+import type { ProductAssetVM, ProductCouponVM, ProductDraftInput, ProductDraftPatch, ProductFilters, ProductSkuInput, ProductSkuPatch, ProductSkuVM, ProductStatus, ProductSyncResultVM, ProductVM, ProductsPageVM, XianyuItemDetailVM, XianyuItemImageVM, XianyuItemSellerVM } from './types';
 import type { ProductPostageMode, ProductPublishSpecOverride, ProductPublishSpecPreview, PublishAttachment } from './product-publish';
 
 export interface ProductsApiTransport {
   get<T>(path: string): Promise<T>;
   post?<T>(path: string, body?: unknown, init?: RequestInit): Promise<T>;
   patch?<T>(path: string, body?: unknown, init?: RequestInit): Promise<T>;
+  delete?<T>(path: string, init?: RequestInit): Promise<T>;
 }
 
 export interface ProductsApi {
@@ -14,6 +15,21 @@ export interface ProductsApi {
   syncXianyuDetail(productId: string): Promise<XianyuItemDetailVM>;
   createDraft(input: ProductDraftInput, options?: { idempotencyKey?: string }): Promise<ProductVM>;
   updateDraft(productId: string, patch: ProductDraftPatch, options: { configVersion: number; idempotencyKey?: string }): Promise<ProductVM>;
+  /** Stage 4 (D-08): archive a product (PATCH status='archived'). */
+  archiveProduct(productId: string, options: { configVersion: number; idempotencyKey?: string }): Promise<ProductVM>;
+  /** Stage 4 (D-08): restore an archived product to the status it had before archiving. */
+  restoreArchivedProduct(productId: string, options: { configVersion: number; idempotencyKey?: string }): Promise<ProductVM>;
+  /** Stage 4 (D-08): soft-delete a product (local only, nothing is removed from Xianyu). */
+  deleteProduct(productId: string, options?: { reason?: string; idempotencyKey?: string }): Promise<ProductVM>;
+  /** Stage 4 (D-08): recycle bin — soft-deleted products, newest deleted first. */
+  listDeletedProducts(filters?: ProductFilters): Promise<ProductsPageVM>;
+  /** Stage 4 (D-08): restore a soft-deleted product from the recycle bin. */
+  restoreDeletedProduct(productId: string, options?: { idempotencyKey?: string }): Promise<ProductVM>;
+  /** Stage 4 (D-09): SKU management. Publish stays single-SKU. */
+  listSkus(productId: string, options?: { includeArchived?: boolean }): Promise<ProductSkuVM[]>;
+  createSku(productId: string, input: ProductSkuInput, options?: { idempotencyKey?: string }): Promise<ProductSkuVM>;
+  updateSku(productId: string, skuId: string, patch: ProductSkuPatch, options?: { idempotencyKey?: string }): Promise<ProductSkuVM>;
+  archiveSku(productId: string, skuId: string, options?: { idempotencyKey?: string }): Promise<ProductSkuVM>;
   updateKnowledgeBase(productId: string, input: { accountId: string; knowledgeBase: string | null; configVersion: number; idempotencyKey?: string }): Promise<ProductVM>;
   setAutoReplyEnabled(productId: string, input: { accountId: string; autoReplyEnabled: boolean; configVersion: number; idempotencyKey?: string }): Promise<ProductVM>;
   generateKnowledgeBaseFromConversations(productId: string, input: { accountId: string; configVersion: number; idempotencyKey?: string }): Promise<ProductKnowledgeBaseActionVM>;
@@ -101,6 +117,10 @@ interface ProductPayload {
   configVersion?: number;
   priceMinor?: number | null;
   status: ProductStatus;
+  deletedAt?: string;
+  deletedReason?: string;
+  archivedAt?: string;
+  archivedFromStatus?: ProductStatus;
   source?: 'local' | 'xianyu';
   lastSyncedAt?: string;
   xianyuUpdatedAt?: string;
@@ -128,7 +148,9 @@ interface ProductPublishResultPayload {
 }
 
 interface ProductPublishPreviewPayload {
-  category: { catId: string; catName: string; channelCatId: string; tbCatId?: string };
+  /** Stage 4 (D-10): null when the recommendation returned no usable category. */
+  category: { catId: string; catName: string; channelCatId: string; tbCatId?: string } | null;
+  categoryRequired?: boolean;
   specs: ProductPublishSpecPreview[];
   imageUrls: string[];
   replay: { source: string; steps: Array<{ api: string; status: string }> };
@@ -237,6 +259,10 @@ function toProductVM(product: ProductPayload): ProductVM {
     configVersion: product.configVersion ?? 1,
     priceMinor: product.priceMinor ?? undefined,
     status: product.status,
+    deletedAt: product.deletedAt,
+    deletedReason: product.deletedReason,
+    archivedAt: product.archivedAt,
+    archivedFromStatus: product.archivedFromStatus,
     source: product.source,
     lastSyncedAt: product.lastSyncedAt,
     xianyuUpdatedAt: product.xianyuUpdatedAt,
@@ -367,6 +393,7 @@ function queryString(filters: ProductFilters = {}): string {
   if (filters.keyword?.trim()) params.set('keyword', filters.keyword.trim());
   if (filters.accountId) params.set('accountId', filters.accountId);
   if (filters.status && filters.status !== 'all') params.set('status', filters.status);
+  if (filters.includeArchived) params.set('includeArchived', 'true');
   const sortBy = filters.sortBy ?? 'xianyuOrder';
   params.set('sortBy', sortBy);
   params.set('sortOrder', filters.sortOrder ?? (sortBy === 'xianyuOrder' ? 'asc' : 'desc'));
@@ -381,7 +408,7 @@ function idempotencyKey(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-function requireTransportMethod<T extends 'post' | 'patch'>(transport: ProductsApiTransport, method: T): NonNullable<ProductsApiTransport[T]> {
+function requireTransportMethod<T extends 'post' | 'patch' | 'delete'>(transport: ProductsApiTransport, method: T): NonNullable<ProductsApiTransport[T]> {
   const handler = transport[method];
   if (!handler) throw new Error(`PRODUCT_${method.toUpperCase()}_TRANSPORT_UNAVAILABLE`);
   return handler as NonNullable<ProductsApiTransport[T]>;
@@ -445,6 +472,66 @@ export function createProductsApi(transport: ProductsApiTransport): ProductsApi 
         },
       });
       return toProductVM(unwrapEnvelope(payload));
+    },
+    async archiveProduct(productId, options) {
+      const patchRequest = requireTransportMethod(transport, 'patch');
+      const payload = await patchRequest<ProductPayload | ApiEnvelope<ProductPayload>>(`/api/v1/products/${encodeURIComponent(productId)}`, { status: 'archived' }, {
+        headers: {
+          'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('product-archive'),
+          'If-Match-Version': String(options.configVersion),
+        },
+      });
+      return toProductVM(unwrapEnvelope(payload));
+    },
+    async restoreArchivedProduct(productId, options) {
+      // The backend restores to archivedFromStatus when the current status is
+      // 'archived'; the client only has to ask for a non-archived status.
+      // getDetail is not needed here: the server derives the restore target.
+      const patchRequest = requireTransportMethod(transport, 'patch');
+      const payload = await patchRequest<ProductPayload | ApiEnvelope<ProductPayload>>(`/api/v1/products/${encodeURIComponent(productId)}`, { status: 'draft' }, {
+        headers: {
+          'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('product-restore'),
+          'If-Match-Version': String(options.configVersion),
+        },
+      });
+      return toProductVM(unwrapEnvelope(payload));
+    },
+    async deleteProduct(productId, options = {}) {
+      const deleteRequest = requireTransportMethod(transport, 'delete');
+      const suffix = options.reason?.trim() ? `?reason=${encodeURIComponent(options.reason.trim().slice(0, 200))}` : '';
+      const payload = await deleteRequest<ProductPayload | ApiEnvelope<ProductPayload>>(`/api/v1/products/${encodeURIComponent(productId)}${suffix}`, {
+        headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('product-delete') },
+      });
+      return toProductVM(unwrapEnvelope(payload));
+    },
+    async listDeletedProducts(filters = {}) {
+      const payload = await transport.get<ProductsPayload | ApiEnvelope<ProductsPayload>>(`/api/v1/products/deleted${queryString(filters)}`);
+      return toPage(unwrapEnvelope(payload));
+    },
+    async restoreDeletedProduct(productId, options = {}) {
+      const post = requireTransportMethod(transport, 'post');
+      const payload = await post<ProductPayload | ApiEnvelope<ProductPayload>>(`/api/v1/products/${encodeURIComponent(productId)}/restore`, undefined, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('product-restore-deleted') } });
+      return toProductVM(unwrapEnvelope(payload));
+    },
+    async listSkus(productId, options = {}) {
+      const suffix = options.includeArchived ? '?includeArchived=true' : '';
+      const payload = await transport.get<ProductSkuVM[] | ApiEnvelope<ProductSkuVM[]>>(`/api/v1/products/${encodeURIComponent(productId)}/skus${suffix}`);
+      return unwrapEnvelope(payload);
+    },
+    async createSku(productId, input, options = {}) {
+      const post = requireTransportMethod(transport, 'post');
+      const payload = await post<ProductSkuVM | ApiEnvelope<ProductSkuVM>>(`/api/v1/products/${encodeURIComponent(productId)}/skus`, input, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('product-sku-create') } });
+      return unwrapEnvelope(payload);
+    },
+    async updateSku(productId, skuId, patch, options = {}) {
+      const patchRequest = requireTransportMethod(transport, 'patch');
+      const payload = await patchRequest<ProductSkuVM | ApiEnvelope<ProductSkuVM>>(`/api/v1/products/${encodeURIComponent(productId)}/skus/${encodeURIComponent(skuId)}`, patch, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('product-sku-update') } });
+      return unwrapEnvelope(payload);
+    },
+    async archiveSku(productId, skuId, options = {}) {
+      const deleteRequest = requireTransportMethod(transport, 'delete');
+      const payload = await deleteRequest<ProductSkuVM | ApiEnvelope<ProductSkuVM>>(`/api/v1/products/${encodeURIComponent(productId)}/skus/${encodeURIComponent(skuId)}`, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('product-sku-archive') } });
+      return unwrapEnvelope(payload);
     },
     async updateKnowledgeBase(productId, input) {
       const patchRequest = requireTransportMethod(transport, 'patch');
@@ -539,7 +626,7 @@ export function createMockProductsApi(seed: ProductVM[] = [
   return {
     async list(filters = {}) {
       const keyword = filters.keyword?.trim().toLowerCase();
-      const filtered = seed.filter((item) => (!filters.accountId || item.accountId === filters.accountId) && (!filters.status || filters.status === 'all' || item.status === filters.status) && (!keyword || `${item.title} ${item.externalProductRef ?? ''}`.toLowerCase().includes(keyword)));
+      const filtered = seed.filter((item) => (!filters.accountId || item.accountId === filters.accountId) && !item.deletedAt && (!filters.status || filters.status === 'all' || item.status === filters.status) && ((!filters.status || filters.status === 'all') && !filters.includeArchived ? item.status !== 'archived' : true) && (!keyword || `${item.title} ${item.externalProductRef ?? ''}`.toLowerCase().includes(keyword)));
       const sortBy = filters.sortBy ?? 'xianyuOrder';
       const sortOrder = (filters.sortOrder ?? (sortBy === 'xianyuOrder' ? 'asc' : 'desc')) === 'desc' ? -1 : 1;
       filtered.sort((left, right) => {
@@ -606,8 +693,110 @@ export function createMockProductsApi(seed: ProductVM[] = [
         error.status = 409;
         throw error;
       }
+      if (patch.status === 'archived' && product.status === 'archived') {
+        const error = new Error('INVALID_PRODUCT_STATUS_TRANSITION') as Error & { status?: number };
+        error.status = 422;
+        throw error;
+      }
+      if (patch.status && patch.status !== 'archived' && product.status !== 'archived') {
+        const error = new Error('INVALID_PRODUCT_STATUS_TRANSITION') as Error & { status?: number };
+        error.status = 422;
+        throw error;
+      }
+      if (patch.status === 'archived') {
+        product.archivedFromStatus = product.status;
+        product.archivedAt = new Date().toISOString();
+      } else if (patch.status && product.status === 'archived') {
+        product.status = product.archivedFromStatus ?? patch.status;
+        product.archivedAt = undefined;
+        product.archivedFromStatus = undefined;
+        Object.assign(product, patch, { status: product.status, configVersion: product.configVersion + 1, updatedAt: new Date().toISOString() });
+        return product;
+      }
       Object.assign(product, patch, { configVersion: product.configVersion + 1, updatedAt: new Date().toISOString() });
       return product;
+    },
+    async archiveProduct(productId, options) {
+      const product = seed.find((item) => item.id === productId);
+      if (!product) throw new Error('PRODUCT_NOT_FOUND');
+      if (product.configVersion !== options.configVersion) {
+        const error = new Error('PRODUCT_VERSION_CONFLICT') as Error & { status?: number };
+        error.status = 409;
+        throw error;
+      }
+      return this.updateDraft(productId, { status: 'archived' }, options);
+    },
+    async restoreArchivedProduct(productId, options) {
+      const product = seed.find((item) => item.id === productId);
+      if (!product) throw new Error('PRODUCT_NOT_FOUND');
+      if (product.configVersion !== options.configVersion) {
+        const error = new Error('PRODUCT_VERSION_CONFLICT') as Error & { status?: number };
+        error.status = 409;
+        throw error;
+      }
+      return this.updateDraft(productId, { status: 'draft' }, options);
+    },
+    async deleteProduct(productId, options = {}) {
+      const product = seed.find((item) => item.id === productId);
+      if (!product || product.deletedAt) throw Object.assign(new Error('PRODUCT_NOT_FOUND'), { status: 404 });
+      product.deletedAt = new Date().toISOString();
+      product.deletedReason = options.reason?.trim() || 'user_deleted';
+      product.configVersion += 1;
+      product.updatedAt = product.deletedAt;
+      return product;
+    },
+    async listDeletedProducts(filters = {}) {
+      const keyword = filters.keyword?.trim().toLowerCase();
+      const filtered = seed.filter((item) => Boolean(item.deletedAt) && (!filters.accountId || item.accountId === filters.accountId) && (!keyword || `${item.title} ${item.externalProductRef ?? ''}`.toLowerCase().includes(keyword)))
+        .sort((left, right) => (right.deletedAt ?? '').localeCompare(left.deletedAt ?? ''));
+      const page = filters.page ?? 1;
+      const pageSize = filters.pageSize ?? 20;
+      const start = (page - 1) * pageSize;
+      return { items: filtered.slice(start, start + pageSize), total: filtered.length, page, pageSize, totalPages: Math.max(1, Math.ceil(filtered.length / pageSize)) };
+    },
+    async restoreDeletedProduct(productId) {
+      const product = seed.find((item) => item.id === productId);
+      if (!product || !product.deletedAt) throw Object.assign(new Error('PRODUCT_NOT_FOUND'), { status: 404 });
+      product.deletedAt = undefined;
+      product.deletedReason = undefined;
+      product.configVersion += 1;
+      product.updatedAt = new Date().toISOString();
+      return product;
+    },
+    async listSkus(productId, options = {}) {
+      const product = seed.find((item) => item.id === productId);
+      if (!product) throw Object.assign(new Error('PRODUCT_NOT_FOUND'), { status: 404 });
+      return [...(product.skus ?? [])].filter((sku) => options.includeArchived || sku.status !== 'archived').sort((left, right) => left.skuCode.localeCompare(right.skuCode));
+    },
+    async createSku(productId, input) {
+      const product = seed.find((item) => item.id === productId);
+      if (!product || product.deletedAt) throw Object.assign(new Error('PRODUCT_NOT_FOUND'), { status: 404 });
+      if ((product.skus ?? []).some((sku) => sku.skuCode === input.skuCode)) throw Object.assign(new Error('CONFLICT'), { status: 409 });
+      const sku: ProductSkuVM = { id: `sku-${Date.now()}-${Math.random().toString(16).slice(2)}`, productId, skuCode: input.skuCode, externalSkuRef: input.externalSkuRef, priceMinor: input.priceMinor, specName: input.specName, specValue: input.specValue, stockQuantity: input.stockQuantity ?? undefined, couponBatchId: input.couponBatchId ?? undefined, status: 'active' };
+      product.skus = [...(product.skus ?? []), sku];
+      product.skuCount = product.skus.filter((item) => item.status !== 'archived').length;
+      return sku;
+    },
+    async updateSku(productId, skuId, patch) {
+      const product = seed.find((item) => item.id === productId);
+      const sku = product?.skus?.find((item) => item.id === skuId);
+      if (!product || !sku) throw Object.assign(new Error('PRODUCT_NOT_FOUND'), { status: 404 });
+      if (patch.skuCode && patch.skuCode !== sku.skuCode && (product.skus ?? []).some((item) => item.id !== skuId && item.skuCode === patch.skuCode)) throw Object.assign(new Error('CONFLICT'), { status: 409 });
+      Object.assign(sku, {
+        ...(patch.skuCode !== undefined ? { skuCode: patch.skuCode } : {}),
+        ...(patch.externalSkuRef !== undefined ? { externalSkuRef: patch.externalSkuRef ?? undefined } : {}),
+        ...(patch.priceMinor !== undefined ? { priceMinor: patch.priceMinor } : {}),
+        ...(patch.specName !== undefined ? { specName: patch.specName ?? undefined } : {}),
+        ...(patch.specValue !== undefined ? { specValue: patch.specValue ?? undefined } : {}),
+        ...(patch.stockQuantity !== undefined ? { stockQuantity: patch.stockQuantity ?? undefined } : {}),
+        ...(patch.couponBatchId !== undefined ? { couponBatchId: patch.couponBatchId ?? undefined } : {}),
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+      });
+      product.skuCount = (product.skus ?? []).filter((item) => item.status !== 'archived').length;
+      return sku;
+    },
+    async archiveSku(productId, skuId) {
+      return this.updateSku(productId, skuId, { status: 'archived' });
     },
     async updateKnowledgeBase(productId, input) {
       const product = seed.find((item) => item.id === productId);
@@ -704,7 +893,7 @@ export function createMockProductsApi(seed: ProductVM[] = [
     },
     async syncFromXianyu(accountId) {
       const items = seed.filter((item) => item.accountId === accountId);
-      return { syncRunId: `mock-sync-${Date.now()}`, accountId, fetchedCount: items.length, createdCount: 0, updatedCount: items.length, skippedLocalDraftCount: 0, hasMore: false, items };
+      return { syncRunId: `mock-sync-${Date.now()}`, accountId, fetchedCount: items.length, createdCount: 0, updatedCount: items.length, skippedLocalDraftCount: 0, skippedDeletedCount: 0, hasMore: false, items };
     },
   };
 }

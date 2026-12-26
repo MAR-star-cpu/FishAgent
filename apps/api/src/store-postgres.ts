@@ -8,7 +8,7 @@ import { beginPostgresCredentialLogin, writePostgresCredential, type ExplicitCre
 import type { AccountVerificationRisk, CredentialRefreshUpdate, VerificationRecoveryRequest } from './domain.js';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import type { AccountProxyCheckStatus, AccountProxyMode, AccountProxyProtocol, AccountProxyRecord } from './account-proxy-policy.js';
-import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AgentSessionRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, ConversationTradeRole, ConversationTradeRoleSource, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAssetRecord, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductAutoReplyGate, ProductPatch, ProductRecord, ProductSkuRecord, ProductStatus, RecordAccountProxyCheckInput, RunEventRecord, RunRecord, RunStatus, SessionRecord, StepRecord, StepStatus, Store, UpsertAccountProxyInput, WorkspaceConfirmationRecord, WorkspaceMessageRecord, WorkspaceMessageType, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord } from './domain.js';
+import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AgentSessionRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, ConversationTradeRole, ConversationTradeRoleSource, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAssetRecord, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductAutoReplyGate, ProductPatch, ProductRecord, ProductSkuInput, ProductSkuPatch, ProductSkuRecord, ProductStatus, RecordAccountProxyCheckInput, RunEventRecord, RunRecord, RunStatus, SessionRecord, StepRecord, StepStatus, Store, UpsertAccountProxyInput, WorkspaceConfirmationRecord, WorkspaceMessageRecord, WorkspaceMessageType, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord } from './domain.js';
 import { autoReplyStageForStatus } from './domain.js';
 import { projectAutoReplyRun } from './auto-reply-activity-projection.js';
 import { createId, digestJson } from './security.js';
@@ -484,9 +484,10 @@ export class PostgresStore implements Store {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
     const params: unknown[] = [adminId];
-    const conditions = ["EXISTS (SELECT 1 FROM auth.account_scopes scope WHERE scope.account_id=p.account_id AND scope.admin_id=$1 AND scope.status='active' AND (scope.expires_at IS NULL OR scope.expires_at>now()))"];
+    const conditions = ["EXISTS (SELECT 1 FROM auth.account_scopes scope WHERE scope.account_id=p.account_id AND scope.admin_id=$1 AND scope.status='active' AND (scope.expires_at IS NULL OR scope.expires_at>now()))", 'p.deleted_at IS NULL'];
     if (query.accountId) { params.push(query.accountId); conditions.push(`p.account_id=$${params.length}`); }
     if (query.status) { params.push(query.status); conditions.push(`p.status=$${params.length}`); }
+    else if (!query.includeArchived) conditions.push(`p.status <> 'archived'`);
     if (query.keyword) {
       const rawKeyword = query.keyword.trim().toLowerCase();
       const normalizedKeyword = normalizeProductCatalogSearchText(query.keyword);
@@ -602,7 +603,7 @@ export class PostgresStore implements Store {
     return { items: rows.rows.map((row) => this.toAutoReplyProduct(row)), total: Number(count.rows[0]?.total ?? 0), searchMode: 'catalog' };
   }
   async getProduct(adminId: string, productId: string): Promise<ProductRecord | undefined> {
-    const result = await this.pool.query(`select p.*, (select count(*)::int from products.product_skus sku where sku.product_id=p.id and sku.status <> 'archived') as sku_count, (select count(*)::int from products.asset_refs asset where asset.product_id=p.id and asset.status <> 'archived') as asset_count, ${PRODUCT_COUPON_BATCHES_SELECT} from products.products p where p.id=$1 and exists (select 1 from auth.account_scopes scope where scope.account_id=p.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))`, [productId, adminId]);
+    const result = await this.pool.query(`select p.*, (select count(*)::int from products.product_skus sku where sku.product_id=p.id and sku.status <> 'archived') as sku_count, (select count(*)::int from products.asset_refs asset where asset.product_id=p.id and asset.status <> 'archived') as asset_count, ${PRODUCT_COUPON_BATCHES_SELECT} from products.products p where p.id=$1 and p.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=p.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))`, [productId, adminId]);
     if (!result.rows[0]) return undefined;
     const product = this.toProduct(result.rows[0]);
     const [skuRows, assetRows] = await Promise.all([
@@ -1267,11 +1268,100 @@ export class PostgresStore implements Store {
     if (input.patch.priceMinor !== undefined) add('price_minor', input.patch.priceMinor);
     if (input.patch.autoReplyEnabled !== undefined) add('auto_reply_enabled', input.patch.autoReplyEnabled);
     if (input.patch.autoReplyEnabledAt !== undefined) add('auto_reply_enabled_at', input.patch.autoReplyEnabledAt);
+    if (input.patch.status !== undefined) add('status', input.patch.status);
+    if (input.patch.archivedAt !== undefined) add('archived_at', input.patch.archivedAt);
+    if (input.patch.archivedFromStatus !== undefined) add('archived_from_status', input.patch.archivedFromStatus);
     if (fields.length === 0) throw new Error('PRODUCT_PATCH_EMPTY');
     fields.push('config_version=config_version+1', 'updated_at=now()');
     const result = await this.pool.query(`update products.products set ${fields.join(', ')} where id=$1 and config_version=$2 returning *`, values);
     if (!result.rows[0]) throw new Error('PRODUCT_VERSION_CONFLICT');
     return this.getProduct(input.adminId, input.productId);
+  }
+
+  // Stage 4 (D-08): recycle bin. Soft-deleted products never appear in the
+  // normal list/get; they are listed here, newest deleted first, and can be restored.
+  async listDeletedProducts(adminId: string, query: ProductListQuery): Promise<ProductListResult> {
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 20;
+    const params: unknown[] = [adminId];
+    const conditions = ["EXISTS (SELECT 1 FROM auth.account_scopes scope WHERE scope.account_id=p.account_id AND scope.admin_id=$1 AND scope.status='active' AND (scope.expires_at IS NULL OR scope.expires_at>now()))", 'p.deleted_at IS NOT NULL'];
+    if (query.accountId) { params.push(query.accountId); conditions.push(`p.account_id=$${params.length}`); }
+    if (query.keyword) {
+      const rawKeyword = query.keyword.trim().toLowerCase();
+      params.push(`%${rawKeyword}%`);
+      conditions.push(`(lower(p.title) like $${params.length} or lower(coalesce(p.external_product_ref,'')) like $${params.length} or lower(coalesce(p.description,'')) like $${params.length})`);
+    }
+    const where = conditions.join(' AND ');
+    const count = await this.pool.query(`select count(*)::int as count from products.products p where ${where}`, params);
+    const total = Number(count.rows[0]?.count ?? 0);
+    const limitIndex = params.length + 1;
+    const offsetIndex = params.length + 2;
+    const rows = await this.pool.query(`select p.*, (select count(*)::int from products.product_skus sku where sku.product_id=p.id and sku.status <> 'archived') as sku_count, (select count(*)::int from products.asset_refs asset where asset.product_id=p.id and asset.status <> 'archived') as asset_count, ${PRODUCT_COUPON_BATCHES_SELECT} from products.products p where ${where} order by p.deleted_at desc, p.id limit $${limitIndex} offset $${offsetIndex}`, [...params, pageSize, (page - 1) * pageSize]);
+    return { items: rows.rows.map((row) => this.toProduct(row)), page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) };
+  }
+
+  async softDeleteProduct(adminId: string, productId: string, reason: string): Promise<ProductRecord | undefined> {
+    const found = await this.pool.query(`select p.* from products.products p where p.id=$1 and p.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=p.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))`, [productId, adminId]);
+    if (!found.rows[0]) return undefined;
+    const updated = await this.pool.query(`update products.products set deleted_at=now(), deleted_reason=$2, config_version=config_version+1, updated_at=now() where id=$1 returning *`, [productId, reason]);
+    if (!updated.rows[0]) return undefined;
+    return this.toProduct({ ...updated.rows[0], sku_count: 0, asset_count: 0, coupon_batches: null });
+  }
+
+  async restoreDeletedProduct(adminId: string, productId: string): Promise<ProductRecord | undefined> {
+    const updated = await this.pool.query(`update products.products set deleted_at=null, deleted_reason=null, config_version=config_version+1, updated_at=now() where id=$1 and deleted_at is not null and exists (select 1 from auth.account_scopes scope where scope.account_id=products.products.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning *`, [productId, adminId]);
+    if (!updated.rows[0]) return undefined;
+    return this.getProduct(adminId, productId);
+  }
+
+  // Stage 4 (D-09): SKU management. Publish stays single-SKU; these rows are
+  // management-only and are never sent to the publish API.
+  async listProductSkus(adminId: string, productId: string, includeArchived = false): Promise<ProductSkuRecord[]> {
+    const product = await this.getProduct(adminId, productId);
+    if (!product) return [];
+    const rows = await this.pool.query(includeArchived ? 'select * from products.product_skus where product_id=$1 order by sku_code' : `select * from products.product_skus where product_id=$1 and status <> 'archived' order by sku_code`, [productId]);
+    return rows.rows.map((row) => this.toProductSku(row));
+  }
+
+  async createProductSku(adminId: string, productId: string, input: ProductSkuInput): Promise<ProductSkuRecord> {
+    const product = await this.getProduct(adminId, productId);
+    if (!product) throw new Error('PRODUCT_NOT_FOUND');
+    if (product.deletedAt) throw new Error('PRODUCT_NOT_FOUND');
+    const id = createId();
+    try {
+      const result = await this.pool.query(`insert into products.product_skus (id, product_id, sku_code, external_sku_ref, price_minor, spec_name, spec_value, stock_quantity, coupon_batch_id, status) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active') returning *`, [id, productId, input.skuCode, input.externalSkuRef ?? null, input.priceMinor, input.specName ?? null, input.specValue ?? null, input.stockQuantity ?? null, input.couponBatchId ?? null]);
+      return this.toProductSku(result.rows[0]);
+    } catch (error) {
+      if ((error as { code?: string }).code === '23505') throw new Error('PRODUCT_SKU_DUPLICATE');
+      throw error;
+    }
+  }
+
+  async updateProductSku(adminId: string, productId: string, skuId: string, patch: ProductSkuPatch): Promise<ProductSkuRecord | undefined> {
+    const product = await this.getProduct(adminId, productId);
+    if (!product) return undefined;
+    const current = await this.pool.query('select * from products.product_skus where id=$1 and product_id=$2', [skuId, productId]);
+    if (!current.rows[0]) return undefined;
+    const fields: string[] = [];
+    const values: unknown[] = [skuId, productId];
+    const add = (column: string, value: unknown) => { values.push(value); fields.push(`${column}=$${values.length}`); };
+    if (patch.skuCode !== undefined) add('sku_code', patch.skuCode);
+    if (patch.externalSkuRef !== undefined) add('external_sku_ref', patch.externalSkuRef);
+    if (patch.priceMinor !== undefined) add('price_minor', patch.priceMinor);
+    if (patch.specName !== undefined) add('spec_name', patch.specName);
+    if (patch.specValue !== undefined) add('spec_value', patch.specValue);
+    if (patch.stockQuantity !== undefined) add('stock_quantity', patch.stockQuantity);
+    if (patch.couponBatchId !== undefined) add('coupon_batch_id', patch.couponBatchId);
+    if (patch.status !== undefined) add('status', patch.status);
+    if (fields.length === 0) return this.toProductSku(current.rows[0]);
+    try {
+      const result = await this.pool.query(`update products.product_skus set ${fields.join(', ')} where id=$1 and product_id=$2 returning *`, values);
+      if (!result.rows[0]) return undefined;
+      return this.toProductSku(result.rows[0]);
+    } catch (error) {
+      if ((error as { code?: string }).code === '23505') throw new Error('PRODUCT_SKU_DUPLICATE');
+      throw error;
+    }
   }
 
   async upsertExternalProduct(input: { adminId: string; accountId: string; item: XianyuProductItem; syncedAt: string }): Promise<ProductUpsertResult> {
@@ -1283,12 +1373,18 @@ export class PostgresStore implements Store {
     let action: ProductUpsertResult['action'] = 'created';
     try {
       await client.query('begin');
-      const existingResult = await client.query(`select id,source,status,attributes_json,external_product_ref
+      const existingResult = await client.query(`select *
         from products.products
         where account_id=$1 and external_product_ref = any($2::text[])
         order by (external_product_ref=$3) desc, updated_at desc, id
         limit 1 for update`, [input.accountId, knownRefs, input.item.externalProductRef]);
       const existing = existingResult.rows[0] as Row | undefined;
+      // Stage 4 (D-08): a soft-deleted product is never resurrected by sync.
+      if (existing?.deleted_at) {
+        productId = String(existing.id);
+        await client.query('rollback');
+        return { action: 'skipped_deleted', product: this.toProduct({ ...existing, sku_count: 0, asset_count: 0, coupon_batches: null }) };
+      }
       if (existing && String(existing.source ?? 'local') === 'local' && String(existing.status) === 'draft') {
         productId = String(existing.id);
         await client.query('rollback');
@@ -3085,7 +3181,7 @@ export class PostgresStore implements Store {
   }
   private toProduct(row: Row): ProductRecord {
     const attributes = row.attributes_json && typeof row.attributes_json === 'object' && !Array.isArray(row.attributes_json) ? row.attributes_json as Record<string, unknown> : {};
-    return { id: String(row.id), accountId: String(row.account_id), externalProductRef: row.external_product_ref ? String(row.external_product_ref) : undefined, title: String(row.title), description: row.description ? String(row.description) : undefined, categoryCode: row.category_code ? String(row.category_code) : undefined, attributes: { ...attributes }, defaultReplyTemplate: row.default_reply_template ? String(row.default_reply_template) : undefined, knowledgeBase: row.knowledge_base ? String(row.knowledge_base) : undefined, configVersion: Number(row.config_version ?? 1), priceMinor: row.price_minor === null || row.price_minor === undefined ? undefined : Number(row.price_minor), status: row.status as ProductRecord['status'], source: (row.source ?? 'local') as ProductRecord['source'], lastSyncedAt: iso(row.last_synced_at), xianyuUpdatedAt: iso(row.xianyu_updated_at), xianyuListRank: row.xianyu_list_rank === null || row.xianyu_list_rank === undefined ? undefined : Number(row.xianyu_list_rank), sourcePayloadDigest: row.source_payload_digest ? String(row.source_payload_digest) : undefined, autoReplyEnabled: row.auto_reply_enabled !== false, autoReplyEnabledAt: iso(row.auto_reply_enabled_at), createdAt: new Date(String(row.created_at)).toISOString(), updatedAt: new Date(String(row.updated_at)).toISOString(), skuCount: Number(row.sku_count ?? 0), assetCount: Number(row.asset_count ?? 0), couponBatches: this.toProductCouponBatches(row.coupon_batches) };
+    return { id: String(row.id), accountId: String(row.account_id), externalProductRef: row.external_product_ref ? String(row.external_product_ref) : undefined, title: String(row.title), description: row.description ? String(row.description) : undefined, categoryCode: row.category_code ? String(row.category_code) : undefined, attributes: { ...attributes }, defaultReplyTemplate: row.default_reply_template ? String(row.default_reply_template) : undefined, knowledgeBase: row.knowledge_base ? String(row.knowledge_base) : undefined, configVersion: Number(row.config_version ?? 1), priceMinor: row.price_minor === null || row.price_minor === undefined ? undefined : Number(row.price_minor), status: row.status as ProductRecord['status'], deletedAt: iso(row.deleted_at), deletedReason: row.deleted_reason ? String(row.deleted_reason) : undefined, archivedAt: iso(row.archived_at), archivedFromStatus: row.archived_from_status ? row.archived_from_status as ProductRecord['status'] : undefined, source: (row.source ?? 'local') as ProductRecord['source'], lastSyncedAt: iso(row.last_synced_at), xianyuUpdatedAt: iso(row.xianyu_updated_at), xianyuListRank: row.xianyu_list_rank === null || row.xianyu_list_rank === undefined ? undefined : Number(row.xianyu_list_rank), sourcePayloadDigest: row.source_payload_digest ? String(row.source_payload_digest) : undefined, autoReplyEnabled: row.auto_reply_enabled !== false, autoReplyEnabledAt: iso(row.auto_reply_enabled_at), createdAt: new Date(String(row.created_at)).toISOString(), updatedAt: new Date(String(row.updated_at)).toISOString(), skuCount: Number(row.sku_count ?? 0), assetCount: Number(row.asset_count ?? 0), couponBatches: this.toProductCouponBatches(row.coupon_batches) };
   }
   private toAutoReplyProduct(row: Row): AutoReplyProductContext {
     return {
@@ -3217,7 +3313,7 @@ export class PostgresStore implements Store {
       return [{ id: String(row.id), label: row.label === null || row.label === undefined ? undefined : String(row.label) }];
     });
   }
-  private toProductSku(row: Row): ProductSkuRecord { return { id: String(row.id), productId: String(row.product_id), skuCode: String(row.sku_code), externalSkuRef: row.external_sku_ref ? String(row.external_sku_ref) : undefined, priceMinor: Number(row.price_minor), status: row.status as ProductSkuRecord['status'] }; }
+  private toProductSku(row: Row): ProductSkuRecord { return { id: String(row.id), productId: String(row.product_id), skuCode: String(row.sku_code), externalSkuRef: row.external_sku_ref ? String(row.external_sku_ref) : undefined, priceMinor: Number(row.price_minor), specName: row.spec_name ? String(row.spec_name) : undefined, specValue: row.spec_value ? String(row.spec_value) : undefined, stockQuantity: row.stock_quantity === null || row.stock_quantity === undefined ? undefined : Number(row.stock_quantity), couponBatchId: row.coupon_batch_id ? String(row.coupon_batch_id) : undefined, status: row.status as ProductSkuRecord['status'] }; }
   private toProductAsset(row: Row): ProductAssetRecord {
     const metadata = row.metadata_json && typeof row.metadata_json === 'object' && !Array.isArray(row.metadata_json) ? row.metadata_json as Record<string, unknown> : undefined;
     return { id: String(row.id), productId: String(row.product_id), storageKey: String(row.storage_key), mimeType: String(row.mime_type), checksum: row.checksum ? String(row.checksum) : undefined, sourceUrl: row.source_url ? String(row.source_url) : undefined, metadata, status: row.status as ProductAssetRecord['status'] };

@@ -1,6 +1,6 @@
 import { assertCookieIdentity } from './account-identity.js';
 import type { AppConfig } from './config.js';
-import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AdminRecord, AuditEventRecord, CouponBatchListQuery, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CredentialRecord, IdempotencyRecord, LoginSessionRecord, OrderListQuery, OrderListResult, OrderRecord, ProductListQuery, ProductListResult, ProductPatch, ProductRecord, ProductSyncResult, SessionRecord, Store, XianyuProductItem } from './domain.js';
+import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AdminRecord, AuditEventRecord, CouponBatchListQuery, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CredentialRecord, IdempotencyRecord, LoginSessionRecord, OrderListQuery, OrderListResult, OrderRecord, ProductListQuery, ProductListResult, ProductPatch, ProductRecord, ProductSkuInput, ProductSkuPatch, ProductSkuRecord, ProductSyncResult, SessionRecord, Store, XianyuProductItem } from './domain.js';
 import { createId, createInviteCode, createToken, digestJson, hashPassword, isSessionFresh, sha256, verifyPassword } from './security.js';
 import type { XianyuMtopClient } from './xianyu-mtop.js';
 import type { ProductAutomationTriggerBatchResult } from './product-automation-trigger.js';
@@ -452,17 +452,39 @@ export class ProductService {
   async update(input: { adminId: string; productId: string; accountId?: string; expectedConfigVersion: unknown; patch: Record<string, unknown>; requestId: string; traceId: string }): Promise<ProductRecord> {
     if (!isUuid(input.productId)) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
     if (!Number.isSafeInteger(input.expectedConfigVersion) || Number(input.expectedConfigVersion) < 1) throw new ServiceError(422, 'VALIDATION_FAILED', 'expectedConfigVersion must be a positive integer');
+    // Stage 4 fix (B-1): every PATCH first resolves the product through
+    // getProduct, which hides soft-deleted rows — a deleted product is
+    // 404 here, so no field-only PATCH can mutate it and leak into a
+    // later restore. Previously only the accountId / autoReplyEnabled /
+    // status branches went through getProduct.
+    const existing = await this.store.getProduct(input.adminId, input.productId);
+    if (!existing) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
     if (input.accountId !== undefined) {
       if (!isUuid(input.accountId) || !(await this.store.hasAccountScope(input.adminId, input.accountId))) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
-      const scopedProduct = await this.store.getProduct(input.adminId, input.productId);
-      if (!scopedProduct) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
-      if (scopedProduct.accountId !== input.accountId) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
+      if (existing.accountId !== input.accountId) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
     }
     const patch = validateProductWrite(input.patch, true);
     if (patch.autoReplyEnabled !== undefined) {
-      const current = await this.store.getProduct(input.adminId, input.productId);
-      if (!current) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+      const current = existing;
       patch.autoReplyEnabledAt = resolveProductAutoReplyEnabledAt({ enabled: current.autoReplyEnabled !== false, enabledAt: current.autoReplyEnabledAt }, patch.autoReplyEnabled, new Date().toISOString()) ?? null;
+    }
+    if (patch.status !== undefined) {
+      // Stage 4 (D-08): status only moves through archive/restore. Publish sets
+      // status on create; no other transition is writable through PATCH.
+      const current = existing;
+      if (patch.status === 'archived') {
+        if (current.status === 'archived') throw new ServiceError(422, 'INVALID_PRODUCT_STATUS_TRANSITION', 'product is already archived');
+        patch.archivedAt = new Date().toISOString();
+        patch.archivedFromStatus = current.status;
+      } else if (current.status === 'archived') {
+        // Restore returns the product to the status it had before archiving,
+        // not to whatever status the client guessed in the request.
+        patch.status = current.archivedFromStatus ?? patch.status;
+        patch.archivedAt = null;
+        patch.archivedFromStatus = null;
+      } else {
+        throw new ServiceError(422, 'INVALID_PRODUCT_STATUS_TRANSITION', 'product status can only change through archive and restore');
+      }
     }
     if (Object.keys(patch).length === 0) throw new ServiceError(422, 'VALIDATION_FAILED', 'product patch must contain at least one editable field');
     try {
@@ -473,6 +495,95 @@ export class ProductService {
     } catch (error) {
       throw mapProductStoreError(error);
     }
+  }
+
+  // Stage 4 (D-08): soft delete + recycle bin. Deleting only marks the row;
+  // nothing is removed from Xianyu and nothing is hard-deleted locally.
+  async listDeleted(adminId: string, query: ProductListQuery): Promise<ProductListResult> {
+    if (query.accountId && (!isUuid(query.accountId) || !(await this.store.hasAccountScope(adminId, query.accountId)))) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 20;
+    if (!Number.isInteger(page) || page < 1) throw new ServiceError(422, 'VALIDATION_FAILED', 'page must be a positive integer');
+    if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) throw new ServiceError(422, 'VALIDATION_FAILED', 'pageSize must be between 1 and 100');
+    return this.store.listDeletedProducts(adminId, { ...query, page, pageSize });
+  }
+
+  async deleteProduct(input: { adminId: string; productId: string; reason?: unknown; requestId: string; traceId: string }): Promise<ProductRecord> {
+    if (!isUuid(input.productId)) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+    const reason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim().slice(0, 200) : 'user_deleted';
+    const current = await this.store.getProduct(input.adminId, input.productId);
+    if (!current) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+    const deleted = await this.store.softDeleteProduct(input.adminId, input.productId, reason);
+    if (!deleted) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+    await this.audit({ actorId: input.adminId, action: 'product.deleted', targetRef: deleted.id, requestId: input.requestId, traceId: input.traceId, payload: { reason, title: deleted.title, externalProductRef: deleted.externalProductRef }, accountId: deleted.accountId });
+    return deleted;
+  }
+
+  async restoreDeletedProduct(input: { adminId: string; productId: string; requestId: string; traceId: string }): Promise<ProductRecord> {
+    if (!isUuid(input.productId)) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+    const restored = await this.store.restoreDeletedProduct(input.adminId, input.productId);
+    if (!restored) throw new ServiceError(404, 'NOT_FOUND', 'product not found or not deleted');
+    await this.audit({ actorId: input.adminId, action: 'product.restored', targetRef: restored.id, requestId: input.requestId, traceId: input.traceId, payload: { title: restored.title, externalProductRef: restored.externalProductRef }, accountId: restored.accountId });
+    return restored;
+  }
+
+  // Stage 4 (D-09): SKU management only. Publish stays single-SKU
+  // (multiSKU: false in the publish payload is untouched).
+  async listSkus(adminId: string, productId: string, includeArchived = false): Promise<ProductSkuRecord[]> {
+    if (!isUuid(productId)) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+    const product = await this.store.getProduct(adminId, productId);
+    if (!product) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+    return this.store.listProductSkus(adminId, productId, includeArchived);
+  }
+
+  async createSku(input: { adminId: string; productId: string; sku: Record<string, unknown>; requestId: string; traceId: string }): Promise<ProductSkuRecord> {
+    if (!isUuid(input.productId)) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+    const product = await this.store.getProduct(input.adminId, input.productId);
+    if (!product) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+    const normalized = validateProductSkuWrite(input.sku, false) as ProductSkuInput;
+    await this.assertSkuCouponBatch(input.adminId, product, normalized.couponBatchId);
+    try {
+      const sku = await this.store.createProductSku(input.adminId, input.productId, normalized);
+      await this.audit({ actorId: input.adminId, action: 'product.sku.created', targetRef: product.id, requestId: input.requestId, traceId: input.traceId, payload: { skuId: sku.id, skuCode: sku.skuCode, priceMinor: sku.priceMinor }, accountId: product.accountId });
+      return sku;
+    } catch (error) {
+      throw mapProductStoreError(error);
+    }
+  }
+
+  async updateSku(input: { adminId: string; productId: string; skuId: string; patch: Record<string, unknown>; requestId: string; traceId: string }): Promise<ProductSkuRecord> {
+    if (!isUuid(input.productId) || !isUuid(input.skuId)) throw new ServiceError(404, 'NOT_FOUND', 'product sku not found');
+    const product = await this.store.getProduct(input.adminId, input.productId);
+    if (!product) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+    const normalized = validateProductSkuWrite(input.patch, true);
+    if (Object.keys(normalized).length === 0) throw new ServiceError(422, 'VALIDATION_FAILED', 'product sku patch must contain at least one editable field');
+    await this.assertSkuCouponBatch(input.adminId, product, normalized.couponBatchId);
+    try {
+      const sku = await this.store.updateProductSku(input.adminId, input.productId, input.skuId, normalized);
+      if (!sku) throw new ServiceError(404, 'NOT_FOUND', 'product sku not found');
+      await this.audit({ actorId: input.adminId, action: 'product.sku.updated', targetRef: product.id, requestId: input.requestId, traceId: input.traceId, payload: { skuId: sku.id, fields: Object.keys(normalized) }, accountId: product.accountId });
+      return sku;
+    } catch (error) {
+      throw mapProductStoreError(error);
+    }
+  }
+
+  async archiveSku(input: { adminId: string; productId: string; skuId: string; requestId: string; traceId: string }): Promise<ProductSkuRecord> {
+    if (!isUuid(input.productId) || !isUuid(input.skuId)) throw new ServiceError(404, 'NOT_FOUND', 'product sku not found');
+    const product = await this.store.getProduct(input.adminId, input.productId);
+    if (!product) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
+    const sku = await this.store.updateProductSku(input.adminId, input.productId, input.skuId, { status: 'archived' });
+    if (!sku) throw new ServiceError(404, 'NOT_FOUND', 'product sku not found');
+    await this.audit({ actorId: input.adminId, action: 'product.sku.archived', targetRef: product.id, requestId: input.requestId, traceId: input.traceId, payload: { skuId: sku.id, skuCode: sku.skuCode }, accountId: product.accountId });
+    return sku;
+  }
+
+  private async assertSkuCouponBatch(adminId: string, product: ProductRecord, couponBatchId?: string | null): Promise<void> {
+    if (couponBatchId === undefined || couponBatchId === null) return;
+    const batch = await this.store.getCouponBatch(adminId, couponBatchId);
+    if (!batch) throw new ServiceError(422, 'VALIDATION_FAILED', 'coupon batch not found');
+    if (batch.accountId !== product.accountId) throw new ServiceError(422, 'VALIDATION_FAILED', 'coupon batch belongs to a different account');
+    if (batch.status === 'voided') throw new ServiceError(422, 'VALIDATION_FAILED', 'coupon batch is voided');
   }
 }
 
@@ -494,6 +605,7 @@ export class ProductSyncService {
     let createdCount = 0;
     let updatedCount = 0;
     let skippedLocalDraftCount = 0;
+    let skippedDeletedCount = 0;
     const products: ProductRecord[] = [];
     const syncedAt = new Date().toISOString();
     const syncedItems: XianyuProductItem[] = [];
@@ -506,10 +618,11 @@ export class ProductSyncService {
       products.push(upserted.product);
       if (upserted.action === 'created') createdCount += 1;
       else if (upserted.action === 'updated') updatedCount += 1;
+      else if (upserted.action === 'skipped_deleted') skippedDeletedCount += 1;
       else skippedLocalDraftCount += 1;
     }
-    await this.audit({ actorId: input.adminId, action: 'product.sync.completed', targetRef: syncRunId, requestId: input.requestId, traceId: input.traceId, accountId: input.accountId, payload: { pagesFetched: fetched.pages.length, fetchedCount: fetched.items.length, createdCount, updatedCount, skippedLocalDraftCount, hasMore: fetched.hasMore } });
-    return { syncRunId, accountId: input.accountId, pageNumber: 1, pageSize, pagesFetched: fetched.pages.length, fetchedCount: fetched.items.length, createdCount, updatedCount, skippedLocalDraftCount, items: products, hasMore: fetched.hasMore, nextPageNumber: fetched.hasMore ? fetched.pages.length + 1 : undefined };
+    await this.audit({ actorId: input.adminId, action: 'product.sync.completed', targetRef: syncRunId, requestId: input.requestId, traceId: input.traceId, accountId: input.accountId, payload: { pagesFetched: fetched.pages.length, fetchedCount: fetched.items.length, createdCount, updatedCount, skippedLocalDraftCount, skippedDeletedCount, hasMore: fetched.hasMore } });
+    return { syncRunId, accountId: input.accountId, pageNumber: 1, pageSize, pagesFetched: fetched.pages.length, fetchedCount: fetched.items.length, createdCount, updatedCount, skippedLocalDraftCount, skippedDeletedCount, items: products, hasMore: fetched.hasMore, nextPageNumber: fetched.hasMore ? fetched.pages.length + 1 : undefined };
   }
 
   private async enrichRemoteUpdatedAt(adminId: string, accountId: string, item: XianyuProductItem): Promise<XianyuProductItem> {
@@ -576,6 +689,10 @@ function validateProductWrite(input: Record<string, unknown>, patch: boolean): P
     if (typeof input.autoReplyEnabled !== 'boolean') throw new ServiceError(422, 'VALIDATION_FAILED', 'autoReplyEnabled must be a boolean');
     result.autoReplyEnabled = input.autoReplyEnabled;
   }
+  if (Object.prototype.hasOwnProperty.call(input, 'status') && input.status !== undefined) {
+    if (typeof input.status !== 'string' || !['draft', 'ready', 'publishing', 'published', 'failed', 'archived'].includes(input.status)) throw new ServiceError(422, 'VALIDATION_FAILED', 'status must be a valid product status');
+    result.status = input.status as ProductPatch['status'];
+  }
   return result;
 }
 
@@ -584,9 +701,52 @@ function mapProductStoreError(error: unknown): ServiceError {
   if (code === 'ACCOUNT_SCOPE_FORBIDDEN') return new ServiceError(403, 'FORBIDDEN', 'account scope required');
   if (code === 'PRODUCT_VERSION_CONFLICT') return new ServiceError(409, 'PRODUCT_VERSION_CONFLICT', 'product config version conflict');
   if (code === 'PRODUCT_DUPLICATE' || (error as { code?: string })?.code === '23505') return new ServiceError(409, 'CONFLICT', 'product already exists');
+  if (code === 'PRODUCT_SKU_DUPLICATE') return new ServiceError(409, 'PRODUCT_SKU_DUPLICATE', 'a sku with the same code already exists for this product');
+  if (code === 'PRODUCT_NOT_FOUND') return new ServiceError(404, 'NOT_FOUND', 'product not found');
   if (code === 'PRODUCT_PATCH_EMPTY') return new ServiceError(422, 'VALIDATION_FAILED', 'product patch must contain at least one editable field');
   if (error instanceof ServiceError) return error;
   throw error;
+}
+
+// Stage 4 (D-09): SKU field validation. Create requires skuCode + priceMinor;
+// patch accepts any subset. couponBatchId must be a UUID when present.
+function validateProductSkuWrite(input: Record<string, unknown>, patch: boolean): ProductSkuInput | ProductSkuPatch {
+  const result: Record<string, unknown> = {};
+  const readString = (key: string, maxLength: number): string | null | undefined => {
+    if (!Object.prototype.hasOwnProperty.call(input, key) || input[key] === undefined) return undefined;
+    if (input[key] === null) return null;
+    if (typeof input[key] !== 'string') throw new ServiceError(422, 'VALIDATION_FAILED', `${key} must be a string or null`);
+    const trimmed = (input[key] as string).trim();
+    if (trimmed.length > maxLength) throw new ServiceError(422, 'VALIDATION_FAILED', `${key} must be at most ${maxLength} characters`);
+    return trimmed || null;
+  };
+  if (!patch || Object.prototype.hasOwnProperty.call(input, 'skuCode')) {
+    if (typeof input.skuCode !== 'string' || input.skuCode.trim().length < 1 || input.skuCode.trim().length > 64) throw new ServiceError(422, 'VALIDATION_FAILED', 'skuCode must be between 1 and 64 characters');
+    result.skuCode = input.skuCode.trim();
+  }
+  const externalSkuRef = readString('externalSkuRef', 128);
+  if (externalSkuRef !== undefined) result.externalSkuRef = externalSkuRef;
+  if (!patch || Object.prototype.hasOwnProperty.call(input, 'priceMinor')) {
+    if (input.priceMinor === undefined || !Number.isSafeInteger(input.priceMinor) || Number(input.priceMinor) < 0) throw new ServiceError(422, 'VALIDATION_FAILED', 'priceMinor must be a non-negative integer');
+    result.priceMinor = Number(input.priceMinor);
+  }
+  for (const key of ['specName', 'specValue'] as const) {
+    const value = readString(key, 100);
+    if (value !== undefined) result[key] = value;
+  }
+  if (Object.prototype.hasOwnProperty.call(input, 'stockQuantity') && input.stockQuantity !== undefined) {
+    if (input.stockQuantity !== null && (!Number.isSafeInteger(input.stockQuantity) || Number(input.stockQuantity) < 0)) throw new ServiceError(422, 'VALIDATION_FAILED', 'stockQuantity must be a non-negative integer or null');
+    result.stockQuantity = input.stockQuantity === null ? null : Number(input.stockQuantity);
+  }
+  if (Object.prototype.hasOwnProperty.call(input, 'couponBatchId') && input.couponBatchId !== undefined) {
+    if (input.couponBatchId !== null && (typeof input.couponBatchId !== 'string' || !isUuid(input.couponBatchId))) throw new ServiceError(422, 'VALIDATION_FAILED', 'couponBatchId must be a uuid or null');
+    result.couponBatchId = input.couponBatchId === null ? null : (input.couponBatchId as string);
+  }
+  if (Object.prototype.hasOwnProperty.call(input, 'status') && input.status !== undefined) {
+    if (input.status !== 'active' && input.status !== 'archived') throw new ServiceError(422, 'VALIDATION_FAILED', 'status must be active or archived');
+    result.status = input.status;
+  }
+  return result as unknown as ProductSkuInput | ProductSkuPatch;
 }
 
 export class CredentialService {

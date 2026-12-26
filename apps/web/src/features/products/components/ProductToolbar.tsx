@@ -14,7 +14,7 @@ const statuses: Array<{ value: ProductStatus | 'all'; label: string }> = [
   { value: 'archived', label: '已归档' },
 ];
 
-export function ProductToolbar({ currentAccount, contextLoading, contextError, contextMissing, filters, phase, syncing, selectedCount = 0, onKeywordChange, onStatusChange, onRefresh, onSync, onCreate, onChooseAccount, onBatchConfigure }: {
+export function ProductToolbar({ currentAccount, contextLoading, contextError, contextMissing, filters, phase, syncing, selectedCount = 0, onKeywordChange, onStatusChange, onRefresh, onSync, onCreate, onChooseAccount, onBatchConfigure, onOpenRecycleBin, recycleBin = false }: {
   currentAccount?: AccountVM;
   contextLoading: boolean;
   contextError: string | null;
@@ -30,6 +30,9 @@ export function ProductToolbar({ currentAccount, contextLoading, contextError, c
   onCreate: () => void;
   onChooseAccount: () => void;
   onBatchConfigure?: () => void;
+  /** Stage 4 (D-08): open the recycle bin (soft-deleted products). */
+  onOpenRecycleBin?: () => void;
+  recycleBin?: boolean;
 }) {
   const actionDisabled = contextLoading || contextMissing;
   return <div className="products-toolbar">
@@ -40,6 +43,7 @@ export function ProductToolbar({ currentAccount, contextLoading, contextError, c
       <SearchField className="products-search" aria-label="搜索商品" value={filters.keyword ?? ''} onChange={(event) => onKeywordChange(event.target.value)} onClear={() => onKeywordChange('')} clearable placeholder="搜索商品名称或外部编号" />
       <SelectField aria-label="商品状态" className="products-status-select" value={filters.status ?? 'all'} onChange={(event) => onStatusChange(event.target.value as ProductStatus | 'all')} options={statuses} />
       {onBatchConfigure && <Button variant="ghost" className="products-batch-button" type="button" data-testid="batch-automation" onClick={onBatchConfigure} disabled={actionDisabled || selectedCount === 0}>批量配置自动化{selectedCount > 0 ? ` ${selectedCount}件` : ''}</Button>}
+      {onOpenRecycleBin && <Button variant="ghost" type="button" data-testid={recycleBin ? 'exit-recycle-bin' : 'open-recycle-bin'} onClick={onOpenRecycleBin} disabled={actionDisabled}>{recycleBin ? '返回商品目录' : '回收站'}</Button>}
       <Button variant="ghost" type="button" data-testid="refresh-products" onClick={onRefresh} disabled={phase === 'loading' || actionDisabled}>刷新</Button>
       <Button variant="ghost" type="button" data-testid="sync-products" onClick={onSync} disabled={syncing || actionDisabled}>{syncing ? '同步中…' : '同步闲鱼'}</Button>
       <Button variant="primary" type="button" data-testid="publish-product" onClick={onCreate} disabled={actionDisabled}>发布商品</Button>

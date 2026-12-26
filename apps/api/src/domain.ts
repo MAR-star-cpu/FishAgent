@@ -103,6 +103,13 @@ export interface ProductSkuRecord {
   skuCode: string;
   externalSkuRef?: string;
   priceMinor: number;
+  /** Stage 4 (D-09): human-facing spec name/value, e.g. 规格名“颜色”/值“黑色”. */
+  specName?: string;
+  specValue?: string;
+  /** Stage 4 (D-09): local stock count. Null means “not tracked”. Never sent to publish. */
+  stockQuantity?: number;
+  /** Stage 4 (D-09): coupon batch bound to this SKU for auto-delivery lookup. */
+  couponBatchId?: string;
   status: ProductSkuStatus;
 }
 
@@ -157,6 +164,12 @@ export interface ProductRecord {
   configVersion: number;
   priceMinor?: number;
   status: ProductStatus;
+  /** Stage 4 (D-08): soft-delete marker. Deleted products are hidden from list/get/sync and restorable. */
+  deletedAt?: string;
+  deletedReason?: string;
+  /** Stage 4 (D-08): archive marker + the status the product had before archiving (restore target). */
+  archivedAt?: string;
+  archivedFromStatus?: ProductStatus;
   source: ProductSource;
   lastSyncedAt?: string;
   xianyuUpdatedAt?: string;
@@ -211,6 +224,8 @@ export interface ProductSyncResult {
   createdCount: number;
   updatedCount: number;
   skippedLocalDraftCount: number;
+  /** Stage 4 (D-08): Xianyu items whose local product is soft-deleted are never resurrected by sync. */
+  skippedDeletedCount: number;
   items: ProductRecord[];
   hasMore: boolean;
   nextPageNumber?: number;
@@ -222,7 +237,7 @@ export interface ProductAutoReplyGate {
 }
 
 export interface ProductUpsertResult {
-  action: 'created' | 'updated' | 'skipped_local_draft';
+  action: 'created' | 'updated' | 'skipped_local_draft' | 'skipped_deleted';
   product: ProductRecord;
 }
 
@@ -230,6 +245,9 @@ export interface ProductListQuery {
   keyword?: string;
   accountId?: string;
   status?: ProductStatus;
+  /** Stage 4 (D-08): archived products are hidden from the default list; pass
+   * status='archived' or includeArchived=true to see them. */
+  includeArchived?: boolean;
   sortBy?: 'createdAt' | 'updatedAt' | 'xianyuOrder' | 'title' | 'priceMinor';
   sortOrder?: 'asc' | 'desc';
   page?: number;
@@ -615,6 +633,34 @@ export interface ProductPatch {
   autoReplyEnabled?: boolean;
   /** Null clears the product enable time. The API sets this; clients cannot choose it. */
   autoReplyEnabledAt?: string | null;
+  /** Stage 4 (D-08): only 'archived' (from any non-archived status) or a restore
+   * back to a non-archived status (only when currently 'archived') is allowed.
+   * The service enforces the transition; the store only persists it. */
+  status?: ProductStatus;
+  /** Stage 4 (D-08): archive bookkeeping. Set by the service, never by clients. */
+  archivedAt?: string | null;
+  archivedFromStatus?: ProductStatus | null;
+}
+
+export interface ProductSkuInput {
+  skuCode: string;
+  externalSkuRef?: string;
+  priceMinor: number;
+  specName?: string;
+  specValue?: string;
+  stockQuantity?: number | null;
+  couponBatchId?: string | null;
+}
+
+export interface ProductSkuPatch {
+  skuCode?: string;
+  externalSkuRef?: string | null;
+  priceMinor?: number;
+  specName?: string | null;
+  specValue?: string | null;
+  stockQuantity?: number | null;
+  couponBatchId?: string | null;
+  status?: ProductSkuStatus;
 }
 
 export type InviteStatus = 'active' | 'disabled' | 'used' | 'expired' | 'deleted';
@@ -1669,6 +1715,16 @@ export interface Store {
     status?: ProductStatus;
   }): Promise<ProductRecord>;
   updateProduct(input: { adminId: string; productId: string; expectedConfigVersion: number; patch: ProductPatch }): Promise<ProductRecord | undefined>;
+  /** Stage 4 (D-08): recycle bin — soft-deleted products, newest deleted first. */
+  listDeletedProducts(adminId: string, query: ProductListQuery): Promise<ProductListResult>;
+  /** Stage 4 (D-08): soft-delete (sets deleted_at/deleted_reason, never hard-deletes). Returns undefined when missing, out of scope or already deleted. */
+  softDeleteProduct(adminId: string, productId: string, reason: string): Promise<ProductRecord | undefined>;
+  /** Stage 4 (D-08): restore a soft-deleted product. Returns undefined when missing, out of scope or not deleted. */
+  restoreDeletedProduct(adminId: string, productId: string): Promise<ProductRecord | undefined>;
+  /** Stage 4 (D-09): SKU management. listProductSkus returns active SKUs unless includeArchived is set. */
+  listProductSkus(adminId: string, productId: string, includeArchived?: boolean): Promise<ProductSkuRecord[]>;
+  createProductSku(adminId: string, productId: string, input: ProductSkuInput): Promise<ProductSkuRecord>;
+  updateProductSku(adminId: string, productId: string, skuId: string, patch: ProductSkuPatch): Promise<ProductSkuRecord | undefined>;
   upsertExternalProduct(input: { adminId: string; accountId: string; item: XianyuProductItem; syncedAt: string }): Promise<ProductUpsertResult>;
   resetXianyuListRanks(adminId: string, accountId: string): Promise<void>;
   listCouponBatches(adminId: string, query: CouponBatchListQuery): Promise<CouponBatchListResult>;

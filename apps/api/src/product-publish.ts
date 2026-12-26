@@ -5,7 +5,16 @@ import { XianyuMtopClient, type MtopResult } from './xianyu-mtop.js';
 
 export const PRODUCT_PUBLISH_API = 'mtop.idle.pc.idleitem.publish';
 export const PRODUCT_PROPERTY_RECOMMEND_API = 'mtop.taobao.idle.kgraph.property.recommend';
-const DEFAULT_PUBLISH_CATEGORY = { catId: '50023914', catName: '电子资料', channelCatId: '202036301' } as const;
+
+/**
+ * Stage 4 (D-10): the category fallback to `50023914 电子资料` is removed.
+ * When the recommendation returns no usable category, preview() reports
+ * `category: null` + `categoryRequired: true` and publish() refuses with
+ * `CATEGORY_REQUIRED` instead of silently publishing under the wrong
+ * category. A wrong category is a review/penalty risk; failing closed and
+ * forcing a human to pick the category is the intended behaviour.
+ */
+export interface ProductPublishCategory { catId: string; catName: string; channelCatId: string; tbCatId?: string }
 
 export type ProductPostageMode = 'free' | 'distance' | 'fixed' | 'none';
 
@@ -80,7 +89,10 @@ export interface ProductPublishPreviewInput {
 }
 
 export interface ProductPublishPreviewResult {
-  category: { catId: string; catName: string; channelCatId: string; tbCatId?: string };
+  /** Null when the recommendation returned no usable category (D-10). */
+  category: ProductPublishCategory | null;
+  /** True exactly when category is null: the frontend must force a manual pick. */
+  categoryRequired: boolean;
   specs: ProductPublishSpecPreview[];
   imageUrls: string[];
   replay: ProductPublishResult['replay'];
@@ -119,8 +131,12 @@ export class ProductPublishService {
   async preview(input: ProductPublishPreviewInput): Promise<ProductPublishPreviewResult> {
     validatePreviewInput(input);
     const prepared = await this.prepareRecommendation(input);
+    if (!prepared.category) {
+      console.log(JSON.stringify({ level: 'warn', event: 'product.publish.category_required', adminId: input.adminId, accountId: input.accountId, requestId: input.requestId, traceId: input.traceId }));
+    }
     return {
       category: prepared.category,
+      categoryRequired: !prepared.category,
       specs: readSpecPreviews(prepared.recommendation, prepared.category),
       imageUrls: prepared.uploaded.map((image) => image.url),
       replay: { source: 'reference-project', steps: prepared.steps },
@@ -130,7 +146,16 @@ export class ProductPublishService {
   async publish(input: ProductPublishInput): Promise<ProductPublishResult> {
     validatePublishInput(input);
     const prepared = await this.prepareRecommendation(input);
-    const { uploaded, steps, category } = prepared;
+    // D-10: a manual category pick arrives as a '-10000' spec override with
+    // catId/catName; an empty channelCatId falls back to catId (see
+    // categoryFromSpecOverride). Anything less is not a category — refuse
+    // instead of falling back to a default.
+    const category = prepared.category ?? categoryFromSpecOverride(input.specOverrides);
+    if (!category) {
+      console.log(JSON.stringify({ level: 'warn', event: 'product.publish.category_required', adminId: input.adminId, accountId: input.accountId, requestId: input.requestId, traceId: input.traceId }));
+      throw new ServiceError(422, 'CATEGORY_REQUIRED', '闲鱼未能识别商品分类，请先手动选择分类后再发布');
+    }
+    const { uploaded, steps } = prepared;
     const normalizedCategoryPayload = applySpecOverrides(prepared.recommendation, input.specOverrides, category);
 
     const publishResponse = await this.xianyu.callApi(input.adminId, input.accountId, PRODUCT_PUBLISH_API, '1.0', buildPublishPayload(input, uploaded, normalizedCategoryPayload, category), {
@@ -175,7 +200,7 @@ export class ProductPublishService {
   private async prepareRecommendation(input: ProductPublishInput | ProductPublishPreviewInput): Promise<{
     uploaded: Array<{ url: string; width: number; height: number }>;
     recommendation: Record<string, unknown>;
-    category: { catId: string; catName: string; channelCatId: string; tbCatId?: string };
+    category: ProductPublishCategory | null;
     steps: ProductPublishResult['replay']['steps'];
   }> {
     const uploaded: Array<{ url: string; width: number; height: number }> = [];
@@ -329,7 +354,7 @@ function overridesToCardList(overrides: ProductPublishSpecOverride[], category: 
   return [...grouped.values()].map((card) => ({ cardData: card }));
 }
 
-function readSpecPreviews(payload: Record<string, unknown>, category: { catId: string; catName: string; channelCatId: string; tbCatId?: string }): ProductPublishSpecPreview[] {
+function readSpecPreviews(payload: Record<string, unknown>, category: ProductPublishCategory | null): ProductPublishSpecPreview[] {
   const cards = Array.isArray(payload.cardList) ? payload.cardList : [];
   const previews: ProductPublishSpecPreview[] = [];
   for (const rawCard of cards) {
@@ -355,7 +380,7 @@ function readSpecPreviews(payload: Record<string, unknown>, category: { catId: s
     const selectedIndex = rawValues.findIndex((value) => isSelected(record(value).isClicked));
     previews.push({ propertyId, propertyName, selected: selectedIndex >= 0 ? options[selectedIndex] : undefined, options });
   }
-  if (!previews.some((item) => item.propertyId === '-10000')) {
+  if (category && !previews.some((item) => item.propertyId === '-10000')) {
     const categoryOption: ProductPublishSpecOption = { text: category.catName, catId: category.catId, catName: category.catName, channelCatId: category.channelCatId, ...(category.tbCatId ? { tbCatId: category.tbCatId } : {}) };
     previews.unshift({ propertyId: '-10000', propertyName: '分类', selected: categoryOption, options: [categoryOption] });
   }
@@ -397,19 +422,41 @@ function publishLabels(category: Record<string, unknown>): unknown[] {
   return out;
 }
 
-function resolveCategory(payload: Record<string, unknown>, categoryCode?: string): { catId: string; catName: string; channelCatId: string; tbCatId?: string } {
+/** D-10: resolve the category only from real data. Returns null when the
+ * recommendation carries no complete category (prediction empty, no selected
+ * category card, and no usable explicit categoryCode). A numeric
+ * categoryCode alone is not enough — it has no catName/channelCatId — so it
+ * no longer silently becomes 电子资料. */
+function resolveCategory(payload: Record<string, unknown>, categoryCode?: string): ProductPublishCategory | null {
   const predicted = record(payload.categoryPredictResult);
   const selected = categoryFromCards(payload) ?? undefined;
-  const fallbackCatId = categoryCode?.trim() && /^\d+$/u.test(categoryCode.trim()) ? categoryCode.trim() : DEFAULT_PUBLISH_CATEGORY.catId;
-  const catId = stringValue(predicted.catId) || selected?.catId || fallbackCatId;
-  const catName = stringValue(predicted.catName) || selected?.catName || DEFAULT_PUBLISH_CATEGORY.catName;
-  const channelCatId = stringValue(predicted.channelCatId) || selected?.channelCatId || DEFAULT_PUBLISH_CATEGORY.channelCatId;
+  const catId = stringValue(predicted.catId) || selected?.catId || (categoryCode?.trim() && /^\d+$/u.test(categoryCode.trim()) ? categoryCode.trim() : '');
+  const catName = stringValue(predicted.catName) || selected?.catName || '';
+  const channelCatId = stringValue(predicted.channelCatId) || selected?.channelCatId || '';
+  if (!catId || !catName || !channelCatId) return null;
   const tbCatId = stringValue(predicted.tbCatId) || selected?.tbCatId || undefined;
   return { catId, catName, channelCatId, ...(tbCatId ? { tbCatId } : {}) };
 }
 
-function normalizeCategoryPayload(payload: Record<string, unknown>, category: { catId: string; catName: string; channelCatId: string; tbCatId?: string }): Record<string, unknown> {
+/** D-10: a manual category pick from the publish form — the '-10000' spec
+ * override carrying catId/catName. An empty channelCatId falls back to
+ * catId (the publish form says "留空时使用分类 ID"), so a blank channel
+ * ID still counts as a category instead of failing with CATEGORY_REQUIRED. */
+function categoryFromSpecOverride(overrides: ProductPublishSpecOverride[] | undefined): ProductPublishCategory | null {
+  if (!overrides) return null;
+  for (const override of overrides) {
+    if (stringValue(override.propertyId) !== '-10000') continue;
+    const catId = stringValue(override.catId);
+    const catName = stringValue(override.catName) || stringValue(override.text);
+    const channelCatId = stringValue(override.channelCatId) || catId;
+    if (catId && catName && channelCatId) return { catId, catName, channelCatId, ...(stringValue(override.tbCatId) ? { tbCatId: stringValue(override.tbCatId) } : {}) };
+  }
+  return null;
+}
+
+function normalizeCategoryPayload(payload: Record<string, unknown>, category: ProductPublishCategory | null): Record<string, unknown> {
   const next = { ...payload };
+  if (!category) return next;
   const predicted = record(next.categoryPredictResult);
   if (!stringValue(predicted.catId) || !stringValue(predicted.catName) || !stringValue(predicted.channelCatId)) next.categoryPredictResult = { ...category, tbCatId: category.tbCatId ?? '' };
   if (!hasSelectedCategoryLabel(next)) {

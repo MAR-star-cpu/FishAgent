@@ -6,7 +6,37 @@ export interface ProductSkuVM {
   skuCode: string;
   externalSkuRef?: string;
   priceMinor: number;
+  /** Stage 4 (D-09): spec name/value, e.g. 规格名“颜色”/值“黑色”. */
+  specName?: string;
+  specValue?: string;
+  /** Stage 4 (D-09): local stock count; undefined means not tracked. */
+  stockQuantity?: number;
+  /** Stage 4 (D-09): coupon batch bound to this SKU. */
+  couponBatchId?: string;
   status: 'active' | 'sold_out' | 'archived';
+}
+
+/** Stage 4 (D-09): SKU create input. */
+export interface ProductSkuInput {
+  skuCode: string;
+  externalSkuRef?: string;
+  priceMinor: number;
+  specName?: string;
+  specValue?: string;
+  stockQuantity?: number | null;
+  couponBatchId?: string | null;
+}
+
+/** Stage 4 (D-09): SKU patch. status 'active' restores an archived SKU. */
+export interface ProductSkuPatch {
+  skuCode?: string;
+  externalSkuRef?: string | null;
+  priceMinor?: number;
+  specName?: string | null;
+  specValue?: string | null;
+  stockQuantity?: number | null;
+  couponBatchId?: string | null;
+  status?: 'active' | 'archived';
 }
 
 export interface ProductAssetVM {
@@ -36,6 +66,11 @@ export interface ProductVM {
   configVersion: number;
   priceMinor?: number;
   status: ProductStatus;
+  /** Stage 4 (D-08): soft-delete marker (recycle bin) and archive bookkeeping. */
+  deletedAt?: string;
+  deletedReason?: string;
+  archivedAt?: string;
+  archivedFromStatus?: ProductStatus;
   source?: 'local' | 'xianyu';
   lastSyncedAt?: string;
   xianyuUpdatedAt?: string;
@@ -60,6 +95,8 @@ export interface ProductSyncResultVM {
   createdCount: number;
   updatedCount: number;
   skippedLocalDraftCount: number;
+  /** Stage 4 (D-08): Xianyu items whose local product is soft-deleted are never resurrected by sync. */
+  skippedDeletedCount?: number;
   hasMore: boolean;
   nextPageNumber?: number;
   items: ProductVM[];
@@ -83,6 +120,8 @@ export interface ProductDraftPatch {
   knowledgeBase?: string | null;
   publishMeta?: ProductPublishMeta;
   autoReplyEnabled?: boolean;
+  /** Stage 4 (D-08): 'archived' archives; a non-archived status restores an archived product. */
+  status?: ProductStatus;
 }
 
 export interface ProductPublishImageMeta {
@@ -114,6 +153,8 @@ export interface ProductFilters {
   accountId?: string;
   keyword?: string;
   status?: ProductStatus | 'all';
+  /** Stage 4 (D-08): show archived products in the default (unfiltered) list. */
+  includeArchived?: boolean;
   sortBy?: 'createdAt' | 'updatedAt' | 'xianyuOrder';
   sortOrder?: 'asc' | 'desc';
   page?: number;

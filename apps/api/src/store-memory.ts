@@ -6,7 +6,7 @@ import { purgeMemoryAccount } from './account-purge-memory.js';
 import type { AccountDeletionCleanup } from './account-purge-postgres.js';
 import { inviteAccessStatus } from './invite-access.js';
 import type { AccountProxyRecord } from './account-proxy-policy.js';
-import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, ConversationTradeRole, ConversationTradeRoleSource, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, DeliveryStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductAutoReplyGate, ProductPatch, ProductRecord, ProductStatus, RecordAccountProxyCheckInput, SessionRecord, Store, UpsertAccountProxyInput, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord } from './domain.js';
+import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, ConversationTradeRole, ConversationTradeRoleSource, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, DeliveryStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductAutoReplyGate, ProductPatch, ProductRecord, ProductSkuInput, ProductSkuPatch, ProductSkuRecord, ProductStatus, RecordAccountProxyCheckInput, SessionRecord, Store, UpsertAccountProxyInput, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord } from './domain.js';
 import { autoReplyStageForStatus } from './domain.js';
 import type { AccountVerificationRisk, CredentialRefreshUpdate, VerificationRecoveryRequest } from './domain.js';
 import { projectAutoReplyRun } from './auto-reply-activity-projection.js';
@@ -428,8 +428,10 @@ export class MemoryStore implements Store {
     const normalizedCatalogKeyword = normalizeProductCatalogSearchText(query.keyword);
     const filtered = [...this.products.values()].filter((product) => {
       if (!scopedAccountIds.has(product.accountId)) return false;
+      if (product.deletedAt) return false;
       if (query.accountId && product.accountId !== query.accountId) return false;
       if (query.status && product.status !== query.status) return false;
+      if (!query.status && !query.includeArchived && product.status === 'archived') return false;
       const description = readAutoReplyProductDescription(product.attributes, product.description) ?? '';
       if (normalizedKeyword && ![product.title, product.externalProductRef ?? '', description].some((value) => value.toLowerCase().includes(normalizedKeyword) || (normalizedCatalogKeyword && normalizeProductCatalogSearchText(value).includes(normalizedCatalogKeyword)))) return false;
       return true;
@@ -518,7 +520,7 @@ export class MemoryStore implements Store {
   }
   async getProduct(adminId: string, productId: string): Promise<ProductRecord | undefined> {
     const product = this.products.get(productId);
-    if (!product || !(await this.hasAccountScope(adminId, product.accountId))) return undefined;
+    if (!product || product.deletedAt || !(await this.hasAccountScope(adminId, product.accountId))) return undefined;
     return this.productDetail(product);
   }
 
@@ -941,6 +943,8 @@ export class MemoryStore implements Store {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const knownRefs = externalProductRefs(input.item);
     const existing = [...this.products.values()].find((product) => product.accountId === input.accountId && product.externalProductRef && knownRefs.includes(product.externalProductRef));
+    // Stage 4 (D-08): a soft-deleted product is never resurrected by sync.
+    if (existing?.deletedAt) return { action: 'skipped_deleted', product: this.productDetail(existing) };
     if (existing?.source === 'local' && existing.status === 'draft') return { action: 'skipped_local_draft', product: this.productDetail(existing) };
     const now = new Date().toISOString();
     const existingAttributes = existing?.attributes && typeof existing.attributes === 'object' ? existing.attributes : {};
@@ -1006,9 +1010,84 @@ export class MemoryStore implements Store {
     if (input.patch.priceMinor !== undefined) product.priceMinor = input.patch.priceMinor ?? undefined;
     if (input.patch.autoReplyEnabled !== undefined) product.autoReplyEnabled = input.patch.autoReplyEnabled;
     if (input.patch.autoReplyEnabledAt !== undefined) product.autoReplyEnabledAt = input.patch.autoReplyEnabledAt ?? undefined;
+    if (input.patch.status !== undefined) product.status = input.patch.status;
+    if (input.patch.archivedAt !== undefined) product.archivedAt = input.patch.archivedAt ?? undefined;
+    if (input.patch.archivedFromStatus !== undefined) product.archivedFromStatus = input.patch.archivedFromStatus ?? undefined;
     product.configVersion += 1;
     product.updatedAt = new Date().toISOString();
     return this.productDetail(product);
+  }
+
+  // Stage 4 (D-08): recycle bin — mirrors the Postgres implementation.
+  async listDeletedProducts(adminId: string, query: ProductListQuery): Promise<ProductListResult> {
+    const scopedAccountIds = new Set((await this.listScopes(adminId)).map((scope) => scope.accountId));
+    const normalizedKeyword = query.keyword?.trim().toLowerCase();
+    const filtered = [...this.products.values()].filter((product) => {
+      if (!product.deletedAt) return false;
+      if (!scopedAccountIds.has(product.accountId)) return false;
+      if (query.accountId && product.accountId !== query.accountId) return false;
+      if (normalizedKeyword && ![product.title, product.externalProductRef ?? '', product.description ?? ''].some((value) => value.toLowerCase().includes(normalizedKeyword))) return false;
+      return true;
+    }).sort((left, right) => (right.deletedAt ?? '').localeCompare(left.deletedAt ?? '') || left.id.localeCompare(right.id));
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 20;
+    const start = (page - 1) * pageSize;
+    return { items: filtered.slice(start, start + pageSize).map((product) => this.productSummary(product)), page, pageSize, total: filtered.length, totalPages: Math.max(1, Math.ceil(filtered.length / pageSize)) };
+  }
+
+  async softDeleteProduct(adminId: string, productId: string, reason: string): Promise<ProductRecord | undefined> {
+    const product = this.products.get(productId);
+    if (!product || product.deletedAt) return undefined;
+    if (!(await this.hasAccountScope(adminId, product.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+    product.deletedAt = new Date().toISOString();
+    product.deletedReason = reason;
+    product.configVersion += 1;
+    product.updatedAt = product.deletedAt;
+    return this.productDetail(product);
+  }
+
+  async restoreDeletedProduct(adminId: string, productId: string): Promise<ProductRecord | undefined> {
+    const product = this.products.get(productId);
+    if (!product || !product.deletedAt) return undefined;
+    if (!(await this.hasAccountScope(adminId, product.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+    product.deletedAt = undefined;
+    product.deletedReason = undefined;
+    product.configVersion += 1;
+    product.updatedAt = new Date().toISOString();
+    return this.productDetail(product);
+  }
+
+  // Stage 4 (D-09): SKU management, stored on the product record in memory.
+  async listProductSkus(adminId: string, productId: string, includeArchived = false): Promise<ProductSkuRecord[]> {
+    const product = this.products.get(productId);
+    if (!product || product.deletedAt || !(await this.hasAccountScope(adminId, product.accountId))) return [];
+    return (product.skus ?? []).filter((sku) => includeArchived || sku.status !== 'archived').map((sku) => ({ ...sku })).sort((left, right) => left.skuCode.localeCompare(right.skuCode));
+  }
+
+  async createProductSku(adminId: string, productId: string, input: ProductSkuInput): Promise<ProductSkuRecord> {
+    const product = this.products.get(productId);
+    if (!product || product.deletedAt || !(await this.hasAccountScope(adminId, product.accountId))) throw new Error('PRODUCT_NOT_FOUND');
+    if ((product.skus ?? []).some((sku) => sku.skuCode === input.skuCode)) throw new Error('PRODUCT_SKU_DUPLICATE');
+    const sku: ProductSkuRecord = { id: createId(), productId, skuCode: input.skuCode, externalSkuRef: input.externalSkuRef, priceMinor: input.priceMinor, specName: input.specName, specValue: input.specValue, stockQuantity: input.stockQuantity ?? undefined, couponBatchId: input.couponBatchId ?? undefined, status: 'active' };
+    product.skus = [...(product.skus ?? []), sku];
+    return { ...sku };
+  }
+
+  async updateProductSku(adminId: string, productId: string, skuId: string, patch: ProductSkuPatch): Promise<ProductSkuRecord | undefined> {
+    const product = this.products.get(productId);
+    if (!product || product.deletedAt || !(await this.hasAccountScope(adminId, product.accountId))) return undefined;
+    const sku = (product.skus ?? []).find((candidate) => candidate.id === skuId);
+    if (!sku) return undefined;
+    if (patch.skuCode !== undefined && patch.skuCode !== sku.skuCode && (product.skus ?? []).some((candidate) => candidate.id !== skuId && candidate.skuCode === patch.skuCode)) throw new Error('PRODUCT_SKU_DUPLICATE');
+    if (patch.skuCode !== undefined) sku.skuCode = patch.skuCode;
+    if (patch.externalSkuRef !== undefined) sku.externalSkuRef = patch.externalSkuRef ?? undefined;
+    if (patch.priceMinor !== undefined) sku.priceMinor = patch.priceMinor;
+    if (patch.specName !== undefined) sku.specName = patch.specName ?? undefined;
+    if (patch.specValue !== undefined) sku.specValue = patch.specValue ?? undefined;
+    if (patch.stockQuantity !== undefined) sku.stockQuantity = patch.stockQuantity ?? undefined;
+    if (patch.couponBatchId !== undefined) sku.couponBatchId = patch.couponBatchId ?? undefined;
+    if (patch.status !== undefined) sku.status = patch.status;
+    return { ...sku };
   }
   async listCouponBatches(adminId: string, query: CouponBatchListQuery): Promise<CouponBatchListResult> {
     const scopedAccounts = new Set((await this.listScopes(adminId)).map((scope) => scope.accountId));

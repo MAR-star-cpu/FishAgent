@@ -252,4 +252,53 @@ describe('products canonical API adapter', () => {
     const detail = await api.getXianyuDetail('product-2');
     expect(detail).toMatchObject({ productId: 'product-2', itemId: 'item-2', title: '已保存商品', browseCount: 18, wantCount: 2, detailSyncedAt: '2026-09-22T02:00:00.000Z', images: [{ storageKey: 'products/2/hero.webp', url: 'https://cdn.example/hero.webp', width: 800, height: 600 }] });
   });
+
+  it('stage4: mock archive hides the product and restore returns it to published', async () => {
+    const api = createMockProductsApi([
+      { id: 'p1', accountId: 'account-1', title: '归档商品', attributesJson: {}, configVersion: 1, status: 'published', createdAt: '2026-09-18T00:00:00.000Z', updatedAt: '2026-09-20T01:00:00.000Z', skuCount: 0, assetCount: 0 },
+    ]);
+    const archived = await api.archiveProduct('p1', { configVersion: 1 });
+    expect(archived.status).toBe('archived');
+    expect(archived.archivedFromStatus).toBe('published');
+    expect((await api.list({})).items).toHaveLength(0);
+    expect((await api.list({ status: 'archived' })).items.map((item) => item.id)).toEqual(['p1']);
+    await expect(api.archiveProduct('p1', { configVersion: 2 })).rejects.toMatchObject({ status: 422 });
+    const restored = await api.restoreArchivedProduct('p1', { configVersion: 2 });
+    expect(restored.status).toBe('published');
+    expect((await api.list({})).items).toHaveLength(1);
+  });
+
+  it('stage4: mock soft delete moves the product to the recycle bin and back', async () => {
+    const api = createMockProductsApi([
+      { id: 'p1', accountId: 'account-1', title: '删除商品', attributesJson: {}, configVersion: 1, status: 'published', createdAt: '2026-09-18T00:00:00.000Z', updatedAt: '2026-09-20T01:00:00.000Z', skuCount: 0, assetCount: 0 },
+    ]);
+    await api.deleteProduct('p1');
+    expect((await api.list({})).items).toHaveLength(0);
+    const bin = await api.listDeletedProducts({});
+    expect(bin.items.map((item) => item.id)).toEqual(['p1']);
+    expect(bin.items[0]?.deletedAt).toBeTruthy();
+    await expect(api.deleteProduct('p1')).rejects.toMatchObject({ status: 404 });
+    const restored = await api.restoreDeletedProduct('p1');
+    expect(restored.status).toBe('published');
+    expect((await api.list({})).items).toHaveLength(1);
+    expect((await api.listDeletedProducts({})).items).toHaveLength(0);
+  });
+
+  it('stage4: mock SKU create/update/archive with duplicate-code rejection', async () => {
+    const api = createMockProductsApi([
+      { id: 'p1', accountId: 'account-1', title: 'SKU 商品', attributesJson: {}, configVersion: 1, status: 'published', createdAt: '2026-09-18T00:00:00.000Z', updatedAt: '2026-09-20T01:00:00.000Z', skuCount: 0, assetCount: 0 },
+    ]);
+    const sku = await api.createSku('p1', { skuCode: 'BLACK-M', priceMinor: 1990, specName: '颜色', specValue: '黑色', stockQuantity: 5 });
+    expect(sku.specValue).toBe('黑色');
+    await expect(api.createSku('p1', { skuCode: 'BLACK-M', priceMinor: 100 })).rejects.toMatchObject({ status: 409 });
+    const updated = await api.updateSku('p1', sku.id, { stockQuantity: 3 });
+    expect(updated.stockQuantity).toBe(3);
+    const archived = await api.archiveSku('p1', sku.id);
+    expect(archived.status).toBe('archived');
+    expect(await api.listSkus('p1')).toHaveLength(0);
+    expect(await api.listSkus('p1', { includeArchived: true })).toHaveLength(1);
+    const restored = await api.updateSku('p1', sku.id, { status: 'active' });
+    expect(restored.status).toBe('active');
+    expect(await api.listSkus('p1')).toHaveLength(1);
+  });
 });

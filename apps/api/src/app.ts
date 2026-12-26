@@ -2056,6 +2056,10 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const result = await products.list(authContext.admin.id, parseProductListQuery(ctx.query));
     return { statusCode: 200, body: success(ctx, toProductListView(result)).body };
   }
+  if (ctx.path === '/api/v1/products/deleted' && ctx.method === 'GET') {
+    const result = await products.listDeleted(authContext.admin.id, parseProductListQuery(ctx.query));
+    return { statusCode: 200, body: success(ctx, toProductListView(result)).body };
+  }
   if (productMatch && ctx.method === 'GET') {
     const product = await products.get(authContext.admin.id, decodeURIComponent(productMatch[1]));
     return { statusCode: 200, body: success(ctx, toProductView(product)).body };
@@ -2067,6 +2071,54 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     return mutation(runtime, ctx, authContext, undefined, async () => {
       const product = await products.update({ adminId: authContext.admin.id, productId, accountId, expectedConfigVersion, patch: ctx.body, requestId: ctx.requestId, traceId: ctx.traceId });
       return success(ctx, toProductView(product));
+    });
+  }
+  if (productMatch && ctx.method === 'DELETE') {
+    // Stage 4 (D-08): local soft delete only — nothing is removed from Xianyu.
+    const productId = decodeURIComponent(productMatch[1]);
+    return mutation(runtime, ctx, authContext, undefined, async () => {
+      const product = await products.deleteProduct({ adminId: authContext.admin.id, productId, reason: optionalString(ctx.query.reason) ?? ctx.body?.reason, requestId: ctx.requestId, traceId: ctx.traceId });
+      return success(ctx, toProductView(product));
+    });
+  }
+  const productRestoreMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)\/restore$/);
+  if (productRestoreMatch && ctx.method === 'POST') {
+    const productId = decodeURIComponent(productRestoreMatch[1]);
+    return mutation(runtime, ctx, authContext, undefined, async () => {
+      const product = await products.restoreDeletedProduct({ adminId: authContext.admin.id, productId, requestId: ctx.requestId, traceId: ctx.traceId });
+      return success(ctx, toProductView(product));
+    });
+  }
+  const productSkuMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)\/skus$/);
+  const productSkuItemMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)\/skus\/([^/]+)$/);
+  if (productSkuMatch && ctx.method === 'GET') {
+    const productId = decodeURIComponent(productSkuMatch[1]);
+    const includeArchived = ctx.query.includeArchived === 'true' || ctx.query.includeArchived === '1';
+    const skus = await products.listSkus(authContext.admin.id, productId, includeArchived);
+    return { statusCode: 200, body: success(ctx, skus).body };
+  }
+  if (productSkuMatch && ctx.method === 'POST') {
+    const productId = decodeURIComponent(productSkuMatch[1]);
+    return mutation(runtime, ctx, authContext, undefined, async () => {
+      const sku = await products.createSku({ adminId: authContext.admin.id, productId, sku: ctx.body ?? {}, requestId: ctx.requestId, traceId: ctx.traceId });
+      return success(ctx, sku, 201);
+    });
+  }
+  if (productSkuItemMatch && ctx.method === 'PATCH') {
+    const productId = decodeURIComponent(productSkuItemMatch[1]);
+    const skuId = decodeURIComponent(productSkuItemMatch[2]);
+    return mutation(runtime, ctx, authContext, undefined, async () => {
+      const sku = await products.updateSku({ adminId: authContext.admin.id, productId, skuId, patch: ctx.body ?? {}, requestId: ctx.requestId, traceId: ctx.traceId });
+      return success(ctx, sku);
+    });
+  }
+  if (productSkuItemMatch && ctx.method === 'DELETE') {
+    // Stage 4 (D-09): SKU "delete" is an archive — the row stays for audit.
+    const productId = decodeURIComponent(productSkuItemMatch[1]);
+    const skuId = decodeURIComponent(productSkuItemMatch[2]);
+    return mutation(runtime, ctx, authContext, undefined, async () => {
+      const sku = await products.archiveSku({ adminId: authContext.admin.id, productId, skuId, requestId: ctx.requestId, traceId: ctx.traceId });
+      return success(ctx, sku);
     });
   }
 
@@ -2385,6 +2437,7 @@ function parseProductListQuery(query: Record<string, string>): import('./domain.
     keyword: optionalString(query.keyword),
     accountId: optionalString(query.accountId),
     status: optionalString(query.status) as import('./domain.js').ProductListQuery['status'],
+    includeArchived: query.includeArchived === 'true' || query.includeArchived === '1' ? true : undefined,
     sortBy: optionalString(query.sortBy) as import('./domain.js').ProductListQuery['sortBy'],
     sortOrder: optionalString(query.sortOrder) as import('./domain.js').ProductListQuery['sortOrder'],
     page: page === undefined || Number.isNaN(page) ? page : Math.trunc(page),
