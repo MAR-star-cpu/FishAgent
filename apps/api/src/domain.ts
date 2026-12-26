@@ -189,7 +189,7 @@ export interface ProductRecord {
 }
 
 /** Stage 5 M1 (AUTO_LISTING_DESIGN §5): one generation = one draft row. */
-export type ListingDraftStatus = 'generating' | 'draft' | 'ready' | 'publishing' | 'published' | 'failed' | 'archived';
+export type ListingDraftStatus = 'generating' | 'draft' | 'ready' | 'publishing' | 'publish_unknown' | 'published' | 'failed' | 'archived';
 export type ListingDraftImageSource = 'own' | 'ai' | 'reference';
 
 export interface ListingPrompt {
@@ -246,6 +246,25 @@ export interface ListingDraftRecord {
   imageGenerationCount: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ListingDraftUpdate {
+  adminId: string;
+  draftId: string;
+  expectedGenerationVersion?: number;
+  expectedStatus?: ListingDraftStatus;
+  expectedImageGenerationCount?: number;
+  /** Only reserve an idle or expired image-generation lease. */
+  imageLeaseBefore?: string;
+  imagePatch?: { imageId: string } & Partial<Pick<ListingDraftImageRecord, 'isCover' | 'sortOrder' | 'storageKey' | 'generationPrompt' | 'checksum' | 'mimeType'>>;
+  appendImage?: Omit<ListingDraftImageRecord, 'draftId' | 'createdAt' | 'id'>;
+  patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef' | 'generationVersion' | 'imageGenerationCount'>> & {
+    originalPriceMinor?: number | null;
+    publishedAt?: string | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    claimedAt?: string | null;
+  };
 }
 
 export interface ListingDraftImageRecord {
@@ -1953,16 +1972,17 @@ export interface Store {
   upsertAccountProxy(input: UpsertAccountProxyInput): Promise<AccountProxyRecord>;
   recordAccountProxyCheck(input: RecordAccountProxyCheckInput): Promise<AccountProxyRecord | undefined>;
   /** Stage 5 M1: auto-listing drafts (migration 086). All methods enforce the admin's account scope; get/list return undefined/empty outside scope. */
-  createListingDraft(input: { adminId: string; accountId: string; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord>;
+  createListingDraft(input: { adminId: string; accountId: string; holdForUpload?: boolean; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord>;
   getListingDraft(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined>;
   listListingDrafts(adminId: string, query: ListingDraftListQuery): Promise<ListingDraftListResult>;
   /** Drafts still waiting for generation, oldest first, for the worker. */
   listGeneratingListingDrafts(limit: number): Promise<ListingDraftRecord[]>;
-  /** Atomically lease one 'generating' draft to a worker (claimed_at fencing, leaseMs). Returns false when already claimed or not generating. */
-  claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<boolean>;
-  updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null; imageGenerationCount?: number } }): Promise<ListingDraftRecord | undefined>;
+  getGeneratingListingDraft(draftId: string): Promise<ListingDraftRecord | undefined>;
+  /** Return the leased generation version, or undefined if busy or no longer generating. */
+  claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<number | undefined>;
+  updateListingDraft(input: ListingDraftUpdate): Promise<ListingDraftRecord | undefined>;
   /** Atomically move a 'draft' (or 'ready') draft to 'publishing'. Returns false when the draft is in any other status — this is the double-publish guard. */
-  claimListingDraftForPublish(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined>;
+  claimListingDraftForPublish(adminId: string, draftId: string, expectedVersion: number): Promise<ListingDraftRecord | undefined>;
   addListingDraftImage(input: { adminId: string; draftId: string; storageKey?: string; source: ListingDraftImageSource; isCover?: boolean; sourceUrl?: string; sourceSeller?: string; generationPrompt?: string; checksum?: string; mimeType?: string; sortOrder?: number }): Promise<ListingDraftImageRecord>;
   listListingDraftImages(adminId: string, draftId: string): Promise<ListingDraftImageRecord[]>;
   updateListingDraftImage(input: { adminId: string; draftId: string; imageId: string; patch: { isCover?: boolean; sortOrder?: number; storageKey?: string; checksum?: string; generationPrompt?: string; mimeType?: string } }): Promise<ListingDraftImageRecord | undefined>;

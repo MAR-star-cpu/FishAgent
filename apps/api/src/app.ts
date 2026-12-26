@@ -184,6 +184,8 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     await modelProviderRuntime.deleteAccount(resources.accountId);
     for (const key of [resources.accountId, ...resources.loginSessionIds]) await (verificationBrowser ?? new XianyuVerificationBrowser({ userDataDir: config.xianyuVerificationBrowserUserDataDir })).deleteProfile(key);
     await objectStorage.deletePrefix(`coupons/${resources.accountId}/`);
+    await objectStorage.deletePrefix(`message-retention/${resources.accountId}/`);
+    for (const id of resources.listingDraftIds) await objectStorage.deletePrefix(`auto-listing/${id}/`);
     for (const id of resources.productIds) await objectStorage.deletePrefix(`products/${id}/`);
   });
   const coupons = new CouponService(store, async (input) => {
@@ -2144,7 +2146,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
           ...(ctx.body.sellingPoints !== undefined ? { sellingPoints: parseStringArray(ctx.body.sellingPoints) ?? [] } : {}),
           ...(ctx.body.description !== undefined ? { description: String(ctx.body.description) } : {}),
           ...(ctx.body.priceMinor !== undefined ? { priceMinor: parsePublishMinor(ctx.body.priceMinor) } : {}),
-          ...(ctx.body.originalPriceMinor !== undefined ? { originalPriceMinor: parsePublishMinor(ctx.body.originalPriceMinor) } : {}),
+          ...(ctx.body.originalPriceMinor !== undefined ? { originalPriceMinor: ctx.body.originalPriceMinor === null ? null : parsePublishMinor(ctx.body.originalPriceMinor) } : {}),
           ...(ctx.body.priceReason !== undefined ? { priceReason: String(ctx.body.priceReason) } : {}),
           ...(ctx.body.categoryCode !== undefined ? { categoryCode: String(ctx.body.categoryCode) } : {}),
         },
@@ -2158,15 +2160,16 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   if (autoListingActionMatch && ctx.method === 'POST') {
     const draftId = decodeURIComponent(autoListingActionMatch[1]);
     const action = autoListingActionMatch[2];
+    const expectedGenerationVersion = ctx.body.expectedGenerationVersion === undefined ? undefined : Number(ctx.body.expectedGenerationVersion);
     const accountId = optionalString(ctx.body.accountId);
     return mutation(runtime, ctx, authContext, accountId, async () => {
       if (action === 'reference-search') {
-        await runtime.autoListing.updateReference({ adminId: authContext.admin.id, draftId, links: parseStringArray(ctx.body.links) ?? [], referencePriceMinor: parseOptionalPublishMinor(ctx.body.referencePriceMinor), requestId: ctx.requestId, traceId: ctx.traceId });
+        await runtime.autoListing.updateReference({ adminId: authContext.admin.id, draftId, expectedGenerationVersion, links: parseStringArray(ctx.body.links) ?? [], referencePriceMinor: parseOptionalPublishMinor(ctx.body.referencePriceMinor), requestId: ctx.requestId, traceId: ctx.traceId });
         const view = await runtime.autoListing.getDraft({ adminId: authContext.admin.id, draftId });
         return success(ctx, toListingDraftView(view));
       }
       if (action === 'regenerate-copy') {
-        const updated = await runtime.autoListing.regenerateCopy({ adminId: authContext.admin.id, draftId, requestId: ctx.requestId, traceId: ctx.traceId });
+        const updated = await runtime.autoListing.regenerateCopy({ adminId: authContext.admin.id, draftId, expectedGenerationVersion, requestId: ctx.requestId, traceId: ctx.traceId });
         return success(ctx, toListingDraftView({ draft: updated, images: [] }));
       }
       if (action === 'regenerate-image') {
@@ -2174,16 +2177,17 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
         // when no imageId is given); other images and the copy are untouched.
         // A failed generation leaves the old image in place and returns the
         // provider error — the draft stays editable.
-        const view = await runtime.autoListing.regenerateImage({ adminId: authContext.admin.id, draftId, imageId: optionalString(ctx.body.imageId), requestId: ctx.requestId, traceId: ctx.traceId });
+        const view = await runtime.autoListing.regenerateImage({ adminId: authContext.admin.id, draftId, expectedGenerationVersion, imageId: optionalString(ctx.body.imageId), requestId: ctx.requestId, traceId: ctx.traceId });
         return success(ctx, toListingDraftView(view));
       }
       if (action === 'archive') {
-        const updated = await runtime.autoListing.archiveDraft({ adminId: authContext.admin.id, draftId, requestId: ctx.requestId, traceId: ctx.traceId });
+        const updated = await runtime.autoListing.archiveDraft({ adminId: authContext.admin.id, draftId, expectedGenerationVersion, requestId: ctx.requestId, traceId: ctx.traceId });
         return success(ctx, toListingDraftView({ draft: updated, images: [] }));
       }
       const result = await runtime.autoListing.publish({
         adminId: authContext.admin.id,
         draftId,
+        expectedGenerationVersion,
         imageIds: parseStringArray(ctx.body.imageIds),
         confirmPriceDeviation: ctx.body.confirmPriceDeviation === true || ctx.body.confirmPriceDeviation === 'true',
         categoryCode: optionalString(ctx.body.categoryCode),

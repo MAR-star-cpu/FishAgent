@@ -77,7 +77,7 @@ function mimeTypeFromBytes(data: Buffer): string {
   return 'image/png';
 }
 
-async function downloadImageUrl(url: string, fetchImpl: typeof fetch, timeoutMs: number): Promise<Buffer> {
+async function downloadImageUrl(url: string, fetchImpl: typeof fetch, deadline: AbortSignal): Promise<Buffer> {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -85,20 +85,17 @@ async function downloadImageUrl(url: string, fetchImpl: typeof fetch, timeoutMs:
     throw new ImageGenerationError('IMAGE_PROVIDER_EMPTY', '图片模型返回了无效的图片地址');
   }
   if (!['http:', 'https:'].includes(parsed.protocol)) throw new ImageGenerationError('IMAGE_PROVIDER_EMPTY', '图片模型返回了无效的图片地址');
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  const signal = AbortSignal.any([deadline, AbortSignal.timeout(30_000)]);
   try {
-    const response = await fetchImpl(url, { signal: controller.signal });
+    const response = await fetchImpl(url, { signal });
     if (!response.ok) throw new ImageGenerationError('IMAGE_PROVIDER_EMPTY', `图片下载失败（HTTP ${response.status}）`, response.status);
     const arrayBuffer = await response.arrayBuffer();
     if (arrayBuffer.byteLength === 0 || arrayBuffer.byteLength > IMAGE_GENERATION_MAX_BYTES) throw new ImageGenerationError('IMAGE_PROVIDER_EMPTY', '图片模型返回的图片为空或超过 10MB');
     return Buffer.from(arrayBuffer);
   } catch (error) {
     if (error instanceof ImageGenerationError) throw error;
-    if (controller.signal.aborted) throw new ImageGenerationError('IMAGE_PROVIDER_TIMEOUT', '图片下载超时，请重试');
+    if (signal.aborted) throw new ImageGenerationError('IMAGE_PROVIDER_TIMEOUT', '图片下载超时，请重试');
     throw new ImageGenerationError('IMAGE_PROVIDER_FAILED', error instanceof Error ? error.message : '图片下载失败');
-  } finally {
-    clearTimeout(timeout);
   }
 }
 
@@ -113,42 +110,42 @@ export async function generateImage(input: ImageGenerationRequest): Promise<Gene
   const fetchImpl = input.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  let response: Response;
   try {
-    response = await fetchImpl(endpoint, {
+    const response = await fetchImpl(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${input.config.apiKey}` },
       body: JSON.stringify({ model: input.config.model, prompt, n: 1, size: input.size ?? IMAGE_GENERATION_DEFAULT_SIZE, response_format: 'b64_json' }),
       signal: controller.signal,
     });
+    if (response.status === 401 || response.status === 403) throw new ImageGenerationError('IMAGE_PROVIDER_AUTH_FAILED', '图片模型鉴权失败，请检查 API Key 是否正确', response.status);
+    if (response.status === 429) throw new ImageGenerationError('IMAGE_PROVIDER_QUOTA_EXCEEDED', '图片模型配额不足或请求过于频繁，请稍后再试', 429);
+    if (!response.ok) throw new ImageGenerationError('IMAGE_PROVIDER_FAILED', `图片模型返回 HTTP ${response.status}`, response.status);
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      throw new ImageGenerationError('IMAGE_PROVIDER_EMPTY', '图片模型返回了无法解析的结果');
+    }
+    const first = (payload as { data?: Array<{ b64_json?: unknown; url?: unknown; revised_prompt?: unknown }> })?.data?.[0];
+    if (!first) throw new ImageGenerationError('IMAGE_PROVIDER_EMPTY', '图片模型未返回图片，请重试');
+    const revisedPrompt = typeof first.revised_prompt === 'string' && first.revised_prompt.trim() ? first.revised_prompt.trim() : undefined;
+    if (typeof first.b64_json === 'string' && first.b64_json.trim()) {
+      const data = Buffer.from(first.b64_json.replace(/\s+/g, ''), 'base64');
+      if (data.length === 0 || data.length > IMAGE_GENERATION_MAX_BYTES) throw new ImageGenerationError('IMAGE_PROVIDER_EMPTY', '图片模型返回的图片为空或超过 10MB');
+      return { data, mimeType: mimeTypeFromBytes(data), revisedPrompt };
+    }
+    if (typeof first.url === 'string' && first.url.trim()) {
+      const data = await downloadImageUrl(first.url.trim(), fetchImpl, controller.signal);
+      return { data, mimeType: mimeTypeFromBytes(data), revisedPrompt };
+    }
+    throw new ImageGenerationError('IMAGE_PROVIDER_EMPTY', '图片模型未返回图片，请重试');
   } catch (error) {
-    if (controller.signal.aborted) throw new ImageGenerationError('IMAGE_PROVIDER_TIMEOUT', `图片模型 ${timeoutMs / 1000} 秒内无响应，请重试`);
-    throw new ImageGenerationError('IMAGE_PROVIDER_FAILED', error instanceof Error ? error.message : '图片模型请求失败');
+    if (controller.signal.aborted) throw new ImageGenerationError('IMAGE_PROVIDER_TIMEOUT', `图片模型请求超过 ${timeoutMs / 1000} 秒，请重试`);
+    if (error instanceof ImageGenerationError) throw error;
+    throw new ImageGenerationError('IMAGE_PROVIDER_FAILED', '图片模型请求失败');
   } finally {
     clearTimeout(timeout);
   }
-  if (response.status === 401 || response.status === 403) throw new ImageGenerationError('IMAGE_PROVIDER_AUTH_FAILED', '图片模型鉴权失败，请检查 API Key 是否正确', response.status);
-  if (response.status === 429) throw new ImageGenerationError('IMAGE_PROVIDER_QUOTA_EXCEEDED', '图片模型配额不足或请求过于频繁，请稍后再试', 429);
-  if (!response.ok) throw new ImageGenerationError('IMAGE_PROVIDER_FAILED', `图片模型返回 HTTP ${response.status}`, response.status);
-  let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch {
-    throw new ImageGenerationError('IMAGE_PROVIDER_EMPTY', '图片模型返回了无法解析的结果');
-  }
-  const first = (payload as { data?: Array<{ b64_json?: unknown; url?: unknown; revised_prompt?: unknown }> })?.data?.[0];
-  if (!first) throw new ImageGenerationError('IMAGE_PROVIDER_EMPTY', '图片模型未返回图片，请重试');
-  const revisedPrompt = typeof first.revised_prompt === 'string' && first.revised_prompt.trim() ? first.revised_prompt.trim() : undefined;
-  if (typeof first.b64_json === 'string' && first.b64_json.trim()) {
-    const data = Buffer.from(first.b64_json.replace(/\s+/g, ''), 'base64');
-    if (data.length === 0 || data.length > IMAGE_GENERATION_MAX_BYTES) throw new ImageGenerationError('IMAGE_PROVIDER_EMPTY', '图片模型返回的图片为空或超过 10MB');
-    return { data, mimeType: mimeTypeFromBytes(data), revisedPrompt };
-  }
-  if (typeof first.url === 'string' && first.url.trim()) {
-    const data = await downloadImageUrl(first.url.trim(), fetchImpl, Math.min(timeoutMs, 30_000));
-    return { data, mimeType: mimeTypeFromBytes(data), revisedPrompt };
-  }
-  throw new ImageGenerationError('IMAGE_PROVIDER_EMPTY', '图片模型未返回图片，请重试');
 }
 
 /**

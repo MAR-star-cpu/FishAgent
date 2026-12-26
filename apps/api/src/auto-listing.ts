@@ -107,6 +107,7 @@ export interface ListingDraftView {
 }
 
 export interface ListingDraftPublishInput {
+  expectedGenerationVersion?: number;
   adminId: string;
   draftId: string;
   imageIds?: string[];
@@ -231,6 +232,16 @@ export class ListingDraftService {
     private readonly generateImageFn: (input: ImageGenerationRequest) => Promise<GeneratedImage> = generateImage,
   ) {}
 
+  private async update(input: import('./domain.js').ListingDraftUpdate): Promise<ListingDraftRecord> {
+    try {
+      const updated = await this.store.updateListingDraft(input);
+      if (!updated) throw new ServiceError(409, 'DRAFT_VERSION_CONFLICT', '草稿状态已变化，请刷新后重试');
+      return updated;
+    } catch (error) {
+      throw mapListingStoreError(error);
+    }
+  }
+
   async generate(input: ListingDraftGenerateInput): Promise<ListingDraftView> {
     const prompt = normalizePrompt(input);
     let referenceSummary: ListingReferenceSummary | undefined;
@@ -239,7 +250,7 @@ export class ListingDraftService {
     }
     let draft: ListingDraftRecord;
     try {
-      draft = await this.store.createListingDraft({ adminId: input.adminId, accountId: input.accountId, prompt, referenceSummary });
+      draft = await this.store.createListingDraft({ adminId: input.adminId, accountId: input.accountId, prompt, referenceSummary, holdForUpload: Boolean(input.images?.length) });
     } catch (error) {
       throw mapListingStoreError(error);
     }
@@ -249,8 +260,9 @@ export class ListingDraftService {
       for (let index = 0; index < imagesInput.length; index++) {
         images.push(await this.storeOwnImage(input, draft, imagesInput[index], index));
       }
+      if (images.length) draft = await this.update({ adminId: input.adminId, draftId: draft.id, expectedStatus: 'generating', expectedGenerationVersion: draft.generationVersion, patch: { claimedAt: null } });
     } catch (error) {
-      await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { status: 'failed', errorCode: 'LISTING_IMAGE_UPLOAD_FAILED', errorMessage: error instanceof Error ? error.message : '图片保存失败' } });
+      await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, expectedStatus: 'generating', expectedGenerationVersion: draft.generationVersion, patch: { status: 'failed', claimedAt: null, errorCode: 'LISTING_IMAGE_UPLOAD_FAILED', errorMessage: '图片保存失败' } }).catch(() => undefined);
       throw error instanceof ServiceError ? error : new ServiceError(502, 'LISTING_IMAGE_UPLOAD_FAILED', '自有图保存失败，请重试');
     }
     await this.audit({ actorId: input.adminId, action: 'listing.draft.created', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: input.accountId, payload: { promptText: prompt.promptText, imageMode: prompt.imageMode, imageCount: images.length, hasReference: Boolean(referenceSummary) } });
@@ -271,8 +283,11 @@ export class ListingDraftService {
   }
 
   /** Worker entry: run one generation pass for a draft in 'generating'. */
-  async processGeneration(draftId: string): Promise<ListingDraftRecord> {
-    const draft = await this.findGeneratingDraft(draftId);
+  async processGeneration(draftId: string, claimedVersion?: number): Promise<ListingDraftRecord> {
+    const draft = await this.store.getGeneratingListingDraft(draftId);
+    if (claimedVersion !== undefined && draft?.generationVersion !== claimedVersion) {
+      throw new ServiceError(409, 'DRAFT_VERSION_CONFLICT', '草稿生成任务已被替换');
+    }
     if (!draft) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
     const client = await this.resolveModelClient(draft.adminId, draft.accountId);
     if (!client) return this.failDraft(draft, 'MODEL_PROVIDER_NOT_CONFIGURED', '请先在配置页设置当前账号的模型 Provider');
@@ -313,7 +328,9 @@ export class ListingDraftService {
     // and the human retries one image or uploads their own photo.
     await this.generateDraftImages(draft, title, generated, warnings);
     if (!draft.referenceSummary) warnings.push('未填参考价，定价无市场对照；建议粘贴 1–3 条类似商品链接并填写参考价');
-    const updated = await this.store.updateListingDraft({
+    const updated = await this.update({
+      expectedStatus: 'generating',
+      expectedGenerationVersion: draft.generationVersion,
       adminId: draft.adminId,
       draftId: draft.id,
       patch: {
@@ -330,7 +347,6 @@ export class ListingDraftService {
         claimedAt: null,
       },
     });
-    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
     await this.audit({ actorId: draft.adminId, action: 'listing.draft.generated', targetRef: draft.id, requestId: `auto-listing-${draft.id}`, traceId: `auto-listing-${draft.id}`, accountId: draft.accountId, payload: { generationVersion: draft.generationVersion, title, priceMinor, warnings } });
     return updated;
   }
@@ -393,15 +409,24 @@ export class ListingDraftService {
       warnings.push('未配置图片模型，请先配置或上传自己的图片（设置 → 图片模型）');
       return;
     }
-    const prompts = buildImagePrompts({ ...draft, title }, generated, Math.min(AUTO_LISTING_IMAGE_INITIAL_COUNT, remainingBudget));
+    if (existing.length >= AUTO_LISTING_MAX_IMAGES) return;
+    const prompts = buildImagePrompts({ ...draft, title }, generated, Math.min(AUTO_LISTING_IMAGE_INITIAL_COUNT, remainingBudget, AUTO_LISTING_MAX_IMAGES - existing.length));
     let attempts = 0;
     let succeeded = 0;
     for (let index = 0; index < prompts.length; index++) {
       attempts += 1;
-      await this.store.updateListingDraft({ adminId: draft.adminId, draftId: draft.id, patch: { imageGenerationCount: draft.imageGenerationCount + attempts } });
+      const reserved = await this.update({
+        adminId: draft.adminId, draftId: draft.id, expectedStatus: 'generating',
+        expectedGenerationVersion: draft.generationVersion,
+        expectedImageGenerationCount: draft.imageGenerationCount + attempts - 1,
+        patch: { imageGenerationCount: draft.imageGenerationCount + attempts },
+      });
       try {
         const image = await this.generateImageFn({ config: { baseUrl: provider.baseUrl, apiKey: provider.apiKey, model: provider.model, timeoutMs: provider.timeoutMs }, prompt: prompts[index]! });
-        await this.storeAiImage(draft, image, prompts[index]!, existing.length + succeeded);
+        const appendImage = await this.prepareAiImage(draft, image, prompts[index]!, existing.length + succeeded);
+        await this.update({ adminId: draft.adminId, draftId: draft.id, expectedStatus: 'generating',
+          expectedGenerationVersion: draft.generationVersion, expectedImageGenerationCount: reserved.imageGenerationCount,
+          appendImage, patch: { imageGenerationCount: reserved.imageGenerationCount } });
         succeeded += 1;
       } catch (error) {
         warnings.push(`第 ${index + 1} 张 AI 图生成失败（${imageFailureMessage(error)}），可点“生成 AI 图”重试，或上传自己的图片`);
@@ -410,12 +435,12 @@ export class ListingDraftService {
     if (succeeded === 0) warnings.push('AI 图一张也没生成成功，草稿文案与定价不受影响；可稍后重试，或上传自己的图片后发布');
   }
 
-  private async storeAiImage(draft: ListingDraftRecord, image: GeneratedImage, generationPrompt: string, sortOrder: number): Promise<ListingDraftImageRecord> {
+  private async prepareAiImage(draft: ListingDraftRecord, image: GeneratedImage, generationPrompt: string, sortOrder: number): Promise<Omit<ListingDraftImageRecord, 'id' | 'draftId' | 'createdAt'>> {
     const checksum = imageGenerationChecksum(image.data);
     const extension = image.mimeType === 'image/jpeg' ? 'jpg' : image.mimeType.split('/')[1] ?? 'png';
     const storageKey = `auto-listing/${draft.id}/ai-${sortOrder}-${checksum.slice(0, 12)}.${extension}`;
     await this.objectStorage.putObject({ key: storageKey, body: image.data, contentType: image.mimeType });
-    return this.store.addListingDraftImage({ adminId: draft.adminId, draftId: draft.id, storageKey, source: 'ai', isCover: sortOrder === 0, checksum, mimeType: image.mimeType, generationPrompt, sortOrder });
+    return { storageKey, source: 'ai', isCover: sortOrder === 0, checksum, mimeType: image.mimeType, generationPrompt, sortOrder };
   }
 
   /**
@@ -426,8 +451,8 @@ export class ListingDraftService {
    * no single-object delete; a retention sweep can clean unreferenced
    * keys). A failed regeneration leaves the old image in place.
    */
-  async regenerateImage(input: { adminId: string; draftId: string; imageId?: string; requestId: string; traceId: string }): Promise<ListingDraftView> {
-    const draft = await this.requireDraft(input.adminId, input.draftId);
+  async regenerateImage(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; imageId?: string; requestId: string; traceId: string }): Promise<ListingDraftView> {
+    const draft = await this.requireDraft(input.adminId, input.draftId, input.expectedGenerationVersion);
     if (draft.status !== 'draft') throw new ServiceError(409, 'DRAFT_NOT_REGENERABLE', '只有待确认的草稿可以重新生成图片');
     if (draft.imageGenerationCount >= AUTO_LISTING_IMAGE_BUDGET) throw new ServiceError(409, 'IMAGE_BUDGET_EXCEEDED', `单草稿生图已达上限 ${AUTO_LISTING_IMAGE_BUDGET} 张（含重试），请上传自己的图片或归档后重新生成草稿`);
     const images = await this.store.listListingDraftImages(input.adminId, draft.id);
@@ -448,33 +473,32 @@ export class ListingDraftService {
     const provider = await this.resolveImageProvider(input.adminId, draft.accountId);
     if (!provider) throw new ServiceError(409, 'IMAGE_PROVIDER_NOT_CONFIGURED', '未配置图片模型，请先配置或上传自己的图片（设置 → 图片模型）');
     // The attempt consumes budget even when it fails (design §7.2, "含重试").
-    const counted = await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { imageGenerationCount: draft.imageGenerationCount + 1 } });
-    if (!counted) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
-    let generated: GeneratedImage;
+    const counted = await this.update({
+      adminId: input.adminId, draftId: draft.id, expectedStatus: 'draft',
+      expectedGenerationVersion: draft.generationVersion, expectedImageGenerationCount: draft.imageGenerationCount,
+      imageLeaseBefore: new Date(Date.now() - AUTO_LISTING_GENERATION_LEASE_MS).toISOString(),
+      patch: { imageGenerationCount: draft.imageGenerationCount + 1, claimedAt: new Date().toISOString() },
+    });
     try {
-      generated = await this.generateImageFn({ config: { baseUrl: provider.baseUrl, apiKey: provider.apiKey, model: provider.model, timeoutMs: provider.timeoutMs }, prompt: promptText });
+      const generated = await this.generateImageFn({ config: { baseUrl: provider.baseUrl, apiKey: provider.apiKey, model: provider.model, timeoutMs: provider.timeoutMs }, prompt: promptText });
+      const image = await this.prepareAiImage(draft, generated, promptText, sortOrder);
+      await this.update({
+        adminId: input.adminId, draftId: draft.id, expectedStatus: 'draft', expectedGenerationVersion: draft.generationVersion,
+        expectedImageGenerationCount: counted.imageGenerationCount,
+        ...(target ? { imagePatch: { imageId: target.id, storageKey: image.storageKey, checksum: image.checksum, generationPrompt: promptText, mimeType: image.mimeType } } : { appendImage: image }),
+        patch: { claimedAt: null, generationVersion: draft.generationVersion + 1 },
+      });
     } catch (error) {
+      // Release this attempt only. The consumed budget is never refunded.
+      await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, expectedStatus: 'draft',
+        expectedImageGenerationCount: counted.imageGenerationCount, patch: { claimedAt: null } }).catch(() => undefined);
+      if (error instanceof ServiceError) throw error;
       if (error instanceof ImageGenerationError) throw new ServiceError(502, error.code, error.message);
-      throw new ServiceError(502, 'IMAGE_PROVIDER_FAILED', error instanceof Error ? error.message : '图片模型调用失败');
-    }
-    if (target) {
-      const checksum = imageGenerationChecksum(generated.data);
-      const extension = generated.mimeType === 'image/jpeg' ? 'jpg' : generated.mimeType.split('/')[1] ?? 'png';
-      const storageKey = `auto-listing/${draft.id}/ai-${target.sortOrder}-${checksum.slice(0, 12)}.${extension}`;
-      await this.objectStorage.putObject({ key: storageKey, body: generated.data, contentType: generated.mimeType });
-      await this.store.updateListingDraftImage({ adminId: input.adminId, draftId: draft.id, imageId: target.id, patch: { storageKey, checksum, generationPrompt: promptText, mimeType: generated.mimeType } });
-    } else {
-      await this.storeAiImage(draft, generated, promptText, sortOrder);
+      throw new ServiceError(502, 'IMAGE_PROVIDER_FAILED', '图片生成或保存失败');
     }
     await this.audit({ actorId: input.adminId, action: 'listing.draft.image_regenerated', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: draft.accountId, payload: { imageId: target?.id, replaced: Boolean(target), imageGenerationCount: draft.imageGenerationCount + 1 } });
-    const fresh = await this.requireDraft(input.adminId, draft.id);
+    const fresh = await this.requireDraft(input.adminId, draft.id, draft.generationVersion + 1);
     return { draft: fresh, images: await this.store.listListingDraftImages(input.adminId, draft.id) };
-  }
-
-  private async findGeneratingDraft(draftId: string): Promise<ListingDraftRecord | undefined> {
-    // The worker passes only the id; the draft's own adminId scopes the read.
-    const candidates = await this.store.listGeneratingListingDrafts(100);
-    return candidates.find((draft) => draft.id === draftId);
   }
 
   private async findDuplicateTitle(adminId: string, accountId: string, title: string): Promise<string | undefined> {
@@ -486,23 +510,21 @@ export class ListingDraftService {
   }
 
   private async failDraft(draft: ListingDraftRecord, errorCode: string, errorMessage: string): Promise<ListingDraftRecord> {
-    const updated = await this.store.updateListingDraft({ adminId: draft.adminId, draftId: draft.id, patch: { status: 'failed', errorCode, errorMessage, claimedAt: null } });
-    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    const updated = await this.update({ adminId: draft.adminId, draftId: draft.id, expectedStatus: 'generating', expectedGenerationVersion: draft.generationVersion, patch: { status: 'failed', errorCode, errorMessage, claimedAt: null } });
     await this.audit({ actorId: draft.adminId, action: 'listing.draft.generation_failed', targetRef: draft.id, requestId: `auto-listing-${draft.id}`, traceId: `auto-listing-${draft.id}`, accountId: draft.accountId, payload: { errorCode, errorMessage } });
     return updated;
   }
 
-  async regenerateCopy(input: { adminId: string; draftId: string; requestId: string; traceId: string }): Promise<ListingDraftRecord> {
-    const draft = await this.requireDraft(input.adminId, input.draftId);
+  async regenerateCopy(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; requestId: string; traceId: string }): Promise<ListingDraftRecord> {
+    const draft = await this.requireDraft(input.adminId, input.draftId, input.expectedGenerationVersion);
     if (draft.status !== 'draft' && draft.status !== 'failed') throw new ServiceError(409, 'DRAFT_NOT_REGENERABLE', '只有待确认或生成失败的草稿可以重新生成文案');
-    const updated = await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { status: 'generating', generationVersion: draft.generationVersion + 1, errorCode: null, errorMessage: null, claimedAt: null } });
-    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    const updated = await this.update({ adminId: input.adminId, draftId: draft.id, expectedStatus: draft.status, expectedGenerationVersion: draft.generationVersion, patch: { status: 'generating', generationVersion: draft.generationVersion + 1, errorCode: null, errorMessage: null, claimedAt: null } });
     await this.audit({ actorId: input.adminId, action: 'listing.draft.regenerate_copy', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: draft.accountId, payload: { generationVersion: updated.generationVersion } });
     return updated;
   }
 
-  async updateReference(input: { adminId: string; draftId: string; links: string[]; referencePriceMinor?: number; requestId: string; traceId: string }): Promise<ListingDraftRecord> {
-    const draft = await this.requireDraft(input.adminId, input.draftId);
+  async updateReference(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; links: string[]; referencePriceMinor?: number; requestId: string; traceId: string }): Promise<ListingDraftRecord> {
+    const draft = await this.requireDraft(input.adminId, input.draftId, input.expectedGenerationVersion);
     if (draft.status !== 'draft' && draft.status !== 'generating' && draft.status !== 'failed') throw new ServiceError(409, 'DRAFT_NOT_EDITABLE', '当前状态的草稿不能修改参考信息');
     if (!Array.isArray(input.links) || input.links.length > 3) throw new ServiceError(422, 'VALIDATION_FAILED', '参考链接最多 3 条');
     for (const link of input.links) {
@@ -513,43 +535,32 @@ export class ListingDraftService {
     const warnings = draft.warnings.filter((warning) => !warning.startsWith('定价偏离参考价') && warning !== '未填参考价，定价无市场对照；建议粘贴 1–3 条类似商品链接并填写参考价');
     warnings.push(...priceDeviationWarnings(draft.priceMinor, referenceSummary.medianMinor));
     if (!referenceSummary.medianMinor) warnings.push('未填参考价，定价无市场对照；建议粘贴 1–3 条类似商品链接并填写参考价');
-    const updated = await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { referenceSummary, warnings } });
-    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    const updated = await this.update({ adminId: input.adminId, draftId: draft.id, expectedStatus: draft.status, expectedGenerationVersion: draft.generationVersion, patch: { referenceSummary, warnings, generationVersion: draft.generationVersion + 1, ...(draft.status === 'generating' ? { claimedAt: null } : {}) } });
     await this.audit({ actorId: input.adminId, action: 'listing.draft.reference_updated', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: draft.accountId, payload: { links: referenceSummary.links, itemIds: referenceSummary.itemIds, referencePriceMinor: referenceSummary.referencePriceMinor } });
     return updated;
   }
 
-  async updateDraft(input: { adminId: string; draftId: string; expectedGenerationVersion: number; patch: { title?: string; sellingPoints?: string[]; description?: string; priceMinor?: number; originalPriceMinor?: number; priceReason?: string; categoryCode?: string }; imagePatch?: { imageId: string; isCover?: boolean; sortOrder?: number }; requestId: string; traceId: string }): Promise<ListingDraftView> {
+  async updateDraft(input: { adminId: string; draftId: string; expectedGenerationVersion: number; patch: { title?: string; sellingPoints?: string[]; description?: string; priceMinor?: number; originalPriceMinor?: number | null; priceReason?: string; categoryCode?: string }; imagePatch?: { imageId: string; isCover?: boolean; sortOrder?: number }; requestId: string; traceId: string }): Promise<ListingDraftView> {
     const draft = await this.requireDraft(input.adminId, input.draftId);
     if (draft.status !== 'draft') throw new ServiceError(409, 'DRAFT_NOT_EDITABLE', '只有待确认的草稿可以编辑');
     if (!Number.isSafeInteger(input.expectedGenerationVersion) || input.expectedGenerationVersion < 1) throw new ServiceError(422, 'VALIDATION_FAILED', 'expectedGenerationVersion must be a positive integer');
     const patch = normalizeDraftPatch(input.patch);
-    let updated: ListingDraftRecord | undefined;
-    try {
-      updated = await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, expectedGenerationVersion: input.expectedGenerationVersion, patch: { ...patch, warnings: recomputeWarnings(draft, patch) } });
-    } catch (error) {
-      if (error instanceof Error && error.message === 'LISTING_DRAFT_VERSION_CONFLICT') throw new ServiceError(409, 'DRAFT_VERSION_CONFLICT', '草稿已被他人或新一轮生成修改，请刷新后重试');
-      throw error;
+    if (input.imagePatch && (!UUID_PATTERN.test(input.imagePatch.imageId) ||
+        (input.imagePatch.sortOrder !== undefined && (!Number.isSafeInteger(input.imagePatch.sortOrder) || input.imagePatch.sortOrder < 0)))) {
+      throw new ServiceError(422, 'VALIDATION_FAILED', '图片编号或顺序无效');
     }
-    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
-    if (input.imagePatch) {
-      const image = await this.store.updateListingDraftImage({ adminId: input.adminId, draftId: draft.id, imageId: input.imagePatch.imageId, patch: { isCover: input.imagePatch.isCover, sortOrder: input.imagePatch.sortOrder } });
-      if (!image) throw new ServiceError(404, 'NOT_FOUND', 'listing draft image not found');
-      if (input.imagePatch.isCover) {
-        for (const other of await this.store.listListingDraftImages(input.adminId, draft.id)) {
-          if (other.id !== image.id && other.isCover) await this.store.updateListingDraftImage({ adminId: input.adminId, draftId: draft.id, imageId: other.id, patch: { isCover: false } });
-        }
-      }
-    }
+    const updated = await this.update({
+      adminId: input.adminId, draftId: draft.id, expectedStatus: 'draft', expectedGenerationVersion: input.expectedGenerationVersion,
+      imagePatch: input.imagePatch, patch: { ...patch, warnings: recomputeWarnings(draft, patch), generationVersion: input.expectedGenerationVersion + 1 },
+    });
     await this.audit({ actorId: input.adminId, action: 'listing.draft.updated', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: draft.accountId, payload: { generationVersion: updated.generationVersion, fields: Object.keys(patch) } });
     return { draft: updated, images: await this.store.listListingDraftImages(input.adminId, draft.id) };
   }
 
-  async archiveDraft(input: { adminId: string; draftId: string; requestId: string; traceId: string }): Promise<ListingDraftRecord> {
-    const draft = await this.requireDraft(input.adminId, input.draftId);
+  async archiveDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; requestId: string; traceId: string }): Promise<ListingDraftRecord> {
+    const draft = await this.requireDraft(input.adminId, input.draftId, input.expectedGenerationVersion);
     if (draft.status !== 'generating' && draft.status !== 'draft' && draft.status !== 'failed') throw new ServiceError(409, 'DRAFT_NOT_ARCHIVABLE', '当前状态的草稿不能归档');
-    const updated = await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { status: 'archived' } });
-    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    const updated = await this.update({ adminId: input.adminId, draftId: draft.id, expectedStatus: draft.status, expectedGenerationVersion: draft.generationVersion, patch: { status: 'archived', claimedAt: null, generationVersion: draft.generationVersion + 1 } });
     await this.audit({ actorId: input.adminId, action: 'listing.draft.archived', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: draft.accountId, payload: { fromStatus: draft.status } });
     return updated;
   }
@@ -576,24 +587,17 @@ export class ListingDraftService {
   }
 
   /**
-   * Human-confirmed publish (M1). The ONLY path from a draft to Xianyu.
-   * Stage 7 N-1: the publish runs under an idempotency key (client
-   * `Idempotency-Key` header/body, or server-generated). A replay returns
-   * the first result; a concurrent duplicate gets 409
-   * IDEMPOTENCY_IN_PROGRESS; the same key with different parameters gets
-   * 409 IDEMPOTENCY_CONFLICT. Guards run before any MTOP call; on any
-   * guard failure the draft goes back to 'draft' with the error recorded
-   * (nothing is half-published) and the key is marked failed so the same
-   * request can be retried. A failure inside publisher.publish() itself
-   * leaves the key in_progress until its lease expires — the Xianyu
-   * outcome is unknown then (see publish-idempotency.ts). Once
-   * publisher.publish() has succeeded, the audit and idempotency
-   * completion below are best-effort bookkeeping (review R2): their
-   * failure is logged, never reported as a failed publish.
+   * A human confirms one particular draft revision. A successful call may
+   * be replayed by key. Once dispatched, ambiguous outcomes are quarantined
+   * on the draft itself, independently of the key's lease and TTL.
    */
   async publish(input: ListingDraftPublishInput): Promise<ListingDraftPublishResult> {
     const draft = await this.requireDraft(input.adminId, input.draftId);
     const idempotencyKey = normalizePublishIdempotencyKey(input.idempotencyKey);
+    if (draft.status === 'publish_unknown') throw new ServiceError(409, 'PUBLISH_OUTCOME_UNKNOWN', '上次发布结果待核对，请先在闲鱼查看在售商品，切勿重复发布');
+    if (input.expectedGenerationVersion !== undefined && input.expectedGenerationVersion !== draft.generationVersion) {
+      throw new ServiceError(409, 'DRAFT_VERSION_CONFLICT', '草稿已变化，请重新核对后再发布');
+    }
     // Stage 7 review N-2: fingerprint the EFFECTIVE publish parameters,
     // not the raw request. categoryCode / postageMode / postageMinor /
     // location fall back to the draft / prompt defaults when omitted, so
@@ -604,6 +608,7 @@ export class ListingDraftService {
     // fingerprint either. imageIds / specOverrides / confirmPriceDeviation
     // have no draft default, so they still fingerprint as supplied.
     const fingerprint = publishRequestFingerprint({
+      generationVersion: draft.generationVersion,
       imageIds: input.imageIds,
       confirmPriceDeviation: input.confirmPriceDeviation,
       categoryCode: input.categoryCode ?? draft.categoryCode,
@@ -634,14 +639,17 @@ export class ListingDraftService {
       await failKey();
       throw new ServiceError(409, 'DRAFT_ALREADY_PUBLISHED', '该草稿已发布', { itemId: draft.externalProductRef, itemUrl: draft.externalProductRef ? `https://www.goofish.com/item?id=${encodeURIComponent(draft.externalProductRef)}` : undefined, productId: draft.publishProductId });
     }
-    const claimed = await this.store.claimListingDraftForPublish(input.adminId, input.draftId);
+    const claimed = await this.store.claimListingDraftForPublish(input.adminId, input.draftId, draft.generationVersion);
     if (!claimed) {
       await failKey();
-      if (draft.status === 'publishing') throw new ServiceError(409, 'DRAFT_PUBLISHING', '该草稿正在发布中，请稍候再试');
+      const latest = await this.requireDraft(input.adminId, input.draftId);
+      if (latest.generationVersion !== draft.generationVersion) throw new ServiceError(409, 'DRAFT_VERSION_CONFLICT', '草稿已变化，请重新核对后再发布');
+      if (latest.status === 'publish_unknown') throw new ServiceError(409, 'PUBLISH_OUTCOME_UNKNOWN', '上次发布结果待核对，请先在闲鱼查看在售商品');
+      if (['draft', 'ready', 'publishing'].includes(latest.status)) throw new ServiceError(409, 'DRAFT_PUBLISHING', '本账号有发布或生图操作正在进行，请稍候再试');
       throw new ServiceError(409, 'DRAFT_NOT_READY', `当前状态（${draft.status}）的草稿不能发布`);
     }
     const revert = async (errorCode: string, errorMessage: string) => {
-      await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { status: 'draft', errorCode, errorMessage } });
+      await this.update({ adminId: input.adminId, draftId: draft.id, expectedStatus: 'publishing', patch: { status: 'draft', errorCode, errorMessage } });
     };
     let published: { product: { id: string }; itemId: string; itemUrl: string };
     let publishImages: Array<{ filename: string; contentType: string; data: Buffer }> = [];
@@ -652,7 +660,8 @@ export class ListingDraftService {
       if (input.imageIds && selected.length !== input.imageIds.length) throw new ServiceError(404, 'NOT_FOUND', 'listing draft image not found');
       // D-12 hard block: a reference image can never enter a publish request.
       if (selected.some((image) => image.source === 'reference')) throw new ServiceError(409, 'REFERENCE_IMAGE_BLOCKED', '参考图禁止上架：只能发布自有图或 AI 生成图');
-      const publishable = selected.filter((image) => image.source === 'own' || image.source === 'ai');
+      const publishable = selected.filter((image) => image.source === 'own' || image.source === 'ai')
+        .sort((left, right) => Number(right.isCover) - Number(left.isCover) || left.sortOrder - right.sortOrder);
       if (publishable.length < 1 || publishable.length > AUTO_LISTING_MAX_IMAGES) throw new ServiceError(422, 'VALIDATION_FAILED', '发布至少需要 1 张自有图或 AI 生成图（最多 9 张）');
       if (!draft.title?.trim() || !draft.description?.trim() || !draft.priceMinor || draft.priceMinor <= 0) throw new ServiceError(422, 'VALIDATION_FAILED', '草稿标题、描述与价格不完整，无法发布');
       // D-15: daily cap 10/account/day (UTC day).
@@ -701,22 +710,30 @@ export class ListingDraftService {
         images: publishImages,
         requestId: input.requestId,
         traceId: input.traceId,
+      }, async phase => {
+        // An uninstrumented publisher is conservatively treated as dispatched.
+        if (phase !== 'dispatch') { publishAttempted = false; return; }
+        const current = await this.requireDraft(input.adminId, draft.id);
+        if (current.status !== 'publishing' || current.generationVersion !== draft.generationVersion) {
+          throw new ServiceError(409, 'DRAFT_VERSION_CONFLICT', '草稿状态已变化，请重新核对');
+        }
+        publishAttempted = true;
       });
     } catch (error) {
-      // Nothing reached Xianyu before publisher.publish(); if publish()
-      // itself threw, the draft goes back to editable 'draft'. A guard
-      // failure (publishAttempted === false) marks the key failed so the
-      // same request can be retried; a failure inside publish() leaves the
-      // key in_progress until its lease expires (outcome unknown).
-      if (!publishAttempted) await failKey();
-      await revert(error instanceof ServiceError ? error.code : 'XIANYU_PUBLISH_FAILED', error instanceof Error ? error.message : '发布失败');
+      if (publishAttempted) {
+        const message = '发布结果待核对，请在闲鱼查看在售商品并同步商品，切勿重复发布';
+        await this.update({ adminId: input.adminId, draftId: draft.id, expectedStatus: 'publishing',
+          patch: { status: 'publish_unknown', errorCode: 'PUBLISH_OUTCOME_UNKNOWN', errorMessage: message } });
+        throw new ServiceError(409, 'PUBLISH_OUTCOME_UNKNOWN', message);
+      }
+      await revert(error instanceof ServiceError ? error.code : 'XIANYU_PREPARE_FAILED', error instanceof ServiceError ? error.message : '发布准备失败');
+      await failKey();
       throw error;
     }
     // Publish succeeded on Xianyu: record it. This update runs outside the
     // revert above — a published item must never be rolled back to 'draft'.
     const publishedAt = new Date(this.now()).toISOString();
-    const updated = await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { status: 'published', publishProductId: published.product.id, externalProductRef: published.itemId, publishedAt, errorCode: null, errorMessage: null } });
-    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    const updated = await this.update({ adminId: input.adminId, draftId: draft.id, expectedGenerationVersion: draft.generationVersion, patch: { status: 'published', publishProductId: published.product.id, externalProductRef: published.itemId, publishedAt, errorCode: null, errorMessage: null } });
     const result = { draft: updated, productId: published.product.id, itemId: published.itemId, itemUrl: published.itemUrl, priceMinor: draft.priceMinor, imageCount: publishImages.length };
     // Stage 7 review R2: the publish has already succeeded on Xianyu, so
     // the bookkeeping below is best-effort — an audit or idempotency
@@ -741,10 +758,13 @@ export class ListingDraftService {
     return { ...result, idempotencyKey };
   }
 
-  private async requireDraft(adminId: string, draftId: string): Promise<ListingDraftRecord> {
+  private async requireDraft(adminId: string, draftId: string, expectedVersion?: number): Promise<ListingDraftRecord> {
     if (!UUID_PATTERN.test(draftId)) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
     const draft = await this.store.getListingDraft(adminId, draftId);
     if (!draft) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    if (expectedVersion !== undefined && expectedVersion !== draft.generationVersion) {
+      throw new ServiceError(409, 'DRAFT_VERSION_CONFLICT', '草稿已变化，请重新核对后再操作');
+    }
     return draft;
   }
 }
@@ -784,8 +804,10 @@ function normalizePrompt(input: ListingDraftGenerateInput): ListingPrompt {
   };
 }
 
-function normalizeDraftPatch(patch: { title?: string; sellingPoints?: string[]; description?: string; priceMinor?: number; originalPriceMinor?: number; priceReason?: string; categoryCode?: string }): Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode'>> {
-  const out: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode'>> = {};
+type DraftEdit = Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'priceReason' | 'categoryCode'>> & { originalPriceMinor?: number | null };
+
+function normalizeDraftPatch(patch: { title?: string; sellingPoints?: string[]; description?: string; priceMinor?: number; originalPriceMinor?: number | null; priceReason?: string; categoryCode?: string }): DraftEdit {
+  const out: DraftEdit = {};
   if (patch.title !== undefined) {
     const title = patch.title.trim();
     if (!title || title.length > 30) throw new ServiceError(422, 'VALIDATION_FAILED', '标题须在 1–30 字之间');
@@ -805,7 +827,7 @@ function normalizeDraftPatch(patch: { title?: string; sellingPoints?: string[]; 
     out.priceMinor = patch.priceMinor;
   }
   if (patch.originalPriceMinor !== undefined) {
-    if (!Number.isSafeInteger(patch.originalPriceMinor) || patch.originalPriceMinor < 0) throw new ServiceError(422, 'VALIDATION_FAILED', '原价必须是大于等于 0 的整数分');
+    if (patch.originalPriceMinor !== null && (!Number.isSafeInteger(patch.originalPriceMinor) || patch.originalPriceMinor < 0)) throw new ServiceError(422, 'VALIDATION_FAILED', '原价必须是大于等于 0 的整数分');
     out.originalPriceMinor = patch.originalPriceMinor;
   }
   if (patch.priceReason !== undefined) out.priceReason = patch.priceReason.trim().slice(0, 500) || undefined;
@@ -813,7 +835,7 @@ function normalizeDraftPatch(patch: { title?: string; sellingPoints?: string[]; 
   return out;
 }
 
-function recomputeWarnings(draft: ListingDraftRecord, patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode'>>): string[] {
+function recomputeWarnings(draft: ListingDraftRecord, patch: DraftEdit): string[] {
   const kept = draft.warnings.filter((warning) => !warning.startsWith('定价偏离参考价'));
   const priceMinor = patch.priceMinor ?? draft.priceMinor;
   kept.push(...priceDeviationWarnings(priceMinor, draft.referenceSummary?.medianMinor));
@@ -851,6 +873,7 @@ export function mapListingStoreError(error: unknown): Error {
   const code = error instanceof Error ? error.message : String(error);
   if (code === 'ACCOUNT_SCOPE_FORBIDDEN') return new ServiceError(403, 'FORBIDDEN', 'account scope required');
   if (code === 'LISTING_DRAFT_VERSION_CONFLICT') return new ServiceError(409, 'DRAFT_VERSION_CONFLICT', '草稿已被他人或新一轮生成修改，请刷新后重试');
+  if (code === 'LISTING_DRAFT_IMAGE_NOT_FOUND') return new ServiceError(404, 'NOT_FOUND', 'listing draft image not found');
   if (code === 'LISTING_DRAFT_NOT_FOUND') return new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
   if (error instanceof ServiceError) return error;
   throw error instanceof Error ? error : new Error(String(error));

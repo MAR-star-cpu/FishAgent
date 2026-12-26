@@ -31,6 +31,7 @@ const SELLER_ORDER_MANAGE_REFERER = SOLD_ORDERS_REFERER;
 const CONSIGN_API = 'mtop.taobao.idle.logistic.consign.dummy';
 const ADJUST_PRICE_API = 'mtop.taobao.idle.trade.user.adjust.price';
 const ORDER_DETAIL_API = 'mtop.idle.web.trade.order.detail';
+export const PRODUCT_PUBLISH_API = 'mtop.idle.pc.idleitem.publish';
 const DEFAULT_SOLD_ORDER_PAGE_SIZE = 30;
 
 class AccountHealthPersistenceError extends Error {
@@ -598,7 +599,7 @@ export class XianyuMtopClient {
       if (circuitOpened) {
         await this.reportFailure({ adminId, accountId, api, recoveryRequest, credential, errorCode: 'MTOP_RATE_LIMIT_CIRCUIT_OPEN', message: `xianyu write paused for this account until ${new Date(pausedUntil).toISOString()} after repeated rate limiting`, accountInvalid: false });
       }
-      if (rateLimitRetries >= MTOP_RATE_LIMIT_MAX_RETRIES) return false;
+      if (api === PRODUCT_PUBLISH_API || rateLimitRetries >= MTOP_RATE_LIMIT_MAX_RETRIES) return false;
       await this.sleepMs(MTOP_RATE_LIMIT_BACKOFF_MS[rateLimitRetries]);
       rateLimitRetries += 1;
       return true;
@@ -684,7 +685,7 @@ export class XianyuMtopClient {
         let payload: Record<string, unknown>;
         try { payload = JSON.parse(raw) as Record<string, unknown>; }
         catch {
-          if (isMtopRateLimited({ status: response.status, raw })) {
+          if (isMtopRateLimited({ status: response.status, raw }) && (api !== PRODUCT_PUBLISH_API || response.status === 429)) {
             if (await noteRateLimit()) continue;
             const result = { success: false, accountInvalid: false, errorCode: 'MTOP_RATE_LIMITED', message: 'xianyu rate limited', cookieHeader };
             await this.reportFailure({ adminId, accountId, api, recoveryRequest, credential, ...result });
@@ -745,6 +746,9 @@ export class XianyuMtopClient {
           return bindMtopCredential(result, credential);
         }
         lastError = error instanceof Error ? error.message : String(error);
+        // Publish has no upstream idempotency guarantee. A lost response,
+        // unreadable body or failed cookie commit must never resend the POST.
+        if (api === PRODUCT_PUBLISH_API) break;
         // Plain transport failures (fetch throwing) retry at most twice:
         // without this cap the widened loop bound above would retry them
         // 6 times. The loop exits with MTOP_RETRY_EXHAUSTED either way.

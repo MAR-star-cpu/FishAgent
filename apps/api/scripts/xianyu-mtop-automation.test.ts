@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { XianyuMtopClient } from '../src/xianyu-mtop.js';
+import { PRODUCT_PUBLISH_API, XianyuMtopClient } from '../src/xianyu-mtop.js';
 
 const credential = { cookieHeader: 'unb=seller-1; _m_h5_tk=token_1_suffix' };
 
@@ -195,5 +195,24 @@ test('invalid mutation inputs fail locally without touching the network', async 
     assert.equal(called, false);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('product publish never resends on connection loss, stalled response body or cookie persistence failure', async () => {
+  for (const mode of ['connection', 'body', 'cookie']) {
+    let calls = 0;
+    const client = new XianyuMtopClient({
+      loadCredential: async () => credential,
+      saveCookie: async () => { throw new Error('write failed'); },
+      resolveFetch: async () => async () => {
+        calls++;
+        if (mode === 'connection') throw new Error('response lost');
+        if (mode === 'body') return new Response(new ReadableStream({ start(controller) { controller.error(new Error('body lost')); } }));
+        return new Response(JSON.stringify({ ret: ['SUCCESS::OK'] }), { headers: { 'set-cookie': 'fixture_rotation=1; Path=/' } });
+      },
+    });
+    const result = await client.callApi('admin-1', 'account-1', PRODUCT_PUBLISH_API, '1.0', {});
+    assert.equal(calls, 1, mode);
+    assert.equal(result.errorCode, 'MTOP_RETRY_EXHAUSTED', mode);
   }
 });

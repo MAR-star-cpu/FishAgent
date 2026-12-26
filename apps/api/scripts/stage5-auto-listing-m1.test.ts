@@ -350,8 +350,8 @@ test('stage5 M1: worker claims a generating draft once and processes it', async 
   assert.equal(processed.draft.status, 'draft');
   // The claim lease fences a second claim while the first lease is live.
   const { draft: leased } = await value.service.generate({ ...req(value), accountId: value.accountId, promptText: '另一件', imageMode: 'own' });
-  assert.equal(await value.store.claimListingDraftForGeneration(leased.id, 300_000), true);
-  assert.equal(await value.store.claimListingDraftForGeneration(leased.id, 300_000), false);
+  assert.equal(await value.store.claimListingDraftForGeneration(leased.id, 300_000), leased.generationVersion);
+  assert.equal(await value.store.claimListingDraftForGeneration(leased.id, 300_000), undefined);
   await worker.stop();
 });
 
@@ -384,4 +384,64 @@ test('stage5 M1: archive only works from editable states', async () => {
   const published = await generatedDraft(value);
   await value.service.publish({ ...req(value), draftId: published.id });
   await rejectsWithCode(value.service.archiveDraft({ ...req(value), draftId: published.id }), 'DRAFT_NOT_ARCHIVABLE', 409);
+});
+
+test('save advances the reviewed revision, rejects stale edits/publish, and rolls back a missing cover', async () => {
+  const f = await fixture();
+  const draft = await generatedDraft(f);
+  const input = { ...req(f), draftId: draft.id, expectedGenerationVersion: draft.generationVersion };
+  const saved = await f.service.updateDraft({ ...input, patch: { priceMinor: 8800 } });
+  assert.equal(saved.draft.generationVersion, input.expectedGenerationVersion + 1);
+  await rejectsWithCode(f.service.updateDraft({ ...input, patch: { priceMinor: 2200 } }), 'DRAFT_VERSION_CONFLICT', 409);
+  await rejectsWithCode(f.service.publish({ ...input, confirmPriceDeviation: true }), 'DRAFT_VERSION_CONFLICT', 409);
+  await rejectsWithCode(f.service.updateDraft({ ...input, expectedGenerationVersion: saved.draft.generationVersion,
+    patch: { priceMinor: 100 }, imagePatch: { imageId: f.otherAccountId, isCover: true } }), 'NOT_FOUND', 404);
+  const latest = await f.service.getDraft(input);
+  assert.equal(latest.draft.priceMinor, 8800);
+  assert.equal(latest.draft.generationVersion, saved.draft.generationVersion);
+  assert.equal(f.publishItemIds.length, 0);
+});
+
+test('an archived generation cannot be completed or failed by a late worker', async () => {
+  const f = await fixture();
+  const created = await f.service.generate({ ...req(f), accountId: f.accountId, promptText: '耳机', imageMode: 'own' });
+  const input = { ...req(f), draftId: created.draft.id };
+  await f.service.archiveDraft(input);
+  for (const status of ['draft', 'failed'] as const) {
+    await assert.rejects(f.store.updateListingDraft({ ...input, expectedStatus: 'generating',
+      expectedGenerationVersion: created.draft.generationVersion, patch: { status } }), /LISTING_DRAFT_VERSION_CONFLICT/);
+  }
+  assert.equal((await f.service.getDraft(input)).draft.status, 'archived');
+});
+
+test('artifacts respect owner and deletion fences for both new prefixes', async () => {
+  const f = await fixture();
+  const draft = await generatedDraft(f);
+  const work = async () => 'ok';
+  const listingKey = `auto-listing/${draft.id}/a.jpg`;
+  const archiveKey = `message-retention/${f.accountId}/day/a.json`;
+  for (const key of [listingKey, archiveKey]) assert.equal(await f.store.withAccountArtifactWrite(key, work), 'ok');
+  await assert.rejects(f.store.withAccountArtifactWrite(`auto-listing/${f.accountId}/a`, work), /OWNER_MISSING/);
+  for (const key of [listingKey + '/../b', `other/${draft.id}/bad`]) await assert.rejects(f.store.withAccountArtifactWrite(key, work), /KEY_INVALID/);
+  await f.store.deleteAccount(f.adminId, f.accountId, async resources => {
+    assert.deepEqual(resources.listingDraftIds, [draft.id]);
+    for (const key of [listingKey, archiveKey]) await assert.rejects(f.store.withAccountArtifactWrite(key, work), /DELETION_IN_PROGRESS/);
+  });
+  assert.equal(await f.store.getListingDraft(f.adminId, draft.id), undefined);
+});
+
+test('leased drafts are loaded by id even with more than 100 queued drafts and expired leases are fenced', async () => {
+  const f = await fixture();
+  for (let i = 0; i < 101; i++) {
+    await f.store.createListingDraft({ adminId: f.adminId, accountId: f.accountId, prompt: { promptText: String(i), imageMode: 'own' } });
+  }
+  const worker = new AutoListingGenerationWorker(f.store, f.service, { batchSize: 1 });
+  assert.deepEqual(await worker.pollOnce(), { claimed: 1, succeeded: 1, failed: 0 });
+  const [next] = await f.store.listGeneratingListingDrafts(1);
+  const first = await f.store.claimListingDraftForGeneration(next!.id, 60_000);
+  const second = await f.store.claimListingDraftForGeneration(next!.id, 0);
+  assert.ok(first && second && second > first);
+  await rejectsWithCode(f.service.processGeneration(next!.id, first), 'DRAFT_VERSION_CONFLICT', 409);
+  assert.equal((await f.service.processGeneration(next!.id, second)).status, 'draft');
+  await worker.stop();
 });

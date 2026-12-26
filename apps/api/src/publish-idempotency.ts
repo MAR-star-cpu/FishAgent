@@ -36,16 +36,9 @@ export type { ClaimPublishIdempotencyResult, PublishIdempotencyRecord };
  *   IDEMPOTENCY_CONFLICT (one key is one request; a changed request needs
  *   a new key).
  *
- * Known residual risk (documented, not hidden): when `publisher.publish()`
- * itself throws, the outcome on Xianyu is unknown — the network may have
- * dropped the response after the item was created. The key is deliberately
- * left `in_progress` in that case (NOT marked failed), so a retry inside
- * the lease is refused and a retry after the lease reclaims the key and
- * re-publishes; that reclaim can duplicate the listing exactly the way a
- * plain retry does today. The key removes the concurrent-double-submit
- * and the replay-after-known-success cases; it cannot turn an unknown
- * MTOP outcome into a known one. The draft stays editable after such a
- * failure, and the operator can check the Xianyu app before retrying.
+ * Once the publish API might have been called, an ambiguous result
+ * leaves the draft in publish_unknown. Neither a new key nor an expired
+ * key authorizes another external publish. Preparation failures stay editable.
  *
  * Second residual (review R2, 2026-12-26): once `publisher.publish()` has
  * succeeded, the audit write and the `complete` that stores the result
@@ -99,20 +92,22 @@ export function normalizePublishIdempotencyKey(value: string | undefined): strin
  * a false conflict, never a missed one).
  */
 export function publishRequestFingerprint(input: {
+  generationVersion?: number;
   imageIds?: string[];
   confirmPriceDeviation?: boolean;
   categoryCode?: string;
-  specOverrides?: Array<{ propertyId: string; propertyName: string; text: string }>;
+  specOverrides?: Array<{ propertyId: string; propertyName: string; text: string; catId?: string; channelCatId?: string; catName?: string; tbCatId?: string; valueId?: string }>;
   postageMode?: string;
   postageMinor?: number;
   location?: string;
 }): string {
   const canonical = JSON.stringify({
+    generationVersion: input.generationVersion,
     imageIds: [...(input.imageIds ?? [])].sort(),
     confirmPriceDeviation: Boolean(input.confirmPriceDeviation),
     categoryCode: input.categoryCode ?? null,
     specOverrides: [...(input.specOverrides ?? [])]
-      .map((item) => ({ propertyId: item.propertyId, propertyName: item.propertyName, text: item.text }))
+      .map((item) => ({ propertyId: item.propertyId, propertyName: item.propertyName, text: item.text, catId: item.catId, catName: item.catName, channelCatId: item.channelCatId, tbCatId: item.tbCatId, valueId: item.valueId }))
       .sort((a, b) => a.propertyId.localeCompare(b.propertyId) || a.propertyName.localeCompare(b.propertyName)),
     postageMode: input.postageMode ?? null,
     postageMinor: input.postageMinor ?? null,

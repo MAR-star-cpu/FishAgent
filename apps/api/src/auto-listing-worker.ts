@@ -66,7 +66,7 @@ export class AutoListingGenerationWorker {
       return result;
     }
     for (const draft of drafts) {
-      let claimed = false;
+      let claimed: number | undefined;
       try {
         claimed = await this.store.claimListingDraftForGeneration(draft.id, this.leaseMs);
       } catch (error) {
@@ -76,7 +76,7 @@ export class AutoListingGenerationWorker {
       if (!claimed) continue;
       result.claimed += 1;
       try {
-        const processed = await this.service.processGeneration(draft.id);
+        const processed = await this.service.processGeneration(draft.id, claimed);
         if (processed.status === 'draft') result.succeeded += 1;
         else result.failed += 1;
       } catch (error) {

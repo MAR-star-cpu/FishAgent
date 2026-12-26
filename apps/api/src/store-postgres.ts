@@ -1,3 +1,4 @@
+import { accountArtifactKey } from './object-storage.js';
 import { isRecoverableAutomationSkip, isRecoverableManualRetryFailure, RECOVERABLE_AUTOMATION_SKIP_REASONS, RECOVERABLE_MANUAL_RETRY_REASONS } from './product-automation-execution-policy.js';
 import { cleanupRecordTable, writeAuditEvent, writeInboundQuarantine } from './record-retention-postgres.js';
 import { ACCOUNT_MESSAGE_CONNECTION_SQL } from './account-connection.js';
@@ -430,9 +431,12 @@ export class PostgresStore implements Store {
     return (result.rowCount ?? 0) === 1;
   }
   async withAccountArtifactWrite<T>(key: string, work: () => Promise<T>): Promise<T> {
-    const match = /^(coupons|products)\/([0-9a-f-]{36})\//i.exec(key);
-    if (!match) throw new Error('ACCOUNT_ARTIFACT_KEY_INVALID');
-    const owner = match[1] === 'coupons' ? match[2] : (await this.pool.query('select account_id from products.products where id=$1', [match[2]])).rows[0]?.account_id;
+    const { namespace, id } = accountArtifactKey(key);
+    const owner = namespace === 'products'
+      ? (await this.pool.query('select account_id from products.products where id=$1', [id])).rows[0]?.account_id
+      : namespace === 'auto-listing'
+        ? (await this.pool.query('select account_id from products.listing_drafts where id=$1', [id])).rows[0]?.account_id
+        : id;
     if (!owner) throw new Error('ACCOUNT_ARTIFACT_OWNER_MISSING');
     return this.withAccountWriteGuard(owner, work);
   }
@@ -470,7 +474,8 @@ export class PostgresStore implements Store {
       artifactsLocked = true;
       const products = await client.query('select id from products.products where account_id=$1', [accountId]);
       const sessions = await client.query('select id from auth.account_login_sessions where account_id=$1', [accountId]);
-      await cleanup?.({ accountId, productIds: products.rows.map(row => String(row.id)), loginSessionIds: sessions.rows.map(row => String(row.id)) });
+      const drafts = await client.query('select id from products.listing_drafts where account_id=$1', [accountId]);
+      await cleanup?.({ accountId, listingDraftIds: drafts.rows.map(row => String(row.id)), productIds: products.rows.map(row => String(row.id)), loginSessionIds: sessions.rows.map(row => String(row.id)) });
       await client.query('begin');
       await client.query('select id from accounts.accounts where id=$1 for update', [accountId]);
       await purgeAccountRows(client, accountId);
@@ -1500,24 +1505,31 @@ export class PostgresStore implements Store {
     };
   }
 
+  // listing_drafts.account_id is text in migration 086, scopes use UUID.
+  private readonly activeListingScope = `exists (select 1 from auth.account_scopes scope
+    join accounts.accounts a on a.id=scope.account_id
+    where scope.admin_id=listing_drafts.admin_id and scope.account_id::text=listing_drafts.account_id
+      and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())
+      and a.status<>'disabled' and a.deletion_started_at is null)`;
+
   private async listingDraftScopeCheck(adminId: string, draftId: string): Promise<{ accountId: string } | undefined> {
-    const current = await this.pool.query('select admin_id, account_id from products.listing_drafts where id=$1', [draftId]);
+    const current = await this.pool.query(`select admin_id, account_id from products.listing_drafts where id=$1 and ${this.activeListingScope}`, [draftId]);
     if (!current.rows[0]) return undefined;
     if (String(current.rows[0].admin_id) !== adminId) return undefined;
     return { accountId: String(current.rows[0].account_id) };
   }
 
-  async createListingDraft(input: { adminId: string; accountId: string; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord> {
+  async createListingDraft(input: { adminId: string; accountId: string; holdForUpload?: boolean; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const id = createId();
-    await this.pool.query('insert into products.listing_drafts (id,admin_id,account_id,prompt,reference_summary) values ($1,$2,$3,$4::jsonb,$5::jsonb)', [id, input.adminId, input.accountId, JSON.stringify(input.prompt), input.referenceSummary ? JSON.stringify(input.referenceSummary) : null]);
+    await this.pool.query('insert into products.listing_drafts (id,admin_id,account_id,prompt,reference_summary,claimed_at) values ($1,$2,$3,$4::jsonb,$5::jsonb,case when $6 then now() end)', [id, input.adminId, input.accountId, JSON.stringify(input.prompt), input.referenceSummary ? JSON.stringify(input.referenceSummary) : null, Boolean(input.holdForUpload)]);
     const draft = await this.getListingDraft(input.adminId, id);
     if (!draft) throw new Error('LISTING_DRAFT_CREATE_READBACK_FAILED');
     return draft;
   }
 
   async getListingDraft(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined> {
-    const result = await this.pool.query('select * from products.listing_drafts where id=$1 and admin_id=$2', [draftId, adminId]);
+    const result = await this.pool.query(`select * from products.listing_drafts where id=$1 and admin_id=$2 and ${this.activeListingScope}`, [draftId, adminId]);
     if (!result.rows[0]) return undefined;
     return this.toListingDraft(result.rows[0] as Row);
   }
@@ -1526,7 +1538,7 @@ export class PostgresStore implements Store {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
     const params: unknown[] = [adminId];
-    const conditions = ['admin_id=$1'];
+    const conditions = ['admin_id=$1', this.activeListingScope];
     if (query.accountId) { params.push(query.accountId); conditions.push(`account_id=$${params.length}`); }
     if (query.status) { params.push(query.status); conditions.push(`status=$${params.length}`); }
     const where = conditions.join(' AND ');
@@ -1539,16 +1551,21 @@ export class PostgresStore implements Store {
   }
 
   async listGeneratingListingDrafts(limit: number): Promise<ListingDraftRecord[]> {
-    const rows = await this.pool.query(`select * from products.listing_drafts where status='generating' order by created_at asc, id asc limit $1`, [Math.max(1, limit)]);
+    const rows = await this.pool.query(`select * from products.listing_drafts where status='generating' and ${this.activeListingScope} order by claimed_at nulls first, created_at asc, id asc limit $1`, [Math.max(1, limit)]);
     return rows.rows.map((row) => this.toListingDraft(row as Row));
   }
 
-  async claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<boolean> {
-    const result = await this.pool.query(`update products.listing_drafts set claimed_at=now(), updated_at=now() where id=$1 and status='generating' and (claimed_at is null or claimed_at < now() - ($2 || ' milliseconds')::interval)`, [draftId, String(Math.max(0, leaseMs))]);
-    return (result.rowCount ?? 0) > 0;
+  async getGeneratingListingDraft(draftId: string): Promise<ListingDraftRecord | undefined> {
+    const result = await this.pool.query(`select * from products.listing_drafts where id=$1 and status='generating' and ${this.activeListingScope}`, [draftId]);
+    return result.rows[0] ? this.toListingDraft(result.rows[0] as Row) : undefined;
   }
 
-  async updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null; imageGenerationCount?: number } }): Promise<ListingDraftRecord | undefined> {
+  async claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<number | undefined> {
+    const result = await this.pool.query(`update products.listing_drafts set generation_version=generation_version+case when claimed_at is null then 0 else 1 end, claimed_at=now(), updated_at=now() where id=$1 and status='generating' and ${this.activeListingScope} and (claimed_at is null or claimed_at < now() - ($2 || ' milliseconds')::interval) returning generation_version`, [draftId, String(Math.max(0, leaseMs))]);
+    return result.rows[0] ? Number(result.rows[0].generation_version) : undefined;
+  }
+
+  async updateListingDraft(input: import('./domain.js').ListingDraftUpdate): Promise<ListingDraftRecord | undefined> {
     const scope = await this.listingDraftScopeCheck(input.adminId, input.draftId);
     if (!scope) return undefined;
     const patch = input.patch;
@@ -1576,20 +1593,71 @@ export class PostgresStore implements Store {
     if (patch.claimedAt !== undefined) add('claimed_at', patch.claimedAt);
     if (fields.length === 0) return this.getListingDraft(input.adminId, input.draftId);
     fields.push('updated_at=now()');
-    const versionCondition = input.expectedGenerationVersion !== undefined ? ` and generation_version=$${values.length + 1}` : '';
-    if (input.expectedGenerationVersion !== undefined) values.push(input.expectedGenerationVersion);
-    const result = await this.pool.query(`update products.listing_drafts set ${fields.join(', ')} where id=$1${versionCondition} returning *`, values);
-    if (!result.rows[0]) {
-      if (input.expectedGenerationVersion !== undefined) throw new Error('LISTING_DRAFT_VERSION_CONFLICT');
-      return undefined;
-    }
-    return this.toListingDraft(result.rows[0] as Row);
+    const conditions = ['id=$1', this.activeListingScope];
+    const check = (column: string, value: unknown) => {
+      if (value !== undefined) conditions.push(`${column}=$${values.push(value)}`);
+    };
+    check('admin_id', input.adminId);
+    check('generation_version', input.expectedGenerationVersion);
+    check('status', input.expectedStatus);
+    check('image_generation_count', input.expectedImageGenerationCount);
+    if (input.imageLeaseBefore) conditions.push(`(claimed_at is null or claimed_at < $${values.push(input.imageLeaseBefore)})`);
+    // The version and its image mutations must become visible together.
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const result = await client.query(`update products.listing_drafts set ${fields.join(', ')} where ${conditions.join(' and ')} returning *`, values);
+      if (!result.rows[0]) {
+        if (input.expectedGenerationVersion !== undefined) throw new Error('LISTING_DRAFT_VERSION_CONFLICT');
+        await client.query('rollback');
+        return undefined;
+      }
+      const image = input.imagePatch;
+      if (image) {
+        const changed = await client.query(`update products.listing_draft_images set
+          is_cover=coalesce($3,is_cover), sort_order=coalesce($4,sort_order), storage_key=coalesce($5,storage_key),
+          generation_prompt=coalesce($6,generation_prompt), checksum=coalesce($7,checksum), mime_type=coalesce($8,mime_type)
+          where id=$1 and draft_id=$2`, [image.imageId, input.draftId, image.isCover, image.sortOrder, image.storageKey, image.generationPrompt, image.checksum, image.mimeType]);
+        if (!changed.rowCount) throw new Error('LISTING_DRAFT_IMAGE_NOT_FOUND');
+        if (image.isCover) await client.query('update products.listing_draft_images set is_cover=false where draft_id=$1 and id<>$2 and is_cover', [input.draftId, image.imageId]);
+      }
+      const added = input.appendImage;
+      if (added) await client.query(`insert into products.listing_draft_images
+        (draft_id,storage_key,source,is_cover,generation_prompt,checksum,mime_type,sort_order) values ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [input.draftId, added.storageKey, added.source, added.isCover, added.generationPrompt, added.checksum, added.mimeType, added.sortOrder]);
+      await client.query('commit');
+      return this.toListingDraft(result.rows[0] as Row);
+    } catch (error) {
+      await client.query('rollback');
+      throw error;
+    } finally { client.release(); }
   }
 
-  async claimListingDraftForPublish(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined> {
-    const result = await this.pool.query(`update products.listing_drafts set status='publishing', updated_at=now() where id=$1 and admin_id=$2 and status in ('draft','ready') returning *`, [draftId, adminId]);
-    if (!result.rows[0]) return undefined;
-    return this.toListingDraft(result.rows[0] as Row);
+  async claimListingDraftForPublish(adminId: string, draftId: string, expectedVersion: number): Promise<ListingDraftRecord | undefined> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      // Serialize just the reservation, never an MTOP call. The committed
+      // publishing row excludes another draft until the outcome is recorded.
+      const account = await client.query(`select a.id from accounts.accounts a join products.listing_drafts d on d.account_id=a.id::text
+        where d.id=$1 and d.admin_id=$2 and a.deletion_started_at is null and a.status<>'disabled' for update of a`, [draftId, adminId]);
+      if (!account.rows[0]) { await client.query('rollback'); return undefined; }
+      const accountId = String(account.rows[0].id);
+      // A crashed process must not stall this account indefinitely. Retain
+      // the reservation for quota accounting and never resend that draft.
+      await client.query(`update products.listing_drafts set status='publish_unknown', error_code='PUBLISH_OUTCOME_UNKNOWN',
+        error_message='发布中断，请先在闲鱼核对商品' where account_id=$1 and status='publishing' and updated_at<now()-interval '15 minutes'`, [accountId]);
+      const result = await client.query(`update products.listing_drafts set status='publishing', updated_at=now()
+        where id=$1 and admin_id=$2 and generation_version=$3 and status in ('draft','ready') and ${this.activeListingScope}
+        and (claimed_at is null or claimed_at < now()-interval '5 minutes')
+        and not exists(select 1 from products.listing_drafts busy where busy.account_id=$4 and busy.status='publishing') returning *`,
+        [draftId, adminId, expectedVersion, accountId]);
+      await client.query('commit');
+      return result.rows[0] ? this.toListingDraft(result.rows[0] as Row) : undefined;
+    } catch (error) {
+      await client.query('rollback');
+      throw error;
+    } finally { client.release(); }
   }
 
   async addListingDraftImage(input: { adminId: string; draftId: string; storageKey?: string; source: ListingDraftImageRecord['source']; isCover?: boolean; sourceUrl?: string; sourceSeller?: string; generationPrompt?: string; checksum?: string; mimeType?: string; sortOrder?: number }): Promise<ListingDraftImageRecord> {
@@ -1629,12 +1697,12 @@ export class PostgresStore implements Store {
   }
 
   async countListingDraftsPublishedSince(adminId: string, accountId: string, dayStart: string): Promise<number> {
-    const result = await this.pool.query(`select count(*)::int as count from products.listing_drafts where admin_id=$1 and account_id=$2 and status='published' and published_at >= $3`, [adminId, accountId, dayStart]);
+    const result = await this.pool.query(`select count(*)::int as count from products.listing_drafts where account_id=$2 and status in ('published','publish_unknown') and coalesce(published_at,updated_at) >= $3 and exists(select 1 from auth.account_scopes s where s.admin_id=$1 and s.account_id::text=$2 and s.status='active')`, [adminId, accountId, dayStart]);
     return Number(result.rows[0]?.count ?? 0);
   }
 
   async getLastListingPublishAt(adminId: string, accountId: string): Promise<string | undefined> {
-    const result = await this.pool.query(`select max(published_at) as last_at from products.listing_drafts where admin_id=$1 and account_id=$2 and status='published'`, [adminId, accountId]);
+    const result = await this.pool.query(`select max(coalesce(published_at,updated_at)) as last_at from products.listing_drafts where account_id=$2 and status in ('published','publish_unknown') and exists(select 1 from auth.account_scopes s where s.admin_id=$1 and s.account_id::text=$2 and s.status='active')`, [adminId, accountId]);
     const value = result.rows[0]?.last_at;
     return value ? new Date(String(value)).toISOString() : undefined;
   }

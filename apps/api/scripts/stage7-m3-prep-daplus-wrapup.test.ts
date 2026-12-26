@@ -58,7 +58,7 @@ interface PublishFixture {
   now: { current: number };
 }
 
-async function publishFixture(options: { failFirstPublish?: boolean; failAudit?: boolean } = {}): Promise<PublishFixture> {
+async function publishFixture(options: { failFirstPublish?: boolean; failAudit?: boolean; rejectFirst?: string } = {}): Promise<PublishFixture> {
   const { failFirstPublish = false, failAudit = false } = options;
   const store = new MemoryStore();
   const storage = new MemoryObjectStorage();
@@ -76,6 +76,7 @@ async function publishFixture(options: { failFirstPublish?: boolean; failAudit?:
     async callApi(_adminId: string, _accountId: string, api: string) {
       if (api === 'mtop.taobao.idle.kgraph.property.recommend') return ok({ data: { categoryPredictResult: { catId: 'cat-1', catName: '耳机', channelCatId: 'channel-1' }, cardList: [] } });
       publishCalls.count += 1;
+      if (options.rejectFirst && publishCalls.count === 1) return { success: false, errorCode: options.rejectFirst, accountInvalid: false, cookieHeader: '' };
       if (failFirstPublish && publishCalls.count === 1) throw new Error('MTOP_DOWN');
       const itemId = `item-${publishCalls.count}`;
       publishCalls.itemIds.push(itemId);
@@ -195,26 +196,18 @@ test('stage7 N-1: a guard failure marks the key failed, so the same key retries 
   assert.equal(value.publishCalls.count, 2);
 });
 
-test('stage7 N-1: an unknown MTOP outcome leaves the key in_progress until the lease expires, then reclaims', async () => {
+test('unknown MTOP outcome blocks the draft even with another key and after lease/TTL expiry', async () => {
   const value = await publishFixture({ failFirstPublish: true });
   const draft = await generatedDraft(value);
-  await assert.rejects(value.service.publish({ ...req(value), draftId: draft.id, idempotencyKey: 'key-lease-1' }));
-  // The draft is editable again, but the key is still leased: an immediate retry is refused.
-  assert.equal((await value.service.getDraft({ adminId: value.adminId, draftId: draft.id })).draft.status, 'draft');
-  await rejectsWithCode(
-    value.service.publish({ ...req(value), draftId: draft.id, idempotencyKey: 'key-lease-1' }),
-    'IDEMPOTENCY_IN_PROGRESS', 409,
-  );
+  const publish = (idempotencyKey: string) => value.service.publish({ ...req(value), draftId: draft.id, idempotencyKey });
+  await rejectsWithCode(publish('key-lease-1'), 'PUBLISH_OUTCOME_UNKNOWN', 409);
+  assert.equal((await value.service.getDraft({ adminId: value.adminId, draftId: draft.id })).draft.status, 'publish_unknown');
+  await rejectsWithCode(publish('key-lease-1'), 'PUBLISH_OUTCOME_UNKNOWN', 409);
+  await rejectsWithCode(publish('key-new-2'), 'PUBLISH_OUTCOME_UNKNOWN', 409);
+  value.now.current += PUBLISH_IDEMPOTENCY_TTL_MS + PUBLISH_IDEMPOTENCY_LEASE_MS;
+  await rejectsWithCode(publish('key-lease-1'), 'PUBLISH_OUTCOME_UNKNOWN', 409);
+  await rejectsWithCode(publish('key-new-3'), 'PUBLISH_OUTCOME_UNKNOWN', 409);
   assert.equal(value.publishCalls.count, 1);
-  // Past the 5-minute lease the key is reclaimable and the publish succeeds.
-  value.now.current += PUBLISH_IDEMPOTENCY_LEASE_MS + 60_000;
-  const retried = await value.service.publish({ ...req(value), draftId: draft.id, idempotencyKey: 'key-lease-1' });
-  assert.equal(retried.itemId, 'item-2');
-  assert.equal(value.publishCalls.count, 2);
-  const replayed = await value.service.publish({ ...req(value), draftId: draft.id, idempotencyKey: 'key-lease-1' });
-  assert.equal(replayed.replayed, true);
-  assert.equal(replayed.itemId, 'item-2');
-  assert.equal(value.publishCalls.count, 2);
 });
 
 test('stage7 N-1: store-level claim state machine (claimed / in_progress / conflict / replay / failed / reclaim / TTL expiry)', async () => {
@@ -770,4 +763,15 @@ test('stage7 sync worker: nextDelayMs follows the planXianyuChatRefresh day/nigh
 
 test('stage7: daily cap constant is still 10 (stage 5 guard untouched)', () => {
   assert.equal(AUTO_LISTING_DAILY_LIMIT, 10);
+});
+
+test('proven unsent and rejected MTOP operations unlock the editable draft', async () => {
+  for (const code of ['MTOP_WRITE_PAUSED', 'CREDENTIAL_MISSING', 'MTOP_TOKEN_MISSING', 'MTOP_PERMISSION_DENIED']) {
+    const f = await publishFixture({ rejectFirst: code });
+    const draft = await generatedDraft(f);
+    const input = { ...req(f), draftId: draft.id, idempotencyKey: 'safe-retry' };
+    await assert.rejects(f.service.publish(input));
+    assert.equal((await f.service.getDraft(input)).draft.status, 'draft');
+    assert.equal((await f.service.publish(input)).draft.status, 'published');
+  }
 });

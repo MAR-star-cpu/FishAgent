@@ -1,3 +1,4 @@
+import { accountArtifactKey } from './object-storage.js';
 import { auditDedupeKey, cleanupBatchLimit, quarantineDedupeKey } from './record-retention-policy.js';
 import { isRecoverableAutomationSkip, isRecoverableManualRetryFailure } from './product-automation-execution-policy.js';
 import { messageConnectionStatus } from './account-connection.js';
@@ -395,9 +396,12 @@ export class MemoryStore implements Store {
     if (input.status === 'connected' && !wasConnected) for (const job of this.paymentEvents.values()) if (job.accountId === input.accountId && (job.status === 'pending' || job.status === 'resolve_pending') && job.lastError === 'XIANYU_IM_NOT_READY') job.nextAttemptAt = new Date().toISOString();
   }
   async withAccountArtifactWrite<T>(key: string, work: () => Promise<T>): Promise<T> {
-    const match = /^(coupons|products)\/([0-9a-f-]{36})\//i.exec(key);
-    if (!match) throw new Error('ACCOUNT_ARTIFACT_KEY_INVALID');
-    const owner = match[1] === 'coupons' ? match[2] : this.products.get(match[2])?.accountId;
+    const { namespace, id } = accountArtifactKey(key);
+    const owner = namespace === 'products'
+      ? this.products.get(id)?.accountId
+      : namespace === 'auto-listing'
+        ? this.listingDrafts.get(id)?.accountId
+        : id;
     if (!owner) throw new Error('ACCOUNT_ARTIFACT_OWNER_MISSING');
     return this.withAccountWriteGuard(owner, work);
   }
@@ -422,7 +426,7 @@ export class MemoryStore implements Store {
     const credential = this.credentials.get(accountId);
     if (credential) credential.status = 'revoked';
     await Promise.allSettled([...(this.artifactWrites.get(accountId) ?? [])]);
-    await cleanup?.({ accountId, productIds: [...this.products.values()].filter(row => row.accountId === accountId).map(row => row.id), loginSessionIds: [...this.loginSessions.values()].filter(row => row.accountId === accountId).map(row => row.id) });
+    await cleanup?.({ accountId, listingDraftIds: [...this.listingDrafts.values()].filter(row => row.accountId === accountId).map(row => row.id), productIds: [...this.products.values()].filter(row => row.accountId === accountId).map(row => row.id), loginSessionIds: [...this.loginSessions.values()].filter(row => row.accountId === accountId).map(row => row.id) });
     purgeMemoryRepairAccount(this, accountId);
     purgeMemoryAccount(this as unknown as Record<string, unknown>, accountId);
     return { ...account };
@@ -1096,21 +1100,28 @@ export class MemoryStore implements Store {
   }
 
   // Stage 5 M1: auto-listing drafts (migration 086).
+  private listingScope(draft: ListingDraftRecord): boolean {
+    return this.accounts.get(draft.accountId)?.status !== 'disabled' &&
+      [...this.scopes.values()].some(scope => scope.accountId === draft.accountId && scope.adminId === draft.adminId &&
+        scope.status === 'active' && (!scope.expiresAt || Date.parse(scope.expiresAt) > Date.now()));
+  }
+
   private listingDraftView(draft: ListingDraftRecord): ListingDraftRecord {
     return { ...draft, prompt: structuredClone(draft.prompt), sellingPoints: draft.sellingPoints ? [...draft.sellingPoints] : undefined, referenceSummary: draft.referenceSummary ? structuredClone(draft.referenceSummary) : undefined, warnings: [...draft.warnings] };
   }
 
-  async createListingDraft(input: { adminId: string; accountId: string; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord> {
+  async createListingDraft(input: { adminId: string; accountId: string; holdForUpload?: boolean; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const now = new Date().toISOString();
     const draft: ListingDraftRecord = { id: createId(), adminId: input.adminId, accountId: input.accountId, prompt: structuredClone(input.prompt), referenceSummary: input.referenceSummary ? structuredClone(input.referenceSummary) : undefined, warnings: [], status: 'generating', generationVersion: 1, imageGenerationCount: 0, createdAt: now, updatedAt: now };
     this.listingDrafts.set(draft.id, draft);
+    if (input.holdForUpload) this.listingDraftClaims.set(draft.id, now);
     return this.listingDraftView(draft);
   }
 
   async getListingDraft(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined> {
     const draft = this.listingDrafts.get(draftId);
-    if (!draft || draft.adminId !== adminId) return undefined;
+    if (!draft || draft.adminId !== adminId || !this.listingScope(draft)) return undefined;
     return this.listingDraftView(draft);
   }
 
@@ -1118,7 +1129,7 @@ export class MemoryStore implements Store {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
     const filtered = [...this.listingDrafts.values()].filter((draft) => {
-      if (draft.adminId !== adminId) return false;
+      if (draft.adminId !== adminId || !this.listingScope(draft)) return false;
       if (query.accountId && draft.accountId !== query.accountId) return false;
       if (query.status && draft.status !== query.status) return false;
       return true;
@@ -1128,28 +1139,54 @@ export class MemoryStore implements Store {
   }
 
   async listGeneratingListingDrafts(limit: number): Promise<ListingDraftRecord[]> {
-    return [...this.listingDrafts.values()].filter((draft) => draft.status === 'generating').sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)).slice(0, Math.max(1, limit)).map((draft) => this.listingDraftView(draft));
+    return [...this.listingDrafts.values()].filter((draft) => draft.status === 'generating' && this.listingScope(draft)).sort((a, b) => (this.listingDraftClaims.get(a.id) ?? '').localeCompare(this.listingDraftClaims.get(b.id) ?? '') || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)).slice(0, Math.max(1, limit)).map((draft) => this.listingDraftView(draft));
   }
 
-  async claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<boolean> {
+  async getGeneratingListingDraft(draftId: string): Promise<ListingDraftRecord | undefined> {
     const draft = this.listingDrafts.get(draftId);
-    if (!draft || draft.status !== 'generating') return false;
-    const claimedAt = this.listingDraftClaims.get(draftId);
-    if (claimedAt && Date.now() - Date.parse(claimedAt) < leaseMs) return false;
-    this.listingDraftClaims.set(draftId, new Date().toISOString());
-    return true;
+    return draft?.status === 'generating' && this.listingScope(draft) ? this.listingDraftView(draft) : undefined;
   }
 
-  async updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null; imageGenerationCount?: number } }): Promise<ListingDraftRecord | undefined> {
+  async claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<number | undefined> {
+    const draft = this.listingDrafts.get(draftId);
+    if (!draft || draft.status !== 'generating' || !this.listingScope(draft)) return undefined;
+    const claimedAt = this.listingDraftClaims.get(draftId);
+    if (claimedAt && Date.now() - Date.parse(claimedAt) < leaseMs) return undefined;
+    if (claimedAt) draft.generationVersion++;
+    this.listingDraftClaims.set(draftId, new Date().toISOString());
+    return draft.generationVersion;
+  }
+
+  async updateListingDraft(input: import('./domain.js').ListingDraftUpdate): Promise<ListingDraftRecord | undefined> {
     const draft = this.listingDrafts.get(input.draftId);
-    if (!draft || draft.adminId !== input.adminId) return undefined;
-    if (input.expectedGenerationVersion !== undefined && input.expectedGenerationVersion !== draft.generationVersion) throw new Error('LISTING_DRAFT_VERSION_CONFLICT');
+    if (!draft || draft.adminId !== input.adminId || !this.listingScope(draft)) return undefined;
+    const claimedAt = this.listingDraftClaims.get(input.draftId);
+    if ((input.expectedGenerationVersion !== undefined && input.expectedGenerationVersion !== draft.generationVersion) ||
+        (input.expectedStatus !== undefined && input.expectedStatus !== draft.status) ||
+        (input.expectedImageGenerationCount !== undefined && input.expectedImageGenerationCount !== draft.imageGenerationCount) ||
+        (input.imageLeaseBefore && claimedAt && claimedAt >= input.imageLeaseBefore)) {
+      if (input.expectedGenerationVersion !== undefined) throw new Error('LISTING_DRAFT_VERSION_CONFLICT');
+      return undefined;
+    }
+    if (input.imagePatch) {
+      const image = this.listingDraftImages.get(input.imagePatch.imageId);
+      if (!image || image.draftId !== draft.id) throw new Error('LISTING_DRAFT_IMAGE_NOT_FOUND');
+      const { imageId, ...fields } = input.imagePatch;
+      if (fields.isCover) for (const other of this.listingDraftImages.values()) {
+        if (other.draftId === draft.id && other.id !== imageId) other.isCover = false;
+      }
+      Object.assign(image, Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)));
+    }
+    if (input.appendImage) {
+      const id = createId();
+      this.listingDraftImages.set(id, { ...input.appendImage, id, draftId: draft.id, createdAt: new Date().toISOString() });
+    }
     const patch = input.patch;
     if (patch.title !== undefined) draft.title = patch.title;
     if (patch.sellingPoints !== undefined) draft.sellingPoints = patch.sellingPoints ? [...patch.sellingPoints] : undefined;
     if (patch.description !== undefined) draft.description = patch.description;
     if (patch.priceMinor !== undefined) draft.priceMinor = patch.priceMinor;
-    if (patch.originalPriceMinor !== undefined) draft.originalPriceMinor = patch.originalPriceMinor;
+    if (patch.originalPriceMinor !== undefined) draft.originalPriceMinor = patch.originalPriceMinor ?? undefined;
     if (patch.priceReason !== undefined) draft.priceReason = patch.priceReason;
     if (patch.categoryCode !== undefined) draft.categoryCode = patch.categoryCode;
     if (patch.referenceSummary !== undefined) draft.referenceSummary = patch.referenceSummary ? structuredClone(patch.referenceSummary) : undefined;
@@ -1170,10 +1207,19 @@ export class MemoryStore implements Store {
     return this.listingDraftView(draft);
   }
 
-  async claimListingDraftForPublish(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined> {
+  async claimListingDraftForPublish(adminId: string, draftId: string, expectedVersion: number): Promise<ListingDraftRecord | undefined> {
     const draft = this.listingDrafts.get(draftId);
-    if (!draft || draft.adminId !== adminId) return undefined;
-    if (draft.status !== 'draft' && draft.status !== 'ready') return undefined;
+    if (!draft || draft.adminId !== adminId || !this.listingScope(draft)) return undefined;
+    if ((draft.status !== 'draft' && draft.status !== 'ready') || draft.generationVersion !== expectedVersion) return undefined;
+    const imageClaim = this.listingDraftClaims.get(draftId);
+    if (imageClaim && Date.now() - Date.parse(imageClaim) < 5 * 60_000) return undefined;
+    for (const other of this.listingDrafts.values()) {
+      if (other.accountId !== draft.accountId || other.status !== 'publishing') continue;
+      if (Date.now() - Date.parse(other.updatedAt) < 15 * 60_000) return undefined;
+      other.status = 'publish_unknown';
+      other.errorCode = 'PUBLISH_OUTCOME_UNKNOWN';
+      other.errorMessage = '发布中断，请先在闲鱼核对商品';
+    }
     draft.status = 'publishing';
     draft.updatedAt = new Date().toISOString();
     return this.listingDraftView(draft);
@@ -1181,7 +1227,7 @@ export class MemoryStore implements Store {
 
   async addListingDraftImage(input: { adminId: string; draftId: string; storageKey?: string; source: ListingDraftImageRecord['source']; isCover?: boolean; sourceUrl?: string; sourceSeller?: string; generationPrompt?: string; checksum?: string; mimeType?: string; sortOrder?: number }): Promise<ListingDraftImageRecord> {
     const draft = this.listingDrafts.get(input.draftId);
-    if (!draft || draft.adminId !== input.adminId) throw new Error('LISTING_DRAFT_NOT_FOUND');
+    if (!draft || draft.adminId !== input.adminId || !this.listingScope(draft)) throw new Error('LISTING_DRAFT_NOT_FOUND');
     const now = new Date().toISOString();
     const image: ListingDraftImageRecord = { id: createId(), draftId: input.draftId, storageKey: input.storageKey, source: input.source, isCover: input.isCover ?? false, sourceUrl: input.sourceUrl, sourceSeller: input.sourceSeller, generationPrompt: input.generationPrompt, checksum: input.checksum, mimeType: input.mimeType, sortOrder: input.sortOrder ?? 0, createdAt: now };
     this.listingDraftImages.set(image.id, image);
@@ -1190,13 +1236,13 @@ export class MemoryStore implements Store {
 
   async listListingDraftImages(adminId: string, draftId: string): Promise<ListingDraftImageRecord[]> {
     const draft = this.listingDrafts.get(draftId);
-    if (!draft || draft.adminId !== adminId) return [];
+    if (!draft || draft.adminId !== adminId || !this.listingScope(draft)) return [];
     return [...this.listingDraftImages.values()].filter((image) => image.draftId === draftId).sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)).map((image) => ({ ...image }));
   }
 
   async updateListingDraftImage(input: { adminId: string; draftId: string; imageId: string; patch: { isCover?: boolean; sortOrder?: number; storageKey?: string; checksum?: string; generationPrompt?: string; mimeType?: string } }): Promise<ListingDraftImageRecord | undefined> {
     const draft = this.listingDrafts.get(input.draftId);
-    if (!draft || draft.adminId !== input.adminId) return undefined;
+    if (!draft || draft.adminId !== input.adminId || !this.listingScope(draft)) return undefined;
     const image = this.listingDraftImages.get(input.imageId);
     if (!image || image.draftId !== input.draftId) return undefined;
     if (input.patch.isCover !== undefined) image.isCover = input.patch.isCover;
@@ -1209,12 +1255,14 @@ export class MemoryStore implements Store {
   }
 
   async countListingDraftsPublishedSince(adminId: string, accountId: string, dayStart: string): Promise<number> {
-    return [...this.listingDrafts.values()].filter((draft) => draft.adminId === adminId && draft.accountId === accountId && draft.status === 'published' && draft.publishedAt && draft.publishedAt >= dayStart).length;
+    if (!(await this.hasAccountScope(adminId, accountId))) return 0;
+    return [...this.listingDrafts.values()].filter(draft => draft.accountId === accountId && ['published','publish_unknown'].includes(draft.status) && (draft.publishedAt ?? draft.updatedAt) >= dayStart).length;
   }
 
   async getLastListingPublishAt(adminId: string, accountId: string): Promise<string | undefined> {
-    const published = [...this.listingDrafts.values()].filter((draft) => draft.adminId === adminId && draft.accountId === accountId && draft.status === 'published' && draft.publishedAt).sort((a, b) => (b.publishedAt ?? '').localeCompare(a.publishedAt ?? ''));
-    return published[0]?.publishedAt;
+    if (!(await this.hasAccountScope(adminId, accountId))) return undefined;
+    return [...this.listingDrafts.values()].filter(draft => draft.accountId === accountId && ['published','publish_unknown'].includes(draft.status))
+      .map(draft => draft.publishedAt ?? draft.updatedAt).sort().at(-1);
   }
 
   /**

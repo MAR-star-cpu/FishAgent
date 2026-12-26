@@ -7,7 +7,7 @@ const quote = (value: string) => `"${value.replaceAll('"', '""')}"`;
 const tableName = (key: string) => key.split('.').map(quote).join('.');
 type Edge = { child: string; parent: string; columns: string[]; references: string[] };
 
-export interface AccountDeletionResources { accountId: string; productIds: string[]; loginSessionIds: string[] }
+export interface AccountDeletionResources { accountId: string; productIds: string[]; listingDraftIds: string[]; loginSessionIds: string[] }
 export type AccountDeletionCleanup = (resources: AccountDeletionResources) => Promise<void>;
 
 export async function purgeAccountRows(client: PoolClient, accountId: string): Promise<void> {

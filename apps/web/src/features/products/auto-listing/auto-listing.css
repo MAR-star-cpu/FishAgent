@@ -26,6 +26,8 @@
   gap: 16px;
 }
 
+.auto-listing-head > button { flex-shrink: 0; white-space: nowrap; }
+
 .auto-listing-head h2 {
   margin: 0 0 4px;
   font-size: 20px;
@@ -219,4 +221,36 @@
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 4px;
+}
+
+.auto-listing-recent {
+  border: 1px solid var(--border, #cbd5e1);
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.auto-listing-recent summary { cursor: pointer; font-weight: 600; }
+.auto-listing-recent > button {
+  display: flex;
+  gap: 12px;
+  width: 100%;
+  justify-content: space-between;
+  padding: 10px 0;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border, #cbd5e1);
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+.auto-listing-recent > button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.auto-listing-recent > button small { flex-shrink: 0; color: var(--text-muted, #64748b); }
+.auto-listing-review-fields { min-width: 0; padding: 0; margin: 0; border: none; }
+.auto-listing-sheet { box-sizing: border-box; min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .auto-listing-overlay { padding: 12px 8px; }
+  .auto-listing-sheet { padding: 16px; }
+  .auto-listing-grid { grid-template-columns: minmax(0,1fr); }
+  .auto-listing-steps { gap: 4px; }
+  .auto-listing-steps li { padding: 6px 4px; border-radius: 8px; font-size: 12px; }
 }
