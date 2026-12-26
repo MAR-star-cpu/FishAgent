@@ -1,4 +1,4 @@
-export type ListingDraftStatus = 'generating' | 'draft' | 'ready' | 'publishing' | 'published' | 'failed' | 'archived';
+export type ListingDraftStatus = 'generating' | 'draft' | 'ready' | 'publishing' | 'publish_unknown' | 'published' | 'failed' | 'archived';
 export type ListingDraftImageSource = 'own' | 'ai' | 'reference';
 
 export interface ListingDraftImageVM {
@@ -77,13 +77,15 @@ export interface ListingDraftPatch {
   sellingPoints?: string[];
   description?: string;
   priceMinor?: number;
-  originalPriceMinor?: number;
+  originalPriceMinor?: number | null;
   priceReason?: string;
   categoryCode?: string;
   imagePatch?: { imageId: string; isCover?: boolean; sortOrder?: number };
 }
 
 export interface ListingDraftPublishInput {
+  expectedGenerationVersion?: number;
+  specOverrides?: Array<{ propertyId: string; propertyName: string; text: string; catId: string; catName: string; channelCatId: string }>;
   imageIds?: string[];
   confirmPriceDeviation?: boolean;
   categoryCode?: string;

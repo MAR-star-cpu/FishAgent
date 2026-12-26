@@ -1,11 +1,6 @@
-import type {
-  AccountRecord,
-  ConversationRecord,
-  CouponBatchRecord,
-  OrderRecord,
-  ProductRecord,
-  Store,
-} from './domain.js';
+import type { AccountRecord, ConversationRecord, Store } from './domain.js';
+import type { DashboardBucket, DashboardMetrics } from './dashboard-metrics.js';
+import { messageConnectionStatus } from './account-connection.js';
 import { ServiceError } from './services.js';
 
 export interface DashboardTrendPoint {
@@ -13,6 +8,8 @@ export interface DashboardTrendPoint {
   orderAmount: number;
   salesAmount: number;
   autoProcessRate: number;
+  autoDeliveryAttempts: number;
+  autoDeliverySuccesses: number;
 }
 
 export type DashboardRange = 'today' | '3d' | '7d' | '1m' | 'custom';
@@ -29,6 +26,8 @@ export interface DashboardSnapshot {
   todayOrderAmount: number;
   selectedRangeSales: number;
   autoProcessRate: number;
+  autoDeliveryAttempts: number;
+  autoDeliverySuccesses: number;
   pendingManualCount: number;
   trend: DashboardTrendPoint[];
   health: Array<{ label: string; value: string; tone: 'ok' | 'warn' | 'danger' | 'info' | 'gray' }>;
@@ -39,7 +38,6 @@ export interface DashboardSnapshot {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
-const DASHBOARD_PAGE_SIZE = 1_000;
 const ACTIVITY_LIMIT = 8;
 const RISK_LIMIT = 8;
 const DASHBOARD_RANGES: readonly DashboardRange[] = ['today', '3d', '7d', '1m', 'custom'];
@@ -60,66 +58,52 @@ export class DashboardService {
     const accountId = resolvedQuery.accountId?.trim();
     if (!accountId) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required for dashboard snapshot');
     if (!(await this.store.hasAccountScope(adminId, accountId))) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
-    const [accountsResult, productsResult, ordersResult, couponsResult, conversationsResult] = await Promise.all([
-      this.store.listAccounts(adminId, { accountId, page: 1, pageSize: DASHBOARD_PAGE_SIZE }),
-      this.store.listProducts(adminId, { accountId, page: 1, pageSize: DASHBOARD_PAGE_SIZE, sortBy: 'updatedAt', sortOrder: 'desc' }),
-      this.store.listOrders(adminId, { accountId, page: 1, pageSize: DASHBOARD_PAGE_SIZE, sortBy: 'createdAt', sortOrder: 'desc' }),
-      this.store.listCouponBatches(adminId, { accountId, page: 1, pageSize: DASHBOARD_PAGE_SIZE }),
-      this.store.listConversations(adminId, { accountId, limit: DASHBOARD_PAGE_SIZE }),
-    ]);
-
-    const accounts = accountsResult.items;
-    const products = productsResult.items;
-    const orders = ordersResult.items;
-    const coupons = couponsResult.items;
-    const conversations = conversationsResult.items;
-
     const trendWindow = resolveTrendWindow(now, resolvedQuery);
-    const trend = buildTrend(orders, trendWindow);
-    const selectedRangeSalesOrders = orders.filter((order) => {
-      const createdAt = parseTime(order.createdAt);
-      return order.paymentStatus === 'paid' && createdAt >= trendWindow.start && createdAt < trendWindow.end;
-    });
-    const todayStart = startOfUtcDay(now);
-    const todayOrders = orders.filter((order) => parseTime(order.createdAt) >= todayStart);
-    const todayPaidOrders = todayOrders.filter((order) => order.paymentStatus === 'paid');
-    const paidOrders = orders.filter((order) => order.paymentStatus === 'paid');
-    const pendingManualCount = countPendingManual(orders, accounts, conversations);
-
+    const bucketMs = trendWindow.granularity === 'hour' ? HOUR_MS : DAY_MS;
+    const [account, metrics, coupons, conversationsResult, reply] = await Promise.all([
+      this.store.getAccount(adminId, accountId),
+      this.store.dashboardMetrics(adminId, { accountId, todayStart: startOfUtcDay(now), start: trendWindow.start, end: trendWindow.end, bucketMs }),
+      this.store.listCouponBatches(adminId, { accountId, page: 1, pageSize: 1, status: 'active' }),
+      this.store.listConversations(adminId, { accountId, limit: ACTIVITY_LIMIT, unreadOnly: true }),
+      this.store.getAutoReplyAgentConfig(adminId, accountId),
+    ]);
+    if (!account) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
+    const trend: DashboardTrendPoint[] = [];
+    let selectedMinor = 0;
+    for (let at = trendWindow.start, k = 0; at < trendWindow.end; at += bucketMs, k++) {
+      const bucket = metrics.buckets[k];
+      selectedMinor += bucket?.salesMinor ?? 0;
+      const date = new Date(at);
+      trend.push({
+        label: trendWindow.granularity === 'hour' ? hourLabel(date) : dayLabel(date, trendWindow.dayCount),
+        orderAmount: (bucket?.orderMinor ?? 0) / 100,
+        salesAmount: (bucket?.salesMinor ?? 0) / 100,
+        ...automationRate(bucket),
+      });
+    }
+    const needsAttention = ['expired', 'disconnected', 'degraded', 'verification_required'].includes(account.status)
+      || (account.status === 'connected' && messageConnectionStatus(account, now.getTime()) === 'offline');
+    const accountRisks = needsAttention ? [account] : [];
     return {
-      totalSales: round(sumMajorUnits(paidOrders)),
-      todayOrderAmount: round(sumMajorUnits(todayPaidOrders)),
-      selectedRangeSales: round(sumMajorUnits(selectedRangeSalesOrders)),
-      autoProcessRate: autoProcessRate(todayOrders),
-      pendingManualCount,
+      totalSales: metrics.totalSalesMinor / 100,
+      todayOrderAmount: metrics.today.salesMinor / 100,
+      selectedRangeSales: selectedMinor / 100,
+      ...automationRate(metrics.today),
+      pendingManualCount: metrics.pendingCount + metrics.unreadCount + accountRisks.length,
       trend,
-      health: buildHealth(accounts, coupons),
-      productRank: buildProductRank(products, orders),
-      recentActivity: buildRecentActivity(orders, conversations, now),
-      riskTodos: buildRiskTodos(accounts, orders, conversations),
+      health: buildHealth(account, coupons.total > 0, now, reply?.enabled),
+      productRank: buildProductRank(metrics.rank),
+      recentActivity: buildRecentActivity(metrics.recent, conversationsResult.items, now),
+      riskTodos: buildRiskTodos(accountRisks, metrics.pending, conversationsResult.items),
     };
   }
 }
 
-function buildTrend(orders: OrderRecord[], window: ReturnType<typeof resolveTrendWindow>): DashboardTrendPoint[] {
-  const points: DashboardTrendPoint[] = [];
-  const bucketMs = window.granularity === 'hour' ? HOUR_MS : DAY_MS;
-  for (let bucketStart = window.start; bucketStart < window.end; bucketStart += bucketMs) {
-    const bucketEnd = Math.min(bucketStart + bucketMs, window.end);
-    const bucketOrders = orders.filter((order) => {
-      const createdAt = parseTime(order.createdAt);
-      return createdAt >= bucketStart && createdAt < bucketEnd;
-    });
-    const paidBucketOrders = bucketOrders.filter((order) => order.paymentStatus === 'paid');
-    const date = new Date(bucketStart);
-    points.push({
-      label: window.granularity === 'hour' ? hourLabel(date) : dayLabel(date, window.dayCount),
-      orderAmount: round(sumMajorUnits(bucketOrders)),
-      salesAmount: round(sumMajorUnits(paidBucketOrders)),
-      autoProcessRate: autoProcessRate(bucketOrders),
-    });
-  }
-  return points;
+function automationRate(bucket?: DashboardBucket) {
+  const autoDeliveryAttempts = bucket?.attempts ?? 0;
+  const autoDeliverySuccesses = bucket?.successes ?? 0;
+  return { autoDeliveryAttempts, autoDeliverySuccesses,
+    autoProcessRate: autoDeliveryAttempts ? round(autoDeliverySuccesses * 100 / autoDeliveryAttempts, 1) : 0 };
 }
 
 function resolveTrendWindow(now: Date, query: DashboardQuery): { start: number; end: number; granularity: 'hour' | 'day'; dayCount: number } {
@@ -152,56 +136,38 @@ function parseBoundary(value: string, endOfDate: boolean): number {
   return parsed;
 }
 
-function buildHealth(accounts: AccountRecord[], coupons: CouponBatchRecord[]): DashboardSnapshot['health'] {
-  const connected = accounts.filter((account) => account.status === 'connected').length;
-  const degraded = accounts.filter((account) => account.status === 'degraded' || account.status === 'expired' || account.status === 'verification_required' || account.status === 'disconnected').length;
-  const configured = coupons.some((batch) => batch.status === 'active');
+function buildHealth(account: AccountRecord, hasCoupons: boolean, now: Date, replyEnabled?: boolean): DashboardSnapshot['health'] {
+  const connection = messageConnectionStatus(account, now.getTime());
+  const value = account.status === 'verification_required' ? '需验证'
+    : account.status === 'disabled' ? '已停用' : ({ online: '在线', offline: '已断开', connecting: '连接中', expired: '登录已过期', unknown: '待确认' })[connection];
   return [
-    { label: '监听心跳', value: connected > 0 ? '正常' : degraded > 0 ? '需授权' : '待连接', tone: connected > 0 ? 'ok' : degraded > 0 ? 'warn' : 'gray' },
-    { label: '自动回复策略', value: '已配置', tone: 'info' },
-    { label: '虚拟发货', value: configured ? '配置已就绪' : '待配置', tone: configured ? 'ok' : 'warn' },
-    { label: '凭证边界', value: '管理员可管理', tone: 'warn' },
+    { label: '消息连接', value, tone: connection === 'online' ? 'ok' : connection === 'connecting' ? 'info' : 'warn' },
+    { label: '自动回复', value: replyEnabled === undefined ? '使用默认设置' : replyEnabled ? '已启用' : '已关闭', tone: 'info' },
+    { label: '卡券批次', value: hasCoupons ? '有启用批次' : '暂无启用批次', tone: hasCoupons ? 'ok' : 'gray' },
   ];
 }
 
-function buildProductRank(products: ProductRecord[], orders: OrderRecord[]): DashboardSnapshot['productRank'] {
-  const ordersByProduct = new Map<string, number>();
-  const ordersByTitle = new Map<string, number>();
-  for (const order of orders) {
-    if (order.productId) ordersByProduct.set(order.productId, (ordersByProduct.get(order.productId) ?? 0) + 1);
-    ordersByTitle.set(order.itemTitle, (ordersByTitle.get(order.itemTitle) ?? 0) + 1);
-  }
-
-  return [...products]
-    .map((product) => {
-      const orderCount = ordersByProduct.get(product.id) ?? ordersByTitle.get(product.title) ?? 0;
-      const published = product.status === 'published' || product.status === 'ready';
-      const hasDeliveryConfig = (product.couponBatches?.length ?? 0) > 0;
-      const ready = published && hasDeliveryConfig;
-      return {
-        orderCount,
-        updatedAt: product.updatedAt,
-        row: {
-          title: product.title,
-          subtitle: `虚拟资源 · ${hasDeliveryConfig ? '交付配置已就绪' : '待配置交付内容'}`,
-          orders: String(orderCount),
-          deliveryConfig: hasDeliveryConfig ? '已就绪' as const : '待配置' as const,
-          status: ready ? '可交付' : published ? '待配置' : '未发布',
-          tone: ready ? 'ok' as const : published ? 'warn' as const : 'gray' as const,
-        },
-      };
-    })
-    .sort((left, right) => right.orderCount - left.orderCount || right.updatedAt.localeCompare(left.updatedAt) || left.row.title.localeCompare(right.row.title))
-    .slice(0, 5)
-    .map((entry) => entry.row);
+function buildProductRank(products: DashboardMetrics['rank']): DashboardSnapshot['productRank'] {
+  return products.map(product => {
+    const published = product.status === 'published' || product.status === 'ready';
+    const ready = published && product.configured;
+    return {
+      title: product.title,
+      subtitle: `虚拟资源 · ${product.configured ? '交付配置已就绪' : '待配置交付内容'}`,
+      orders: String(product.count),
+      deliveryConfig: product.configured ? '已就绪' : '待配置',
+      status: ready ? '可交付' : published ? '待配置' : '未发布',
+      tone: ready ? 'ok' : published ? 'warn' : 'gray',
+    };
+  });
 }
 
-function buildRecentActivity(orders: OrderRecord[], conversations: ConversationRecord[], now: Date): DashboardSnapshot['recentActivity'] {
+function buildRecentActivity(orders: DashboardMetrics['recent'], conversations: ConversationRecord[], now: Date): DashboardSnapshot['recentActivity'] {
   const activity = [
     ...orders.map((order) => {
       const status = order.deliveryStatus === 'delivered' ? '已发货' : order.deliveryStatus === 'failed' ? '发货失败' : '待处理';
       const tone = order.deliveryStatus === 'delivered' ? 'ok' as const : order.deliveryStatus === 'failed' ? 'danger' as const : 'warn' as const;
-      return { at: parseTime(order.updatedAt || order.createdAt), time: formatTime(order.updatedAt || order.createdAt), text: `订单 ${order.orderNo} ${status}`, status, tone, href: '/orders' };
+      return { at: parseTime(order.updatedAt), time: formatTime(order.updatedAt), text: `订单 ${order.orderNo} ${status}`, status, tone, href: '/orders' };
     }),
     ...conversations.filter((conversation) => conversation.unreadCount > 0).map((conversation) => ({
       at: parseTime(conversation.lastMessageAt || conversation.updatedAt),
@@ -216,13 +182,18 @@ function buildRecentActivity(orders: OrderRecord[], conversations: ConversationR
   return activity.filter((item) => item.at >= cutoff).sort((left, right) => right.at - left.at).slice(0, ACTIVITY_LIMIT).map(({ at: _at, ...item }) => item);
 }
 
-function buildRiskTodos(accounts: AccountRecord[], orders: OrderRecord[], conversations: ConversationRecord[]): DashboardSnapshot['riskTodos'] {
+function buildRiskTodos(accounts: AccountRecord[], orders: DashboardMetrics['pending'], conversations: ConversationRecord[]): DashboardSnapshot['riskTodos'] {
   const todos: DashboardSnapshot['riskTodos'] = [];
-  for (const account of accounts.filter((item) => ['expired', 'disconnected', 'degraded', 'verification_required'].includes(item.status))) {
+  for (const account of accounts) {
     const risk = account.status === 'verification_required';
+    if (!risk && account.status !== 'expired') {
+      todos.push({ id: `account-${account.id}`, title: `${account.displayName || account.sellerRef} 消息连接异常`,
+        detail: '请在账号管理中查看最近心跳和重连状态。', severity: 'medium', href: '/accounts' });
+      continue;
+    }
     todos.push({ id: `account-${account.id}`, title: `${account.displayName || account.sellerRef} ${risk ? '需要安全验证' : '需要重新授权'}`, detail: risk ? `闲鱼触发风控（${account.riskCode ?? '验证要求'}），请检查账号。` : '登录态不可用，消息监听与自动处理可能已暂停。', severity: risk || account.status === 'expired' ? 'high' : 'medium', href: '/accounts' });
   }
-  for (const order of orders.filter((item) => item.paymentStatus === 'paid' && ['pending', 'partially_delivered', 'failed'].includes(item.deliveryStatus))) {
+  for (const order of orders) {
     const failed = order.deliveryStatus === 'failed';
     todos.push({ id: `order-${order.id}`, title: `${order.itemTitle} ${failed ? '发货失败' : '待人工处理'}`, detail: failed ? (order.deliveryFailReason || '外部发货未成功，需要复核。') : '订单已付款但还没有完成交付。', severity: failed ? 'high' : 'medium', href: '/orders' });
   }
@@ -230,22 +201,6 @@ function buildRiskTodos(accounts: AccountRecord[], orders: OrderRecord[], conver
     todos.push({ id: `conversation-${conversation.id}`, title: `${conversation.buyerDisplayName || conversation.buyerRef} 有待回复消息`, detail: `${conversation.unreadCount} 条消息等待处理。`, severity: 'low', href: '/messages' });
   }
   return todos.slice(0, RISK_LIMIT);
-}
-
-function countPendingManual(orders: OrderRecord[], accounts: AccountRecord[], conversations: ConversationRecord[]): number {
-  return orders.filter((order) => order.paymentStatus === 'paid' && order.deliveryStatus !== 'delivered' && order.deliveryStatus !== 'cancelled').length
-    + accounts.filter((account) => ['expired', 'disconnected', 'degraded', 'verification_required'].includes(account.status)).length
-    + conversations.filter((conversation) => conversation.unreadCount > 0).length;
-}
-
-function autoProcessRate(orders: OrderRecord[]): number {
-  const actionable = orders.filter((order) => order.paymentStatus === 'paid' && order.deliveryStatus !== 'cancelled');
-  if (actionable.length === 0) return 0;
-  return round((actionable.filter((order) => order.deliveryStatus === 'delivered').length / actionable.length) * 100, 1);
-}
-
-function sumMajorUnits(orders: OrderRecord[]): number {
-  return orders.reduce((sum, order) => sum + Number(order.amountMinor || 0) / 100, 0);
 }
 
 function startOfUtcDay(date: Date): number {

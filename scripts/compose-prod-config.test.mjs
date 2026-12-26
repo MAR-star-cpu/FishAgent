@@ -26,3 +26,15 @@ test('compose.prod.yml DATABASE_URL follows POSTGRES_DB / POSTGRES_USER (stage 8
   assert.match(content, /POSTGRES_DB: \$\{POSTGRES_DB\}/);
   assert.match(content, /POSTGRES_USER: \$\{POSTGRES_USER\}/);
 });
+
+test('default Compose passes the sync, retention and generation settings through to API and worker', async () => {
+  const source = await readFile(path.join(root, 'docker-compose.yml'), 'utf8');
+  for (const service of ['api', 'worker']) {
+    const block = source.split('\n  ' + service + ':')[1].split(/\n  [a-z-]+:/)[0];
+    for (const key of ['CONVERSATION_SYNC_WORKER_ENABLED', 'CONVERSATION_SYNC_RECENT_CONVERSATIONS', 'CONVERSATION_SYNC_REMOTE_MESSAGE_LIMIT',
+      'CONVERSATION_SYNC_MESSAGE_COMPARE_INTERVAL_MS', 'MESSAGE_RETENTION_DAYS', 'AUTO_LISTING_GENERATION_WORKER_ENABLED',
+      'AUTO_LISTING_GENERATION_WORKER_POLL_MS', 'AUTO_LISTING_GENERATION_WORKER_BATCH_SIZE']) {
+      assert.ok(block.includes(key + ': ${' + key + ':-'), service + ' must pass ' + key);
+    }
+  }
+});

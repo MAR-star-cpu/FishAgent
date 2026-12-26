@@ -1,3 +1,4 @@
+import { verifyCatalogVisibility } from './review-catalog-visibility.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { MemoryStore } from '../src/store-memory.js';
@@ -134,4 +135,9 @@ test('stage4: SKU create/list/update/archive with duplicate-code and coupon-batc
   assert.deepEqual((await value.service.listSkus(value.admin.id, product.id, true)).map((item) => item.id), [sku.id]);
   const restored = await value.service.updateSku({ ...req(value), productId: product.id, skuId: sku.id, patch: { status: 'active' } });
   assert.equal(restored.status, 'active');
+});
+
+test('memory catalog respects archive, aliases and deletion until explicit restoration', async () => {
+  const { store, admin, account } = await fixture();
+  await verifyCatalogVisibility(store, admin.id, account.id);
 });

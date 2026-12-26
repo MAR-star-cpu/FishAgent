@@ -11,12 +11,12 @@ export interface AutoListingApi {
   listDrafts(filters?: { accountId?: string; status?: string; page?: number; pageSize?: number }): Promise<ListingDraftsPageVM>;
   getDraft(draftId: string): Promise<ListingDraftVM>;
   getDraftImage(draftId: string, imageId: string): Promise<{ dataUrl: string; mimeType: string }>;
-  updateReference(draftId: string, input: { links: string[]; referencePriceMinor?: number }, options?: { idempotencyKey?: string }): Promise<ListingDraftVM>;
-  regenerateCopy(draftId: string, options?: { idempotencyKey?: string }): Promise<ListingDraftVM>;
-  regenerateImage(draftId: string, imageId?: string, options?: { idempotencyKey?: string }): Promise<ListingDraftVM>;
+  updateReference(draftId: string, input: { links: string[]; referencePriceMinor?: number }, options?: { idempotencyKey?: string; expectedGenerationVersion?: number }): Promise<ListingDraftVM>;
+  regenerateCopy(draftId: string, options?: { idempotencyKey?: string; expectedGenerationVersion?: number }): Promise<ListingDraftVM>;
+  regenerateImage(draftId: string, imageId?: string, options?: { idempotencyKey?: string; expectedGenerationVersion?: number }): Promise<ListingDraftVM>;
   updateDraft(draftId: string, patch: ListingDraftPatch, options: { expectedGenerationVersion: number; idempotencyKey?: string }): Promise<ListingDraftVM>;
   publish(draftId: string, input?: ListingDraftPublishInput, options?: { idempotencyKey?: string }): Promise<ListingDraftPublishResult>;
-  archive(draftId: string, options?: { idempotencyKey?: string }): Promise<ListingDraftVM>;
+  archive(draftId: string, options?: { idempotencyKey?: string; expectedGenerationVersion?: number }): Promise<ListingDraftVM>;
 }
 
 interface ApiEnvelope<T> {
@@ -154,6 +154,8 @@ export function toAutoListingError(error: unknown): AutoListingError {
       return { code, status, retryable: false, message: '该草稿已发布，请勿重复发布。', details };
     case 'ACCOUNT_REAUTH_REQUIRED':
       return { code, status, retryable: false, message: '闲鱼账号登录态已失效，请在账号管理重新登录后再发布。', details };
+    case 'PUBLISH_OUTCOME_UNKNOWN':
+      return { code, status, retryable: false, message: '发布结果待核对，请在闲鱼查看在售商品并同步商品，切勿重复发布。', details };
     case 'CATEGORY_REQUIRED':
       return { code, status, retryable: false, message: '闲鱼未能识别商品分类，请先手动选择分类后再发布。', details };
     case 'VALIDATION_FAILED':
@@ -195,17 +197,17 @@ export function createAutoListingApi(transport: AutoListingApiTransport): AutoLi
     },
     async updateReference(draftId, input, options = {}) {
       const post = requireTransportMethod(transport, 'post');
-      const payload = await post<ListingDraftPayload | ApiEnvelope<ListingDraftPayload>>(`${base}/${encodeURIComponent(draftId)}/reference-search`, input, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('auto-listing-reference') } });
+      const payload = await post<ListingDraftPayload | ApiEnvelope<ListingDraftPayload>>(`${base}/${encodeURIComponent(draftId)}/reference-search`, { ...input, expectedGenerationVersion: options.expectedGenerationVersion }, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('auto-listing-reference') } });
       return toDraftVM(unwrapEnvelope(payload));
     },
     async regenerateCopy(draftId, options = {}) {
       const post = requireTransportMethod(transport, 'post');
-      const payload = await post<ListingDraftPayload | ApiEnvelope<ListingDraftPayload>>(`${base}/${encodeURIComponent(draftId)}/regenerate-copy`, undefined, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('auto-listing-regenerate') } });
+      const payload = await post<ListingDraftPayload | ApiEnvelope<ListingDraftPayload>>(`${base}/${encodeURIComponent(draftId)}/regenerate-copy`, { expectedGenerationVersion: options.expectedGenerationVersion }, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('auto-listing-regenerate') } });
       return toDraftVM(unwrapEnvelope(payload));
     },
     async regenerateImage(draftId, imageId, options = {}) {
       const post = requireTransportMethod(transport, 'post');
-      const payload = await post<ListingDraftPayload | ApiEnvelope<ListingDraftPayload>>(`${base}/${encodeURIComponent(draftId)}/regenerate-image`, imageId ? { imageId } : {}, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('auto-listing-regenerate-image') } });
+      const payload = await post<ListingDraftPayload | ApiEnvelope<ListingDraftPayload>>(`${base}/${encodeURIComponent(draftId)}/regenerate-image`, { imageId, expectedGenerationVersion: options.expectedGenerationVersion }, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('auto-listing-regenerate-image') } });
       return toDraftVM(unwrapEnvelope(payload));
     },
     async updateDraft(draftId, patch, options) {
@@ -220,7 +222,7 @@ export function createAutoListingApi(transport: AutoListingApiTransport): AutoLi
     },
     async archive(draftId, options = {}) {
       const post = requireTransportMethod(transport, 'post');
-      const payload = await post<ListingDraftPayload | ApiEnvelope<ListingDraftPayload>>(`${base}/${encodeURIComponent(draftId)}/archive`, undefined, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('auto-listing-archive') } });
+      const payload = await post<ListingDraftPayload | ApiEnvelope<ListingDraftPayload>>(`${base}/${encodeURIComponent(draftId)}/archive`, { expectedGenerationVersion: options.expectedGenerationVersion }, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('auto-listing-archive') } });
       return toDraftVM(unwrapEnvelope(payload));
     },
   };
@@ -312,6 +314,9 @@ export function createMockAutoListingApi(seed: ListingDraftVM[] = []): AutoListi
       const draft = drafts.get(draftId);
       if (!draft) throw Object.assign(new Error('草稿不存在'), { status: 404, payload: { error: { code: 'NOT_FOUND' } } });
       if (options.expectedGenerationVersion !== draft.generationVersion) throw Object.assign(new Error('草稿已被修改'), { status: 409, payload: { error: { code: 'DRAFT_VERSION_CONFLICT' } } });
+      draft.generationVersion++;
+      if (patch.originalPriceMinor !== undefined) draft.originalPriceMinor = patch.originalPriceMinor ?? undefined;
+      if (patch.imagePatch?.isCover) for (const image of draft.images) image.isCover = image.id === patch.imagePatch.imageId;
       if (patch.title !== undefined) draft.title = patch.title;
       if (patch.description !== undefined) draft.description = patch.description;
       if (patch.priceMinor !== undefined) draft.priceMinor = patch.priceMinor;

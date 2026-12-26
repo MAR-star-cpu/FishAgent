@@ -473,3 +473,46 @@ test('stage6 M2: copy-regen does not duplicate AI images', async () => {
   assert.equal((await value.store.listListingDraftImages(value.adminId, processed.id)).length, 3);
   assert.equal(value.imageCalls.count, callsBefore);
 });
+
+test('two simultaneous retries with one budget slot only call the image provider once', async () => {
+  const f = await fixture();
+  const draft = await generatedAiDraft(f);
+  const input = { ...req(f), draftId: draft.id };
+  await f.store.updateListingDraft({ ...input, patch: { imageGenerationCount: AUTO_LISTING_IMAGE_BUDGET - 1 } });
+  const before = f.imageCalls.count;
+  const results = await Promise.allSettled([f.service.regenerateImage(input), f.service.regenerateImage(input)]);
+  assert.equal(results.filter(item => item.status === 'fulfilled').length, 1);
+  assert.equal(f.imageCalls.count - before, 1);
+  assert.equal((await f.service.getDraft(input)).draft.imageGenerationCount, AUTO_LISTING_IMAGE_BUDGET);
+});
+
+test('image model deadline still aborts a stalled JSON body after headers', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const reading = Promise.withResolvers<void>();
+  const pending = generateImage({
+    config: { baseUrl: 'https://images.example/v1', apiKey: 'test', model: 'test', timeoutMs: 10_000 }, prompt: 'headphones',
+    fetchImpl: async (_url, options) => new Response(new ReadableStream({
+      start(controller) {
+        options?.signal?.addEventListener('abort', () => controller.error(new Error('aborted')), { once: true });
+        reading.resolve();
+      },
+    })),
+  });
+  await reading.promise;
+  await Promise.resolve();
+  t.mock.timers.tick(10_001);
+  await assert.rejects(pending, (error: unknown) => error instanceof ImageGenerationError && error.code === 'IMAGE_PROVIDER_TIMEOUT');
+});
+
+test('a stale browser cannot rebase a local price by regenerating an image or copy', async () => {
+  const f = await fixture();
+  const draft = await generatedAiDraft(f);
+  const stale = { ...req(f), draftId: draft.id, expectedGenerationVersion: draft.generationVersion };
+  await f.service.updateDraft({ ...stale, patch: { priceMinor: 8800 } });
+  const before = f.imageCalls.count;
+  await rejectsWithCode(f.service.regenerateImage(stale), 'DRAFT_VERSION_CONFLICT', 409);
+  await rejectsWithCode(f.service.regenerateCopy(stale), 'DRAFT_VERSION_CONFLICT', 409);
+  await rejectsWithCode(f.service.archiveDraft(stale), 'DRAFT_VERSION_CONFLICT', 409);
+  assert.equal(f.imageCalls.count, before);
+  assert.equal((await f.service.getDraft(stale)).draft.priceMinor, 8800);
+});

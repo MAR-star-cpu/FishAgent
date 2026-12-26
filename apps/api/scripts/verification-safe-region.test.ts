@@ -218,7 +218,15 @@ test('original 3s infinite NC shimmer permits tracking while altered animation, 
     const down = page.mouse.down.bind(page.mouse);
     page.mouse.down = async options => { await new Promise(resolve => setTimeout(resolve, 40)); await down(options); };
     for (mode of ['native', 'timing', 'keyframes', 'new-animation', 'gradient', 'language']) {
-      await page.goto('https://www.goofish.com/im'); const frame = await remote.capture(); assert.ok(frame, mode);
+      await page.goto('https://www.goofish.com/im');
+      // The load event may precede the first animation tick. Capture the running
+      // fixture that this test exercises before applying any of the mutations.
+      await page.waitForFunction(() => {
+        const animations = document.getAnimations();
+        return animations.length === 1 && !animations[0].pending
+          && animations[0].playState === 'running' && Number.isFinite(animations[0].startTime);
+      }, undefined, { timeout: 3_000 });
+      const frame = await remote.capture(); assert.ok(frame, mode);
       await remote.pointer({ ...frame, type: 'down', x: .05, y: .3, sequence: ++sequence }, async () => true);
       if (mode === 'native') {
         for (let step = 1; step <= 12; step++) {

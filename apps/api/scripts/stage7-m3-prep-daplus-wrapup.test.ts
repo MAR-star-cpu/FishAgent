@@ -1,3 +1,5 @@
+import { verifyMessageIdentities } from './review-message-identities.js';
+import { XianyuImService } from '../src/xianyu-im-service.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { MemoryStore } from '../src/store-memory.js';
@@ -58,7 +60,7 @@ interface PublishFixture {
   now: { current: number };
 }
 
-async function publishFixture(options: { failFirstPublish?: boolean; failAudit?: boolean } = {}): Promise<PublishFixture> {
+async function publishFixture(options: { failFirstPublish?: boolean; failAudit?: boolean; rejectFirst?: string } = {}): Promise<PublishFixture> {
   const { failFirstPublish = false, failAudit = false } = options;
   const store = new MemoryStore();
   const storage = new MemoryObjectStorage();
@@ -76,6 +78,7 @@ async function publishFixture(options: { failFirstPublish?: boolean; failAudit?:
     async callApi(_adminId: string, _accountId: string, api: string) {
       if (api === 'mtop.taobao.idle.kgraph.property.recommend') return ok({ data: { categoryPredictResult: { catId: 'cat-1', catName: '耳机', channelCatId: 'channel-1' }, cardList: [] } });
       publishCalls.count += 1;
+      if (options.rejectFirst && publishCalls.count === 1) return { success: false, errorCode: options.rejectFirst, accountInvalid: false, cookieHeader: '' };
       if (failFirstPublish && publishCalls.count === 1) throw new Error('MTOP_DOWN');
       const itemId = `item-${publishCalls.count}`;
       publishCalls.itemIds.push(itemId);
@@ -195,26 +198,18 @@ test('stage7 N-1: a guard failure marks the key failed, so the same key retries 
   assert.equal(value.publishCalls.count, 2);
 });
 
-test('stage7 N-1: an unknown MTOP outcome leaves the key in_progress until the lease expires, then reclaims', async () => {
+test('unknown MTOP outcome blocks the draft even with another key and after lease/TTL expiry', async () => {
   const value = await publishFixture({ failFirstPublish: true });
   const draft = await generatedDraft(value);
-  await assert.rejects(value.service.publish({ ...req(value), draftId: draft.id, idempotencyKey: 'key-lease-1' }));
-  // The draft is editable again, but the key is still leased: an immediate retry is refused.
-  assert.equal((await value.service.getDraft({ adminId: value.adminId, draftId: draft.id })).draft.status, 'draft');
-  await rejectsWithCode(
-    value.service.publish({ ...req(value), draftId: draft.id, idempotencyKey: 'key-lease-1' }),
-    'IDEMPOTENCY_IN_PROGRESS', 409,
-  );
+  const publish = (idempotencyKey: string) => value.service.publish({ ...req(value), draftId: draft.id, idempotencyKey });
+  await rejectsWithCode(publish('key-lease-1'), 'PUBLISH_OUTCOME_UNKNOWN', 409);
+  assert.equal((await value.service.getDraft({ adminId: value.adminId, draftId: draft.id })).draft.status, 'publish_unknown');
+  await rejectsWithCode(publish('key-lease-1'), 'PUBLISH_OUTCOME_UNKNOWN', 409);
+  await rejectsWithCode(publish('key-new-2'), 'PUBLISH_OUTCOME_UNKNOWN', 409);
+  value.now.current += PUBLISH_IDEMPOTENCY_TTL_MS + PUBLISH_IDEMPOTENCY_LEASE_MS;
+  await rejectsWithCode(publish('key-lease-1'), 'PUBLISH_OUTCOME_UNKNOWN', 409);
+  await rejectsWithCode(publish('key-new-3'), 'PUBLISH_OUTCOME_UNKNOWN', 409);
   assert.equal(value.publishCalls.count, 1);
-  // Past the 5-minute lease the key is reclaimable and the publish succeeds.
-  value.now.current += PUBLISH_IDEMPOTENCY_LEASE_MS + 60_000;
-  const retried = await value.service.publish({ ...req(value), draftId: draft.id, idempotencyKey: 'key-lease-1' });
-  assert.equal(retried.itemId, 'item-2');
-  assert.equal(value.publishCalls.count, 2);
-  const replayed = await value.service.publish({ ...req(value), draftId: draft.id, idempotencyKey: 'key-lease-1' });
-  assert.equal(replayed.replayed, true);
-  assert.equal(replayed.itemId, 'item-2');
-  assert.equal(value.publishCalls.count, 2);
 });
 
 test('stage7 N-1: store-level claim state machine (claimed / in_progress / conflict / replay / failed / reclaim / TTL expiry)', async () => {
@@ -567,7 +562,9 @@ test('stage7 retention: soft-deleted messages follow the same 180-day rule and k
   await seedMessage(f, 'msg-keep', '2026-06-01T00:00:00.000Z');
   const recalled = await seedMessage(f, 'msg-recalled', '2026-06-01T02:00:00.000Z');
   // Soft-delete the recalled one (recall path) before the retention sweep.
-  assert.equal(await f.store.softDeleteMessagesNotInSince(f.admin.id, f.conversation.id, ['msg-keep'], '2026-06-01T00:00:00.000Z', 'recalled'), 1);
+  assert.equal(await f.store.softDeleteMessagesNotInSince(f.admin.id, f.conversation.id, ['msg-keep'], '2026-06-01T00:00:00.000Z', 'recalled', {
+    before: '2026-06-01T03:00:00.000Z', expectedVersion: (await f.store.getConversation(f.admin.id, f.conversation.id))!.version,
+  }), 1);
   const service = new MessageRetentionService(f.store, f.storage, { retentionDays: 180, now: () => DAY_START });
   const result = await service.archiveExpired();
   assert.equal(result.archived, 2);
@@ -621,10 +618,9 @@ test('stage7 N-3: a throwing message pass records a cleaned short error, not the
   });
   const result = await worker.pollOnce(new Date(DAY_START).toISOString());
   assert.equal(result.messageArchiveErrors.length, 1);
-  // Same shortError cleaning as the service layer: only letters, digits
-  // and _ : - . survive; no body text or punctuation leaks through.
-  assert.equal(result.messageArchiveErrors[0], 'RETENTION_DOWN__secret-body___json_');
-  assert.doesNotMatch(result.messageArchiveErrors[0]!, /[<> {}]/);
+  // Do not preserve a body or secret merely because it is alphanumeric.
+  assert.equal(result.messageArchiveErrors[0], 'UNKNOWN');
+  assert.doesNotMatch(result.messageArchiveErrors[0]!, /secret|json|[<> {}]/);
 });
 
 // ---------------------------------------------------------------------------
@@ -639,7 +635,7 @@ interface SyncFixture {
   accountId: string;
   conversationId: string;
   remoteConvs: { current: string[] | undefined };
-  remoteMsgs: Map<string, { refs: string[]; oldestCreatedAt?: string }>;
+  remoteMsgs: Map<string, { refs: string[]; oldestCreatedAt?: string; newestCreatedAt?: string; complete?: boolean; hasMore?: boolean }>;
   failingMsgFetch: Set<string>;
 }
 
@@ -651,7 +647,7 @@ async function syncFixture(): Promise<SyncFixture> {
   // that can still talk to Xianyu (connected/degraded/disconnected).
   await store.updateAccount(admin.id, account.id, { status: 'connected' });
   const remoteConvs: { current: string[] | undefined } = { current: [] };
-  const remoteMsgs = new Map<string, { refs: string[]; oldestCreatedAt?: string }>();
+  const remoteMsgs = new Map<string, { refs: string[]; oldestCreatedAt?: string; newestCreatedAt?: string; complete?: boolean; hasMore?: boolean }>();
   const failingMsgFetch = new Set<string>();
   const messages = new MessageService(store, async () => 'audit-1', undefined, undefined, async () => remoteConvs.current);
   const conversation = await store.createConversation({ adminId: admin.id, accountId: account.id, buyerRef: 'buyer-sync', buyerDisplayName: 'Buyer', externalConversationRef: 'conv-sync' });
@@ -659,7 +655,7 @@ async function syncFixture(): Promise<SyncFixture> {
     if (failingMsgFetch.has(conversationId)) throw new Error('IM_DOWN');
     const entry = remoteMsgs.get(conversationId);
     if (!entry) throw new Error('NO_REMOTE_PAGE');
-    return { refs: entry.refs, oldestCreatedAt: entry.oldestCreatedAt, hasMore: false };
+    return { complete: true, hasMore: false, ...entry };
   }, { messageCompareIntervalMs: 24 * 60 * 60 * 1000, random: () => 0, onError: () => undefined });
   return { store, messages, worker, adminId: admin.id, accountId: account.id, conversationId: conversation.id, remoteConvs, remoteMsgs, failingMsgFetch };
 }
@@ -721,13 +717,18 @@ test('stage7 sync worker: message-level comparison recalls only in-window missin
   await seed('msg-b', t1);
   await seed('msg-c', t2);
   await seed('msg-d', t3);
-  f.remoteMsgs.set(f.conversationId, { refs: ['msg-c'], oldestCreatedAt: t2 });
+  const t4 = '2026-12-24T00:00:00.000Z';
+  await seed('msg-e', t4);
+  await seed('at-lower', t2);
+  await seed('at-upper', t4);
+  await seed('new-arrival', '2026-12-25T00:00:00.000Z');
+  f.remoteMsgs.set(f.conversationId, { refs: ['msg-c', 'msg-e'], oldestCreatedAt: t2, newestCreatedAt: t4 });
   const now = new Date(DAY_START).toISOString();
   const first = await f.worker.pollOnce(now);
   assert.equal(first.messagesCompared, 1);
   assert.equal(first.messagesRecalled, 1);
   const remaining = await f.messages.listMessages(f.adminId, f.conversationId, { limit: 50 });
-  assert.deepEqual(remaining.items.map((item) => item.externalMessageRef).sort(), ['msg-a', 'msg-b', 'msg-c']);
+  assert.deepEqual(remaining.items.map((item) => item.externalMessageRef).sort(), ['at-lower', 'at-upper', 'msg-a', 'msg-b', 'msg-c', 'msg-e', 'new-arrival']);
   // Same day again: the message pass is skipped (daily frequency).
   const second = await f.worker.pollOnce(now);
   assert.equal(second.messagesCompared, 0);
@@ -770,4 +771,106 @@ test('stage7 sync worker: nextDelayMs follows the planXianyuChatRefresh day/nigh
 
 test('stage7: daily cap constant is still 10 (stage 5 guard untouched)', () => {
   assert.equal(AUTO_LISTING_DAILY_LIMIT, 10);
+});
+
+test('proven unsent and rejected MTOP operations unlock the editable draft', async () => {
+  for (const code of ['MTOP_WRITE_PAUSED', 'CREDENTIAL_MISSING', 'MTOP_TOKEN_MISSING', 'MTOP_PERMISSION_DENIED']) {
+    const f = await publishFixture({ rejectFirst: code });
+    const draft = await generatedDraft(f);
+    const input = { ...req(f), draftId: draft.id, idempotencyKey: 'safe-retry' };
+    await assert.rejects(f.service.publish(input));
+    assert.equal((await f.service.getDraft(input)).draft.status, 'draft');
+    assert.equal((await f.service.publish(input)).draft.status, 'published');
+  }
+});
+
+test('incomplete and truncated remote snapshots never recall a message inside the apparent window', async () => {
+  for (const flags of [{ complete: false }, { hasMore: true }]) {
+    const f = await syncFixture();
+    f.remoteConvs.current = ['conv-sync'];
+    await f.messages.importExternalMessage({ adminId: f.adminId, conversationId: f.conversationId,
+      direction: 'inbound', senderRole: 'buyer', bodyType: 'text', bodyText: 'keep', externalMessageRef: 'keep',
+      createdAt: '2026-12-22T00:00:00.000Z', traceId: 'stage7:keep' });
+    f.remoteMsgs.set(f.conversationId, { refs: ['before', 'after'], oldestCreatedAt: '2026-12-21T00:00:00.000Z',
+      newestCreatedAt: '2026-12-23T00:00:00.000Z', ...flags });
+    const result = await f.worker.pollOnce(new Date(DAY_START).toISOString());
+    assert.equal(result.messageComparisonSkipped, 1);
+    assert.equal(result.messagesRecalled, 0);
+    assert.equal((await f.messages.listMessages(f.adminId, f.conversationId, {})).items.length, 1);
+  }
+});
+
+test('background observations cannot turn the first manual check into a deletion', async () => {
+  const f = await syncFixture();
+  const input = { adminId: f.adminId, accountId: f.accountId, requestId: 'manual', traceId: 'test' };
+  for (let i = 0; i < SYNC_DELETED_MISSING_THRESHOLD + 1; i++) await f.messages.syncDeletedConversations({ ...input, markOnly: true });
+  assert.equal((await f.messages.syncDeletedConversations(input)).deleted, 0);
+  assert.equal((await f.store.getConversation(f.adminId, f.conversationId))?.manualMissingCount, 1);
+  f.remoteConvs.current = ['conv-sync'];
+  await f.messages.syncDeletedConversations({ ...input, markOnly: true });
+  assert.equal((await f.store.getConversation(f.adminId, f.conversationId))?.manualMissingCount, 0);
+});
+
+test('memory: enrichment, reversed IDs and concurrent replay keep a single message', async () => {
+  const f = await syncFixture();
+  await verifyMessageIdentities(f.store, f.adminId, f.conversationId);
+});
+
+test('IM pagination rejects invalid, repeated and backwards cursors, and skipped rows', async () => {
+  const f = await syncFixture();
+  const service = new XianyuImService(f.store, {} as XianyuMtopClient, f.messages);
+  const row = { cid: 'conv-sync', pairFirst: 'self', pairSecond: 'buyer-sync',
+    extension: { peerNick: 'Buyer', peerAvatar: 'https://example.invalid/a.png' } };
+  let pages: unknown[] = [];
+  let calls = 0;
+  Object.assign(service, { ensureClient: async () => ({ selfUserIds: ['self'], listConversations: async () => pages[calls++] }) });
+  const list = async (...input: unknown[]) => {
+    calls = 0;
+    pages = input;
+    return service.listConversations(f.adminId, f.accountId);
+  };
+  const last = { hasMore: false, userConvs: [] };
+  for (const nextCursor of [null, undefined, '', ' ', true, false, {}, [], '1e3', '1.0', -5, 0, Number.MAX_SAFE_INTEGER, 1.5]) {
+    const page = await list({ hasMore: true, userConvs: [row], nextCursor }, last);
+    assert.equal(page.complete, false, String(nextCursor));
+    assert.equal(calls, 1);
+  }
+  for (const cursor of [5, 6]) {
+    assert.equal((await list({ userConvs: [row], hasMore: true, nextCursor: 5 },
+      { userConvs: [row], hasMore: true, nextCursor: cursor }, last)).complete, false);
+    assert.equal(calls, 2);
+  }
+  assert.equal((await list({ hasMore: false, userConvs: [row, {}] })).complete, false);
+  assert.equal((await list({ userConvs: [row] })).complete, false);
+  for (const cid of [{}, true, [], Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal((await list({ userConvs: [{ ...row, cid }], hasMore: false })).complete, false);
+  }
+  const page = await list({ userConvs: [row], hasMore: true, nextCursor: '5' }, last);
+  assert.equal(page.complete, true);
+  assert.deepEqual(page.externalConversationRefs, ['conv-sync']);
+});
+
+test('IM history cannot claim a complete recall window from a coerced timestamp or a lossy ID', async () => {
+  const f = await syncFixture();
+  const service = new XianyuImService(f.store, {} as XianyuMtopClient, f.messages);
+  const now = Date.now() - 5000;
+  let first: { createAt: unknown; messageId: unknown };
+  Object.assign(service, { ensureClient: async () => ({ selfUserIds: ['self'], listMessages: async () => ({
+    hasMore: false, userMessageModels: [{ message: first }, { message: { createAt: now + 3000, messageId: 'last' } }],
+  }) }) });
+  const read = () => service.listRemoteMessageRefs(f.adminId, f.accountId, f.conversationId);
+  for (const createAt of [true, false, [], [now], {}, '1e9', '123.456', -42, 1, 123.5, 1e14, now + 86_400_000]) {
+    first = { createAt, messageId: 'first' };
+    assert.equal((await read()).complete, false, String(createAt));
+  }
+  for (const messageId of [true, {}, [], 0, Number.MAX_SAFE_INTEGER + 1]) {
+    first = { createAt: now, messageId };
+    assert.equal((await read()).complete, false);
+  }
+  for (const createAt of [now, String(now), Math.floor(now / 1000), String(Math.floor(now / 1000))]) {
+    first = { createAt, messageId: '9999999999999999999999999' };
+    const page = await read();
+    assert.equal(page.complete, true);
+    assert.ok(page.refs.includes(String(first.messageId)));
+  }
 });

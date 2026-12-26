@@ -1,3 +1,7 @@
+import { canTransitionDelivery, deliveryOrderState, type DeliveryRecordUpdate } from './delivery-record-state.js';
+import { memoryDashboardMetrics, type DashboardPeriod } from './dashboard-metrics.js';
+import { isDeepStrictEqual } from 'node:util';
+import { accountArtifactKey } from './object-storage.js';
 import { auditDedupeKey, cleanupBatchLimit, quarantineDedupeKey } from './record-retention-policy.js';
 import { isRecoverableAutomationSkip, isRecoverableManualRetryFailure } from './product-automation-execution-policy.js';
 import { messageConnectionStatus } from './account-connection.js';
@@ -37,6 +41,16 @@ function productImageUrl(product: ProductRecord | undefined): string | undefined
   const attributes = product?.attributes ?? {};
   const xianyu = attributes.xianyu && typeof attributes.xianyu === 'object' && !Array.isArray(attributes.xianyu) ? attributes.xianyu as Record<string, unknown> : {};
   return firstImageUrl(xianyu.imageUrls) ?? firstImageUrl(xianyu.imageUrl) ?? firstImageUrl(attributes.imageUrls) ?? firstImageUrl(attributes.imageUrl);
+}
+
+function visibleProduct(product: ProductRecord): boolean {
+  return !product.deletedAt && !product.archivedAt && product.status !== 'archived';
+}
+
+function productAliases(product: ProductRecord): string[] {
+  const xianyu = product.attributes.xianyu;
+  const refs = xianyu && typeof xianyu === 'object' && !Array.isArray(xianyu) ? (xianyu as { externalProductRefs?: unknown }).externalProductRefs : undefined;
+  return Array.isArray(refs) ? refs.map(String) : [];
 }
 
 function externalProductRefs(item: XianyuProductItem): string[] {
@@ -144,6 +158,8 @@ export class MemoryStore implements Store {
   private readonly riskNotifications = new Map<string, { id: string; adminId: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string; read: boolean }>();
   private readonly healthSignals = new Map<string, { accountId: string; kind: 'verification_required' | 'degraded'; source: string; code?: string; episode?: string; revision?: string; seenAt: string; recoveryRequest?: VerificationRecoveryRequest }>();
   private readonly deliveryRecords = new Map<string, DeliveryRecord>();
+  private readonly reusableCouponReceipts = new Map<string, Set<string>>();
+  private readonly oneTimeDeliveryItems = new Set<string>();
   private readonly automationExecutions = new Map<string, AutomationExecutionLedgerRecord>();
   private readonly reviewFacts = new Map<string, { accountId: string; orderNo: string; eventId: string; reviewedAt: string }>();
   private readonly couponBatches = new Map<string, CouponBatchRecord>();
@@ -395,9 +411,12 @@ export class MemoryStore implements Store {
     if (input.status === 'connected' && !wasConnected) for (const job of this.paymentEvents.values()) if (job.accountId === input.accountId && (job.status === 'pending' || job.status === 'resolve_pending') && job.lastError === 'XIANYU_IM_NOT_READY') job.nextAttemptAt = new Date().toISOString();
   }
   async withAccountArtifactWrite<T>(key: string, work: () => Promise<T>): Promise<T> {
-    const match = /^(coupons|products)\/([0-9a-f-]{36})\//i.exec(key);
-    if (!match) throw new Error('ACCOUNT_ARTIFACT_KEY_INVALID');
-    const owner = match[1] === 'coupons' ? match[2] : this.products.get(match[2])?.accountId;
+    const { namespace, id } = accountArtifactKey(key);
+    const owner = namespace === 'products'
+      ? this.products.get(id)?.accountId
+      : namespace === 'auto-listing'
+        ? this.listingDrafts.get(id)?.accountId
+        : id;
     if (!owner) throw new Error('ACCOUNT_ARTIFACT_OWNER_MISSING');
     return this.withAccountWriteGuard(owner, work);
   }
@@ -422,7 +441,7 @@ export class MemoryStore implements Store {
     const credential = this.credentials.get(accountId);
     if (credential) credential.status = 'revoked';
     await Promise.allSettled([...(this.artifactWrites.get(accountId) ?? [])]);
-    await cleanup?.({ accountId, productIds: [...this.products.values()].filter(row => row.accountId === accountId).map(row => row.id), loginSessionIds: [...this.loginSessions.values()].filter(row => row.accountId === accountId).map(row => row.id) });
+    await cleanup?.({ accountId, listingDraftIds: [...this.listingDrafts.values()].filter(row => row.accountId === accountId).map(row => row.id), productIds: [...this.products.values()].filter(row => row.accountId === accountId).map(row => row.id), loginSessionIds: [...this.loginSessions.values()].filter(row => row.accountId === accountId).map(row => row.id) });
     purgeMemoryRepairAccount(this, accountId);
     purgeMemoryAccount(this as unknown as Record<string, unknown>, accountId);
     return { ...account };
@@ -436,7 +455,7 @@ export class MemoryStore implements Store {
       if (product.deletedAt) return false;
       if (query.accountId && product.accountId !== query.accountId) return false;
       if (query.status && product.status !== query.status) return false;
-      if (!query.status && !query.includeArchived && product.status === 'archived') return false;
+      if (query.status !== 'archived' && (query.status || !query.includeArchived) && !visibleProduct(product)) return false;
       const description = readAutoReplyProductDescription(product.attributes, product.description) ?? '';
       if (normalizedKeyword && ![product.title, product.externalProductRef ?? '', description].some((value) => value.toLowerCase().includes(normalizedKeyword) || (normalizedCatalogKeyword && normalizeProductCatalogSearchText(value).includes(normalizedCatalogKeyword)))) return false;
       return true;
@@ -470,7 +489,7 @@ export class MemoryStore implements Store {
     const scopedAccountIds = new Set((await this.listScopes(adminId)).map((scope) => scope.accountId));
     if (!scopedAccountIds.has(query.accountId)) return undefined;
     const product = [...this.products.values()].find((candidate) => {
-      if (candidate.accountId !== query.accountId) return false;
+      if (candidate.accountId !== query.accountId || !visibleProduct(candidate)) return false;
       if (query.productId && candidate.id !== query.productId) return false;
       if (query.externalProductRef && candidate.externalProductRef !== query.externalProductRef) return false;
       if (query.title && candidate.title !== query.title) return false;
@@ -481,15 +500,11 @@ export class MemoryStore implements Store {
   async findProductAutoReplyEnabled(adminId: string, accountId: string, itemRef: string): Promise<ProductAutoReplyGate> {
     const ref = itemRef.trim();
     if (!ref || !(await this.hasAccountScope(adminId, accountId))) return { enabled: true };
-    const product = [...this.products.values()].find((candidate) => {
-      if (candidate.accountId !== accountId) return false;
-      if (candidate.id === ref || candidate.externalProductRef === ref) return true;
-      const xianyu = candidate.attributes.xianyu;
-      const refs = xianyu && typeof xianyu === 'object' && !Array.isArray(xianyu) ? (xianyu as { externalProductRefs?: unknown }).externalProductRefs : undefined;
-      return Array.isArray(refs) && refs.some((value) => String(value) === ref);
-    });
-    if (!product || product.autoReplyEnabled === false) return { enabled: product ? false : true };
-    return product.autoReplyEnabledAt ? { enabled: true, enabledAt: product.autoReplyEnabledAt } : { enabled: true };
+    const matches = [...this.products.values()].filter((candidate) => candidate.accountId === accountId
+      && (candidate.id === ref || candidate.externalProductRef === ref || productAliases(candidate).includes(ref)));
+    if (matches.some(product => !visibleProduct(product) || product.autoReplyEnabled === false)) return { enabled: false };
+    const enabledAt = matches.map(product => product.autoReplyEnabledAt).filter(Boolean).sort().at(-1);
+    return enabledAt ? { enabled: true, enabledAt } : { enabled: true };
   }
   async listAutoReplyProducts(adminId: string, query: AutoReplyProductListQuery): Promise<AutoReplyProductListResult> {
     const scopedAccountIds = new Set((await this.listScopes(adminId)).map((scope) => scope.accountId));
@@ -497,7 +512,7 @@ export class MemoryStore implements Store {
     const explicitKeywords = normalizeProductSearchTerms(query.keywords);
     const limit = Math.min(50, Math.max(1, query.limit ?? 10));
     const candidates = [...this.products.values()].filter((product) => scopedAccountIds.has(product.accountId)
-      && product.accountId === query.accountId
+      && product.accountId === query.accountId && visibleProduct(product)
       && (!query.productId || product.id === query.productId));
     const fieldsFor = (product: ProductRecord): string[] => [
       product.title,
@@ -651,6 +666,14 @@ export class MemoryStore implements Store {
     product.assets = assets;
     return this.productDetail(product);
   }
+  async dashboardMetrics(adminId: string, period: DashboardPeriod) {
+    const allowed = await this.hasAccountScope(adminId, period.accountId);
+    const scoped = (item: { accountId: string }) => allowed && item.accountId === period.accountId;
+    return memoryDashboardMetrics(period, [...this.orders.values()].filter(scoped),
+      [...this.products.values()].filter(p => scoped(p) && visibleProduct(p)).map(p => this.productDetail(p)),
+      this.automationExecutions, [...this.conversations.values()].filter(c => scoped(c) && !c.deletedAt && c.unreadCount > 0).length);
+  }
+
   async listOrders(adminId: string, query: OrderListQuery): Promise<OrderListResult> {
     const scopedAccountIds = new Set((await this.listScopes(adminId)).map((scope) => scope.accountId));
     const normalizedKeyword = query.keyword?.trim().toLowerCase();
@@ -947,9 +970,24 @@ export class MemoryStore implements Store {
   async upsertExternalProduct(input: { adminId: string; accountId: string; item: XianyuProductItem; syncedAt: string }): Promise<ProductUpsertResult> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const knownRefs = externalProductRefs(input.item);
-    const existing = [...this.products.values()].find((product) => product.accountId === input.accountId && product.externalProductRef && knownRefs.includes(product.externalProductRef));
+    const candidates = [...this.products.values()].filter(product => product.accountId === input.accountId);
+    const existing = candidates.find(product => product.externalProductRef === input.item.externalProductRef)
+      ?? candidates.find(product => product.externalProductRef && knownRefs.includes(product.externalProductRef))
+      ?? candidates.find(product => productAliases(product).some(ref => knownRefs.includes(ref)));
     // Stage 4 (D-08): a soft-deleted product is never resurrected by sync.
-    if (existing?.deletedAt) return { action: 'skipped_deleted', product: this.productDetail(existing) };
+    if (existing?.deletedAt) {
+      // Identity can change while a product is in the recycle bin. Remember
+      // new platform aliases without applying remote text, prices or status.
+      const previous = productAliases(existing);
+      const refs = [...new Set([...previous, existing.externalProductRef, ...knownRefs].filter((ref): ref is string => !!ref))];
+      if (refs.length !== previous.length) {
+        const data = existing.attributes.xianyu;
+        existing.attributes = { ...existing.attributes, xianyu: {
+          ...(data && typeof data === 'object' && !Array.isArray(data) ? data : {}), externalProductRefs: refs,
+        } };
+      }
+      return { action: 'skipped_deleted', product: this.productDetail(existing) };
+    }
     if (existing?.source === 'local' && existing.status === 'draft') return { action: 'skipped_local_draft', product: this.productDetail(existing) };
     const now = new Date().toISOString();
     const existingAttributes = existing?.attributes && typeof existing.attributes === 'object' ? existing.attributes : {};
@@ -986,7 +1024,7 @@ export class MemoryStore implements Store {
       existing.lastSyncedAt = input.syncedAt;
       existing.xianyuUpdatedAt = input.item.xianyuUpdatedAt ?? existing.xianyuUpdatedAt;
       existing.xianyuListRank = input.item.xianyuListRank ?? existing.xianyuListRank;
-      existing.status = 'published';
+      existing.status = visibleProduct(existing) ? 'published' : 'archived';
       existing.configVersion += 1;
       existing.updatedAt = now;
       return { action: 'updated', product: this.productDetail(existing) };
@@ -1057,6 +1095,7 @@ export class MemoryStore implements Store {
     if (!(await this.hasAccountScope(adminId, product.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     product.deletedAt = undefined;
     product.deletedReason = undefined;
+    if (product.autoReplyEnabled !== false) product.autoReplyEnabledAt = new Date().toISOString();
     product.configVersion += 1;
     product.updatedAt = new Date().toISOString();
     return this.productDetail(product);
@@ -1096,21 +1135,28 @@ export class MemoryStore implements Store {
   }
 
   // Stage 5 M1: auto-listing drafts (migration 086).
+  private listingScope(draft: ListingDraftRecord): boolean {
+    return this.accounts.get(draft.accountId)?.status !== 'disabled' &&
+      [...this.scopes.values()].some(scope => scope.accountId === draft.accountId && scope.adminId === draft.adminId &&
+        scope.status === 'active' && (!scope.expiresAt || Date.parse(scope.expiresAt) > Date.now()));
+  }
+
   private listingDraftView(draft: ListingDraftRecord): ListingDraftRecord {
     return { ...draft, prompt: structuredClone(draft.prompt), sellingPoints: draft.sellingPoints ? [...draft.sellingPoints] : undefined, referenceSummary: draft.referenceSummary ? structuredClone(draft.referenceSummary) : undefined, warnings: [...draft.warnings] };
   }
 
-  async createListingDraft(input: { adminId: string; accountId: string; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord> {
+  async createListingDraft(input: { adminId: string; accountId: string; holdForUpload?: boolean; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const now = new Date().toISOString();
     const draft: ListingDraftRecord = { id: createId(), adminId: input.adminId, accountId: input.accountId, prompt: structuredClone(input.prompt), referenceSummary: input.referenceSummary ? structuredClone(input.referenceSummary) : undefined, warnings: [], status: 'generating', generationVersion: 1, imageGenerationCount: 0, createdAt: now, updatedAt: now };
     this.listingDrafts.set(draft.id, draft);
+    if (input.holdForUpload) this.listingDraftClaims.set(draft.id, now);
     return this.listingDraftView(draft);
   }
 
   async getListingDraft(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined> {
     const draft = this.listingDrafts.get(draftId);
-    if (!draft || draft.adminId !== adminId) return undefined;
+    if (!draft || draft.adminId !== adminId || !this.listingScope(draft)) return undefined;
     return this.listingDraftView(draft);
   }
 
@@ -1118,7 +1164,7 @@ export class MemoryStore implements Store {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
     const filtered = [...this.listingDrafts.values()].filter((draft) => {
-      if (draft.adminId !== adminId) return false;
+      if (draft.adminId !== adminId || !this.listingScope(draft)) return false;
       if (query.accountId && draft.accountId !== query.accountId) return false;
       if (query.status && draft.status !== query.status) return false;
       return true;
@@ -1128,28 +1174,54 @@ export class MemoryStore implements Store {
   }
 
   async listGeneratingListingDrafts(limit: number): Promise<ListingDraftRecord[]> {
-    return [...this.listingDrafts.values()].filter((draft) => draft.status === 'generating').sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)).slice(0, Math.max(1, limit)).map((draft) => this.listingDraftView(draft));
+    return [...this.listingDrafts.values()].filter((draft) => draft.status === 'generating' && this.listingScope(draft)).sort((a, b) => (this.listingDraftClaims.get(a.id) ?? '').localeCompare(this.listingDraftClaims.get(b.id) ?? '') || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)).slice(0, Math.max(1, limit)).map((draft) => this.listingDraftView(draft));
   }
 
-  async claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<boolean> {
+  async getGeneratingListingDraft(draftId: string): Promise<ListingDraftRecord | undefined> {
     const draft = this.listingDrafts.get(draftId);
-    if (!draft || draft.status !== 'generating') return false;
-    const claimedAt = this.listingDraftClaims.get(draftId);
-    if (claimedAt && Date.now() - Date.parse(claimedAt) < leaseMs) return false;
-    this.listingDraftClaims.set(draftId, new Date().toISOString());
-    return true;
+    return draft?.status === 'generating' && this.listingScope(draft) ? this.listingDraftView(draft) : undefined;
   }
 
-  async updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null; imageGenerationCount?: number } }): Promise<ListingDraftRecord | undefined> {
+  async claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<number | undefined> {
+    const draft = this.listingDrafts.get(draftId);
+    if (!draft || draft.status !== 'generating' || !this.listingScope(draft)) return undefined;
+    const claimedAt = this.listingDraftClaims.get(draftId);
+    if (claimedAt && Date.now() - Date.parse(claimedAt) < leaseMs) return undefined;
+    if (claimedAt) draft.generationVersion++;
+    this.listingDraftClaims.set(draftId, new Date().toISOString());
+    return draft.generationVersion;
+  }
+
+  async updateListingDraft(input: import('./domain.js').ListingDraftUpdate): Promise<ListingDraftRecord | undefined> {
     const draft = this.listingDrafts.get(input.draftId);
-    if (!draft || draft.adminId !== input.adminId) return undefined;
-    if (input.expectedGenerationVersion !== undefined && input.expectedGenerationVersion !== draft.generationVersion) throw new Error('LISTING_DRAFT_VERSION_CONFLICT');
+    if (!draft || draft.adminId !== input.adminId || !this.listingScope(draft)) return undefined;
+    const claimedAt = this.listingDraftClaims.get(input.draftId);
+    if ((input.expectedGenerationVersion !== undefined && input.expectedGenerationVersion !== draft.generationVersion) ||
+        (input.expectedStatus !== undefined && input.expectedStatus !== draft.status) ||
+        (input.expectedImageGenerationCount !== undefined && input.expectedImageGenerationCount !== draft.imageGenerationCount) ||
+        (input.imageLeaseBefore && claimedAt && claimedAt >= input.imageLeaseBefore)) {
+      if (input.expectedGenerationVersion !== undefined) throw new Error('LISTING_DRAFT_VERSION_CONFLICT');
+      return undefined;
+    }
+    if (input.imagePatch) {
+      const image = this.listingDraftImages.get(input.imagePatch.imageId);
+      if (!image || image.draftId !== draft.id) throw new Error('LISTING_DRAFT_IMAGE_NOT_FOUND');
+      const { imageId, ...fields } = input.imagePatch;
+      if (fields.isCover) for (const other of this.listingDraftImages.values()) {
+        if (other.draftId === draft.id && other.id !== imageId) other.isCover = false;
+      }
+      Object.assign(image, Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)));
+    }
+    if (input.appendImage) {
+      const id = createId();
+      this.listingDraftImages.set(id, { ...input.appendImage, id, draftId: draft.id, createdAt: new Date().toISOString() });
+    }
     const patch = input.patch;
     if (patch.title !== undefined) draft.title = patch.title;
     if (patch.sellingPoints !== undefined) draft.sellingPoints = patch.sellingPoints ? [...patch.sellingPoints] : undefined;
     if (patch.description !== undefined) draft.description = patch.description;
     if (patch.priceMinor !== undefined) draft.priceMinor = patch.priceMinor;
-    if (patch.originalPriceMinor !== undefined) draft.originalPriceMinor = patch.originalPriceMinor;
+    if (patch.originalPriceMinor !== undefined) draft.originalPriceMinor = patch.originalPriceMinor ?? undefined;
     if (patch.priceReason !== undefined) draft.priceReason = patch.priceReason;
     if (patch.categoryCode !== undefined) draft.categoryCode = patch.categoryCode;
     if (patch.referenceSummary !== undefined) draft.referenceSummary = patch.referenceSummary ? structuredClone(patch.referenceSummary) : undefined;
@@ -1170,10 +1242,19 @@ export class MemoryStore implements Store {
     return this.listingDraftView(draft);
   }
 
-  async claimListingDraftForPublish(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined> {
+  async claimListingDraftForPublish(adminId: string, draftId: string, expectedVersion: number): Promise<ListingDraftRecord | undefined> {
     const draft = this.listingDrafts.get(draftId);
-    if (!draft || draft.adminId !== adminId) return undefined;
-    if (draft.status !== 'draft' && draft.status !== 'ready') return undefined;
+    if (!draft || draft.adminId !== adminId || !this.listingScope(draft)) return undefined;
+    if ((draft.status !== 'draft' && draft.status !== 'ready') || draft.generationVersion !== expectedVersion) return undefined;
+    const imageClaim = this.listingDraftClaims.get(draftId);
+    if (imageClaim && Date.now() - Date.parse(imageClaim) < 5 * 60_000) return undefined;
+    for (const other of this.listingDrafts.values()) {
+      if (other.accountId !== draft.accountId || other.status !== 'publishing') continue;
+      if (Date.now() - Date.parse(other.updatedAt) < 15 * 60_000) return undefined;
+      other.status = 'publish_unknown';
+      other.errorCode = 'PUBLISH_OUTCOME_UNKNOWN';
+      other.errorMessage = '发布中断，请先在闲鱼核对商品';
+    }
     draft.status = 'publishing';
     draft.updatedAt = new Date().toISOString();
     return this.listingDraftView(draft);
@@ -1181,7 +1262,7 @@ export class MemoryStore implements Store {
 
   async addListingDraftImage(input: { adminId: string; draftId: string; storageKey?: string; source: ListingDraftImageRecord['source']; isCover?: boolean; sourceUrl?: string; sourceSeller?: string; generationPrompt?: string; checksum?: string; mimeType?: string; sortOrder?: number }): Promise<ListingDraftImageRecord> {
     const draft = this.listingDrafts.get(input.draftId);
-    if (!draft || draft.adminId !== input.adminId) throw new Error('LISTING_DRAFT_NOT_FOUND');
+    if (!draft || draft.adminId !== input.adminId || !this.listingScope(draft)) throw new Error('LISTING_DRAFT_NOT_FOUND');
     const now = new Date().toISOString();
     const image: ListingDraftImageRecord = { id: createId(), draftId: input.draftId, storageKey: input.storageKey, source: input.source, isCover: input.isCover ?? false, sourceUrl: input.sourceUrl, sourceSeller: input.sourceSeller, generationPrompt: input.generationPrompt, checksum: input.checksum, mimeType: input.mimeType, sortOrder: input.sortOrder ?? 0, createdAt: now };
     this.listingDraftImages.set(image.id, image);
@@ -1190,13 +1271,13 @@ export class MemoryStore implements Store {
 
   async listListingDraftImages(adminId: string, draftId: string): Promise<ListingDraftImageRecord[]> {
     const draft = this.listingDrafts.get(draftId);
-    if (!draft || draft.adminId !== adminId) return [];
+    if (!draft || draft.adminId !== adminId || !this.listingScope(draft)) return [];
     return [...this.listingDraftImages.values()].filter((image) => image.draftId === draftId).sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)).map((image) => ({ ...image }));
   }
 
   async updateListingDraftImage(input: { adminId: string; draftId: string; imageId: string; patch: { isCover?: boolean; sortOrder?: number; storageKey?: string; checksum?: string; generationPrompt?: string; mimeType?: string } }): Promise<ListingDraftImageRecord | undefined> {
     const draft = this.listingDrafts.get(input.draftId);
-    if (!draft || draft.adminId !== input.adminId) return undefined;
+    if (!draft || draft.adminId !== input.adminId || !this.listingScope(draft)) return undefined;
     const image = this.listingDraftImages.get(input.imageId);
     if (!image || image.draftId !== input.draftId) return undefined;
     if (input.patch.isCover !== undefined) image.isCover = input.patch.isCover;
@@ -1209,12 +1290,14 @@ export class MemoryStore implements Store {
   }
 
   async countListingDraftsPublishedSince(adminId: string, accountId: string, dayStart: string): Promise<number> {
-    return [...this.listingDrafts.values()].filter((draft) => draft.adminId === adminId && draft.accountId === accountId && draft.status === 'published' && draft.publishedAt && draft.publishedAt >= dayStart).length;
+    if (!(await this.hasAccountScope(adminId, accountId))) return 0;
+    return [...this.listingDrafts.values()].filter(draft => draft.accountId === accountId && ['published','publish_unknown'].includes(draft.status) && (draft.publishedAt ?? draft.updatedAt) >= dayStart).length;
   }
 
   async getLastListingPublishAt(adminId: string, accountId: string): Promise<string | undefined> {
-    const published = [...this.listingDrafts.values()].filter((draft) => draft.adminId === adminId && draft.accountId === accountId && draft.status === 'published' && draft.publishedAt).sort((a, b) => (b.publishedAt ?? '').localeCompare(a.publishedAt ?? ''));
-    return published[0]?.publishedAt;
+    if (!(await this.hasAccountScope(adminId, accountId))) return undefined;
+    return [...this.listingDrafts.values()].filter(draft => draft.accountId === accountId && ['published','publish_unknown'].includes(draft.status))
+      .map(draft => draft.publishedAt ?? draft.updatedAt).sort().at(-1);
   }
 
   /**
@@ -1260,13 +1343,17 @@ export class MemoryStore implements Store {
     return { ...failed };
   }
 
-  async softDeleteMessagesNotInSince(adminId: string, conversationId: string, externalRefsKept: string[], since: string, reason: ConversationDeletedReason): Promise<number> {
+  async softDeleteMessagesNotInSince(adminId: string, conversationId: string, externalRefsKept: string[], since: string, reason: ConversationDeletedReason, window: { before: string; expectedVersion: number }): Promise<number> {
     const conversation = await this.getConversation(adminId, conversationId);
-    if (!conversation) return 0;
+    if (!conversation || !externalRefsKept.length || !(Date.parse(since) < Date.parse(window.before))
+      || this.conversations.get(conversationId)?.version !== window.expectedVersion || conversation.missingCount) return 0;
     const kept = new Set(externalRefsKept);
+    const keptByAlias = new Set(externalRefsKept.map((ref) => this.inboundMessageAliases.get(`${conversation.accountId}:${conversationId}:${ref}`)));
     let count = 0;
     for (const message of this.messages.values()) {
-      if (message.conversationId !== conversationId || message.deletedAt || !message.externalMessageRef || kept.has(message.externalMessageRef) || message.createdAt < since) continue;
+      if (message.conversationId !== conversationId || message.deletedAt || !message.externalMessageRef || kept.has(message.externalMessageRef)
+        || keptByAlias.has(message.id) || message.riskFlags.includes('source_timestamp_invalid')
+        || !(Date.parse(message.createdAt) > Date.parse(since) && Date.parse(message.createdAt) < Date.parse(window.before))) continue;
       message.deletedAt = new Date().toISOString();
       message.deletedReason = reason;
       count += 1;
@@ -1274,29 +1361,44 @@ export class MemoryStore implements Store {
     return count;
   }
 
-  async listExpiredMessages(input: { createdBefore: string; limit?: number }): Promise<MessageRecord[]> {
-    const limit = Math.max(1, Math.min(1000, Math.trunc(input.limit ?? 100)));
-    return [...this.messages.values()]
-      .filter((message) => message.createdAt < input.createdBefore)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
-      .slice(0, limit)
-      .map((message) => ({ ...message, riskFlags: [...message.riskFlags] }));
+  private archivePayload(message: MessageRecord): MessageArchiveRecord['payload'] {
+    const prefix = `${message.accountId}:${message.conversationId}:`;
+    const externalMessageRefAliases = [...this.inboundMessageAliases.entries()]
+      .filter(([key, id]) => id === message.id && key.startsWith(prefix))
+      .map(([key]) => key.slice(prefix.length)).sort();
+    return { ...message, riskFlags: [...message.riskFlags], externalMessageRefAliases };
   }
 
-  async recordMessageArchives(rows: MessageArchiveRecord[]): Promise<number> {
-    let inserted = 0;
-    for (const row of rows) {
-      if ([...this.messageArchives.values()].some((existing) => existing.messageId === row.messageId)) continue;
-      this.messageArchives.set(row.id, { ...row, payload: { ...row.payload, riskFlags: [...row.payload.riskFlags] } });
-      inserted += 1;
+  private retentionExclusions(cutoff: string): Set<string> {
+    const blocked = new Set([...this.inboundInbox.values()].map((item) => item.inboundMessageId));
+    for (const run of this.autoReplyRuns.values()) {
+      blocked.add(run.inboundMessageId);
+      if (run.outboundMessageId) blocked.add(run.outboundMessageId);
     }
-    return inserted;
+    for (const item of this.messageArchives.values()) if (item.restoredAt && item.restoredAt >= cutoff) blocked.add(item.messageId);
+    return blocked;
   }
 
-  async deleteMessagesByIds(ids: string[]): Promise<number> {
-    let deleted = 0;
-    for (const id of ids) if (this.messages.delete(id)) deleted += 1;
-    return deleted;
+  async listExpiredMessages(input: { createdBefore: string; limit?: number; excludeIds?: string[] }): Promise<MessageArchiveRecord['payload'][]> {
+    const limit = Math.max(1, Math.min(1000, Math.trunc(input.limit ?? 100)));
+    const blocked = this.retentionExclusions(input.createdBefore);
+    for (const id of input.excludeIds ?? []) blocked.add(id);
+    return [...this.messages.values()]
+      .filter((message) => message.createdAt < input.createdBefore && !blocked.has(message.id))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+      .slice(0, limit).map((message) => this.archivePayload(message));
+  }
+
+  async archiveMessageIfUnchanged(row: MessageArchiveRecord, createdBefore: string): Promise<boolean> {
+    const message = this.messages.get(row.messageId);
+    if (!message || message.accountId !== row.accountId || message.conversationId !== row.conversationId
+      || message.createdAt >= createdBefore || this.retentionExclusions(createdBefore).has(message.id)
+      || !isDeepStrictEqual(this.archivePayload(message), row.payload)) return false;
+    const previous = [...this.messageArchives.values()].find((item) => item.messageId === row.messageId);
+    const id = previous?.id ?? row.id;
+    this.messageArchives.set(id, structuredClone({ ...row, id }));
+    for (const [key, messageId] of this.inboundMessageAliases) if (messageId === message.id) this.inboundMessageAliases.delete(key);
+    return this.messages.delete(message.id);
   }
 
   async listMessageArchives(adminId: string, input: { accountId?: string; limit?: number }): Promise<MessageArchiveRecord[]> {
@@ -1307,25 +1409,32 @@ export class MemoryStore implements Store {
       .filter((archive) => scoped.has(archive.accountId) && (!input.accountId || archive.accountId === input.accountId))
       .sort((a, b) => b.archivedAt.localeCompare(a.archivedAt) || b.id.localeCompare(a.id))
       .slice(0, limit)
-      .map((archive) => ({ ...archive, payload: { ...archive.payload, riskFlags: [...archive.payload.riskFlags] } }));
+      .map((archive) => structuredClone(archive));
   }
 
   async getMessageArchive(adminId: string, archiveId: string): Promise<MessageArchiveRecord | undefined> {
     const archive = this.messageArchives.get(archiveId);
     if (!archive || !(await this.hasAccountScope(adminId, archive.accountId))) return undefined;
-    return { ...archive, payload: { ...archive.payload, riskFlags: [...archive.payload.riskFlags] } };
+    return structuredClone(archive);
   }
 
   async restoreMessageArchive(adminId: string, archiveId: string): Promise<MessageRecord | undefined> {
     const archive = await this.getMessageArchive(adminId, archiveId);
-    if (!archive) return undefined;
-    if (this.messages.has(archive.messageId)) return undefined;
-    if ([...this.messages.values()].some((message) => message.conversationId === archive.conversationId && message.externalMessageRef && archive.externalMessageRef && message.externalMessageRef === archive.externalMessageRef)) return undefined;
-    const restored: MessageRecord = { ...archive.payload, riskFlags: [...archive.payload.riskFlags] };
-    this.messages.set(restored.id, restored);
+    if (!archive || archive.restoredAt || this.messages.has(archive.messageId)) return undefined;
+    const { externalMessageRefAliases = [], ...message } = archive.payload;
+    if (message.id !== archive.messageId || message.accountId !== archive.accountId || message.conversationId !== archive.conversationId
+      || this.conversations.get(message.conversationId)?.accountId !== message.accountId) return undefined;
+    const refs = new Set([message.externalMessageRef, ...externalMessageRefAliases].filter(Boolean));
+    const keys = [...this.inboundMessageAliases.keys()].filter((key) => key.startsWith(`${message.accountId}:`));
+    if ([...this.messages.values()].some((item) => item.accountId === message.accountId && item.externalMessageRef && refs.has(item.externalMessageRef))
+      || keys.some((key) => refs.has(key.split(':').slice(2).join(':')))) return undefined;
     const stored = this.messageArchives.get(archiveId);
-    if (stored) stored.restoredAt = new Date().toISOString();
-    return { ...restored, riskFlags: [...restored.riskFlags] };
+    if (!stored || stored.restoredAt) return undefined;
+    this.messages.set(message.id, structuredClone(message));
+    for (const ref of externalMessageRefAliases) this.inboundMessageAliases.set(`${message.accountId}:${message.conversationId}:${ref}`, message.id);
+    stored.restoredAt = new Date().toISOString();
+    this.conversations.get(message.conversationId)!.version += 1;
+    return structuredClone(message);
   }
 
   async listCouponBatches(adminId: string, query: CouponBatchListQuery): Promise<CouponBatchListResult> {
@@ -1577,8 +1686,10 @@ export class MemoryStore implements Store {
       // caller routes the reservation to manual review.
       let consumedOrderNo: string | undefined;
       if (reservation.purpose === 'delivery') {
-        const guardEntry = [...this.deliveryGuards.entries()].find(([, guard]) => guard.executionKey === input.executionKey && guard.status === 'active');
-        const sent = [...this.deliverySteps.values()].some((step) => step.executionKey === input.executionKey && step.status === 'succeeded');
+        const guardEntry = [...this.deliveryGuards.entries()].find(([key, guard]) =>
+          key.startsWith(reservation.accountId + ':') && guard.executionKey === input.executionKey && guard.status === 'active');
+        const sent = guardEntry && [...this.deliverySteps.entries()].some(([key, step]) =>
+          key.startsWith(guardEntry[0] + ':') && step.executionKey === input.executionKey && step.status === 'succeeded');
         if (!guardEntry || !sent) throw new Error('COUPON_COMMIT_WITHOUT_SEND_PROOF');
         consumedOrderNo = guardEntry[0].slice(guardEntry[0].indexOf(':') + 1) || undefined;
       }
@@ -1593,6 +1704,11 @@ export class MemoryStore implements Store {
       for (const item of selected as CouponItemRecord[]) {
         const batch = this.couponBatches.get(item.batchId);
         if (batch?.reusable === true) {
+          if (reservation.purpose === 'delivery') {
+            const receipts = this.reusableCouponReceipts.get(input.executionKey) ?? new Set<string>();
+            receipts.add(item.id);
+            this.reusableCouponReceipts.set(input.executionKey, receipts);
+          }
           item.status = 'available'; item.reservedUntil = undefined; item.consumedAt = undefined;
           item.consumedByReservationId = undefined; item.consumedByOrderNo = undefined;
         } else {
@@ -1643,7 +1759,7 @@ export class MemoryStore implements Store {
     const limit = Math.min(100, Math.max(1, query.limit ?? 50));
     const cursor = query.cursor ? decodeConversationCursor(query.cursor) : undefined;
     const filtered = [...this.conversations.values()]
-      .filter((item) => !item.deletedAt && scoped.has(item.accountId) && (!query.accountId || item.accountId === query.accountId))
+      .filter((item) => !item.deletedAt && (!query.unreadOnly || item.unreadCount > 0) && scoped.has(item.accountId) && (!query.accountId || item.accountId === query.accountId))
       .sort((left, right) => conversationSortKey(right).localeCompare(conversationSortKey(left)) || right.id.localeCompare(left.id));
     const candidates = filtered.filter((item) => !cursor || isAfterConversationCursor(conversationSortKey(item), item.id, cursor));
     const page = candidates.slice(0, limit);
@@ -1680,6 +1796,8 @@ export class MemoryStore implements Store {
     conversation.deletedReason = undefined;
     conversation.missingSince = undefined;
     conversation.missingCount = 0;
+    conversation.manualMissingCount = 0;
+    conversation.manualMissingSince = undefined;
     conversation.version += 1;
     return true;
   }
@@ -1700,15 +1818,18 @@ export class MemoryStore implements Store {
     return { ...event, payload: { ...event.payload } };
   }
 
-  async softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined> {
+  async softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason, expectedVersion?: number): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined> {
     const conversation = this.conversations.get(conversationId);
     if (!conversation || conversation.deletedAt || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
+    if (reason === 'remote_missing' && (conversation.version !== expectedVersion || !conversation.manualMissingCount)) return undefined;
     // Only the conversation row is soft-deleted. Its messages stay intact so
     // a later inbound message restores the full history with it.
     conversation.deletedAt = new Date().toISOString();
     conversation.deletedReason = reason;
     conversation.missingSince = undefined;
     conversation.missingCount = 0;
+    conversation.manualMissingCount = 0;
+    conversation.manualMissingSince = undefined;
     conversation.version += 1;
     const event = this.appendConversationEvent(conversation, 'chat.conversation.deleted', `soft-delete:${conversation.id}`);
     return { conversation: { ...conversation }, event };
@@ -1739,29 +1860,38 @@ export class MemoryStore implements Store {
     return { conversation: { ...conversation }, event };
   }
 
-  async markConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
+  async markConversationMissing(adminId: string, conversationId: string, expectedVersion: number, manual: boolean): Promise<ConversationRecord | undefined> {
     const conversation = this.conversations.get(conversationId);
     if (!conversation || conversation.deletedAt || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
+    if (conversation.version !== expectedVersion || conversation.deletedAt) return undefined;
+    if (manual) {
+      conversation.manualMissingCount = (conversation.manualMissingCount ?? 0) + 1;
+      conversation.manualMissingSince ??= new Date().toISOString();
+    }
+    conversation.version += 1;
     conversation.missingCount = (conversation.missingCount ?? 0) + 1;
     conversation.missingSince ??= new Date().toISOString();
     return { ...conversation };
   }
 
-  async clearConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
+  async clearConversationMissing(adminId: string, conversationId: string, expectedVersion: number): Promise<ConversationRecord | undefined> {
     const conversation = this.conversations.get(conversationId);
     if (!conversation || conversation.deletedAt || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
-    if (!conversation.missingSince && (conversation.missingCount ?? 0) === 0) return undefined;
+    if (conversation.version !== expectedVersion || (!conversation.missingSince && (conversation.missingCount ?? 0) === 0)) return undefined;
+    conversation.version += 1;
     conversation.missingSince = undefined;
     conversation.missingCount = 0;
+    conversation.manualMissingCount = 0;
+    conversation.manualMissingSince = undefined;
     return { ...conversation };
   }
 
-  async listConversationExternalRefs(adminId: string, accountId: string): Promise<Array<{ conversationId: string; externalConversationRef: string; missingSince?: string; missingCount: number }>> {
+  async listConversationExternalRefs(adminId: string, accountId: string): Promise<Array<{ conversationId: string; externalConversationRef: string; version: number; missingSince?: string; missingCount: number }>> {
     if (!(await this.hasAccountScope(adminId, accountId))) return [];
     return [...this.conversations.values()]
       .filter((item) => !item.deletedAt && item.accountId === accountId && item.externalConversationRef)
       .sort((left, right) => conversationSortKey(right).localeCompare(conversationSortKey(left)) || right.id.localeCompare(left.id))
-      .map((item) => ({ conversationId: item.id, externalConversationRef: item.externalConversationRef!, missingSince: item.missingSince, missingCount: item.missingCount ?? 0 }));
+      .map((item) => ({ conversationId: item.id, externalConversationRef: item.externalConversationRef!, version: item.version, missingSince: item.missingSince, missingCount: item.missingCount ?? 0 }));
   }
 
   async softDeleteMessagesNotIn(adminId: string, conversationId: string, externalRefsKept: string[], reason: ConversationDeletedReason): Promise<number> {
@@ -1822,6 +1952,8 @@ export class MemoryStore implements Store {
       // message restores it (see createMessage).
       current.missingSince = undefined;
       current.missingCount = 0;
+      current.manualMissingCount = 0;
+      current.manualMissingSince = undefined;
       if (current.deletedReason === 'remote_missing') { current.deletedAt = undefined; current.deletedReason = undefined; }
       if (input.unreadCount !== undefined) current.unreadCount = Math.max(0, Math.trunc(input.unreadCount));
       if (input.lastMessageAt && (!current.lastMessageAt || input.lastMessageAt >= current.lastMessageAt)) {
@@ -1934,11 +2066,34 @@ export class MemoryStore implements Store {
     return message ? { ...message, riskFlags: [...message.riskFlags] } : undefined;
   }
 
-  async reconcileExternalMessage(input: { adminId: string; conversationId: string; externalMessageRef: string; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; source?: MessageRecord['source']; riskFlags?: string[]; traceId?: string }): Promise<{ message: MessageRecord; event?: ConversationEventRecord } | undefined> {
-    const conversation = await this.getConversation(input.adminId, input.conversationId);
+  private resolveMessageRefs(conversation: ConversationRecord, refs: string[]): { message?: MessageRecord; added: boolean } {
+    const keys = new Set(refs);
+    const matched = [...this.messages.values()].filter((item) => item.conversationId === conversation.id
+      && (keys.has(item.externalMessageRef ?? '') || refs.some(ref => this.inboundMessageAliases.get(`${conversation.accountId}:${conversation.id}:${ref}`) === item.id)));
+    if (matched.length > 1) throw new Error('MESSAGE_IDENTITY_CONFLICT');
+    const message = matched[0];
+    const pending = refs.filter(ref => ref !== message?.externalMessageRef);
+    for (const [key, id] of this.inboundMessageAliases) {
+      if (id !== message?.id && key.startsWith(`${conversation.accountId}:`) && keys.has(key.split(':').slice(2).join(':'))) throw new Error('MESSAGE_IDENTITY_CONFLICT');
+    }
+    if (!message) return { added: false };
+    let added = false;
+    for (const ref of pending) {
+      const key = `${conversation.accountId}:${conversation.id}:${ref}`;
+      if (!this.inboundMessageAliases.has(key)) {
+        this.inboundMessageAliases.set(key, message.id);
+        added = true;
+      }
+    }
+    if (added) conversation.version += 1;
+    return { message, added };
+  }
+
+  async reconcileExternalMessage(input: { adminId: string; conversationId: string; externalMessageRef: string; externalMessageRefAliases?: string[]; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; source?: MessageRecord['source']; riskFlags?: string[]; traceId?: string }): Promise<{ message: MessageRecord; event?: ConversationEventRecord } | undefined> {
+    const conversation = await this.getConversationIncludingDeleted(input.adminId, input.conversationId);
     if (!conversation) return undefined;
-    const aliasMessageId = this.inboundMessageAliases.get(`${conversation.accountId}:${input.conversationId}:${input.externalMessageRef}`);
-    const message = [...this.messages.values()].find((item) => item.conversationId === input.conversationId && (item.externalMessageRef === input.externalMessageRef || item.id === aliasMessageId));
+    const refs = [input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter(Boolean);
+    const { message } = this.resolveMessageRefs(conversation, refs);
     if (!message) return undefined;
 
     const systemUpgrade = message.direction === 'inbound' && input.senderRole === 'system' && input.bodyType === 'system';
@@ -1983,20 +2138,21 @@ export class MemoryStore implements Store {
     return { ...conversation };
   }
 
-  async createMessage(input: { adminId: string; conversationId: string; direction: MessageRecord['direction']; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; bodyText?: string; bodyRef?: string; externalMessageRef?: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; orderRef?: string; productRef?: string; riskFlags?: string[]; createdAt?: string; traceId?: string }): Promise<{ message: MessageRecord; event: ConversationEventRecord }> {
+  async createMessage(input: { adminId: string; conversationId: string; direction: MessageRecord['direction']; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; bodyText?: string; bodyRef?: string; externalMessageRef?: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; orderRef?: string; productRef?: string; riskFlags?: string[]; createdAt?: string; traceId?: string }): Promise<{ message: MessageRecord; event: ConversationEventRecord; created?: boolean }> {
     const conversation = await this.getConversationIncludingDeleted(input.adminId, input.conversationId);
     if (!conversation) throw new Error('CONVERSATION_NOT_FOUND');
     // A new message for a soft-deleted conversation restores it (with its
     // history, which soft-delete deliberately leaves intact).
-    this.restoreConversation(conversation);
-    if (input.externalMessageRef) {
-      const refs = new Set([input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter((value): value is string => Boolean(value)));
-      const existing = [...this.messages.values()].find((item) => item.conversationId === input.conversationId && (refs.has(item.externalMessageRef ?? '') || [...refs].some((ref) => this.inboundMessageAliases.get(`${conversation.accountId}:${input.conversationId}:${ref}`) === item.id)));
+    if (input.externalMessageRef || input.externalMessageRefAliases?.length) {
+      const refs = [input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter((ref): ref is string => Boolean(ref));
+      const { message: existing } = this.resolveMessageRefs(conversation, refs);
       if (existing) {
         const event = this.eventForMessage(input.conversationId, existing.id);
-        if (event) return { message: { ...existing, riskFlags: [...existing.riskFlags] }, event: { ...event, payload: { ...event.payload } } };
+        if (event) return { created: false, message: { ...existing, riskFlags: [...existing.riskFlags] }, event: { ...event, payload: { ...event.payload } } };
+        throw new Error('MESSAGE_EVENT_MISSING');
       }
     }
+    this.restoreConversation(conversation);
     const now = input.createdAt ?? new Date().toISOString();
     const message: MessageRecord = { id: createId(), conversationId: conversation.id, accountId: conversation.accountId, direction: input.direction, senderRole: input.senderRole, bodyType: input.bodyType, bodyText: input.bodyText, bodyRef: input.bodyRef, redactionState: 'visible', status: 'created', readStatus: 0, externalMessageRef: input.externalMessageRef, source: input.source, orderRef: input.orderRef, productRef: input.productRef, riskFlags: [...(input.riskFlags ?? [])], handlingMode: conversation.handlingMode, createdAt: now };
     this.messages.set(message.id, message);
@@ -2008,6 +2164,10 @@ export class MemoryStore implements Store {
       conversation.lastMessageAt = now;
     }
     if (now > conversation.updatedAt) conversation.updatedAt = now;
+    conversation.missingSince = undefined;
+    conversation.missingCount = 0;
+    conversation.manualMissingCount = 0;
+    conversation.manualMissingSince = undefined;
     conversation.version += 1;
     if (message.direction === 'inbound') conversation.unreadCount += 1;
     const cursor = (this.conversationCursors.get(conversation.id) ?? 0) + 1;
@@ -3178,14 +3338,37 @@ export class MemoryStore implements Store {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const existing = [...this.deliveryRecords.values()].find((candidate) => candidate.accountId === input.accountId && candidate.idempotencyScope === input.idempotencyScope && candidate.idempotencyKey === input.idempotencyKey);
     if (existing) return structuredClone(existing);
+    const order = [...this.orders.values()].find(row => row.id === input.orderId && row.accountId === input.accountId && row.orderNo === input.orderNo);
+    const previous = [...this.deliveryRecords.values()].filter(row => row.orderId === input.orderId);
+    if (!order || !['pending', 'failed'].includes(order.deliveryStatus)
+      || previous.some(row => row.status !== 'failed' || row.attempt >= input.attempt)) throw new Error('DELIVERY_ATTEMPT_CONFLICT');
     const now = new Date().toISOString();
     const record: DeliveryRecord = { id: createId(), orderId: input.orderId, orderNo: input.orderNo, accountId: input.accountId, deliveryType: input.deliveryType, status: 'pending', idempotencyScope: input.idempotencyScope, idempotencyKey: input.idempotencyKey, attempt: input.attempt, trackingRef: input.trackingRef, createdAt: now, updatedAt: now };
     this.deliveryRecords.set(record.id, record);
     return structuredClone(record);
   }
-  async updateDeliveryRecord(input: { adminId: string; id: string; status: DeliveryRecordStatus; externalOutcome?: 'known_success' | 'known_failure' | 'unknown'; externalRef?: string; couponItemId?: string; trackingRef?: string; deliveredAt?: string; failureCode?: string; failureMessage?: string }): Promise<DeliveryRecord | undefined> {
+  async updateDeliveryRecord(input: DeliveryRecordUpdate): Promise<DeliveryRecord | undefined> {
     const existing = this.deliveryRecords.get(input.id);
     if (!existing || !(await this.hasAccountScope(input.adminId, existing.accountId))) return undefined;
+    const order = [...this.orders.values()].find(row => row.id === existing.orderId && row.accountId === existing.accountId);
+    if (!order || !canTransitionDelivery(existing.status, input.status, order.deliveryStatus)
+      || [...this.deliveryRecords.values()].some(row => row.orderId === existing.orderId && row.attempt > existing.attempt)) return undefined;
+    const itemId = input.couponItemId ?? existing.couponItemId;
+    if (itemId) {
+      const item = this.couponItems.get(itemId);
+      if (!item || this.couponBatches.get(item.batchId)?.accountId !== existing.accountId) throw new Error('DELIVERY_COUPON_SCOPE_MISMATCH');
+      const key = `manual-delivery:${existing.accountId}:${existing.orderNo}`;
+      if (input.status === 'succeeded' && !this.reusableCouponReceipts.get(key)?.has(itemId)) {
+        if (this.oneTimeDeliveryItems.has(itemId)) throw new Error('DELIVERY_COUPON_ALREADY_USED');
+        this.oneTimeDeliveryItems.add(itemId);
+      }
+    }
+    if (input.syncOrder && (order.deliveryStatus !== 'delivered' || input.status === 'succeeded')) {
+      const state = deliveryOrderState(input);
+      Object.assign(order, { deliveryStatus: state.status, deliveryFailReason: state.reason, deliveryType: existing.deliveryType,
+        updatedAt: new Date().toISOString(), configVersion: order.configVersion + 1 });
+      if (state.status === 'delivered' && order.orderStatus === 'failed') order.orderStatus = 'open';
+    }
     Object.assign(existing, {
       status: input.status,
       ...(input.externalOutcome !== undefined ? { externalOutcome: input.externalOutcome } : {}),
@@ -3195,6 +3378,7 @@ export class MemoryStore implements Store {
       ...(input.deliveredAt !== undefined ? { deliveredAt: input.deliveredAt } : {}),
       ...(input.failureCode !== undefined ? { failureCode: input.failureCode } : {}),
       ...(input.failureMessage !== undefined ? { failureMessage: input.failureMessage } : {}),
+      ...(input.status === 'succeeded' ? { failureCode: undefined, failureMessage: undefined } : {}),
       updatedAt: new Date().toISOString(),
     });
     return structuredClone(existing);

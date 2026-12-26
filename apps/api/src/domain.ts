@@ -189,7 +189,7 @@ export interface ProductRecord {
 }
 
 /** Stage 5 M1 (AUTO_LISTING_DESIGN §5): one generation = one draft row. */
-export type ListingDraftStatus = 'generating' | 'draft' | 'ready' | 'publishing' | 'published' | 'failed' | 'archived';
+export type ListingDraftStatus = 'generating' | 'draft' | 'ready' | 'publishing' | 'publish_unknown' | 'published' | 'failed' | 'archived';
 export type ListingDraftImageSource = 'own' | 'ai' | 'reference';
 
 export interface ListingPrompt {
@@ -246,6 +246,25 @@ export interface ListingDraftRecord {
   imageGenerationCount: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ListingDraftUpdate {
+  adminId: string;
+  draftId: string;
+  expectedGenerationVersion?: number;
+  expectedStatus?: ListingDraftStatus;
+  expectedImageGenerationCount?: number;
+  /** Only reserve an idle or expired image-generation lease. */
+  imageLeaseBefore?: string;
+  imagePatch?: { imageId: string } & Partial<Pick<ListingDraftImageRecord, 'isCover' | 'sortOrder' | 'storageKey' | 'generationPrompt' | 'checksum' | 'mimeType'>>;
+  appendImage?: Omit<ListingDraftImageRecord, 'draftId' | 'createdAt' | 'id'>;
+  patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef' | 'generationVersion' | 'imageGenerationCount'>> & {
+    originalPriceMinor?: number | null;
+    publishedAt?: string | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    claimedAt?: string | null;
+  };
 }
 
 export interface ListingDraftImageRecord {
@@ -316,7 +335,7 @@ export interface MessageArchiveRecord {
   conversationId: string;
   externalMessageRef?: string;
   storageKey: string;
-  payload: MessageRecord;
+  payload: MessageRecord & { externalMessageRefAliases?: string[] };
   deletedAt?: string;
   deletedReason?: ConversationDeletedReason;
   archivedAt: string;
@@ -923,6 +942,8 @@ export interface ConversationRecord {
   missingSince?: string;
   /** Consecutive syncs at which the conversation was absent from the remote list. */
   missingCount?: number;
+  manualMissingCount?: number;
+  manualMissingSince?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -1378,6 +1399,7 @@ export interface ConversationEventRecord {
 }
 
 export interface ConversationListQuery {
+  unreadOnly?: boolean;
   accountId?: string;
   cursor?: string;
   limit?: number;
@@ -1815,6 +1837,7 @@ export interface Store {
   updateProductAutomation(input: { adminId: string; productId: string; expectedConfigVersion: number; config: ProductAutomationConfig; configDigest: string; syncCouponBindings?: boolean }): Promise<ProductAutomationConfigRecord | undefined>;
   updateProductAutomationsBatch(input: { adminId: string; productIds: string[]; expectedConfigVersions: Record<string, number>; config?: ProductAutomationConfig; configDigest?: string; configByProductId?: Record<string, ProductAutomationConfig>; configDigests?: Record<string, string>; syncCouponBindingsByProduct?: Record<string, boolean> }): Promise<ProductAutomationBatchResult>;
   persistXianyuItemDetail(input: XianyuItemDetailPersistenceInput): Promise<ProductRecord | undefined>;
+  dashboardMetrics(adminId: string, period: import('./dashboard-metrics.js').DashboardPeriod): Promise<import('./dashboard-metrics.js').DashboardMetrics>;
   listOrders(adminId: string, query: OrderListQuery): Promise<OrderListResult>;
   listAutoReplyOrders(adminId: string, query: AutoReplyOrderListQuery): Promise<AutoReplyOrderListResult>;
   getOrder(adminId: string, orderNo: string, accountId?: string): Promise<OrderRecord | undefined>;
@@ -1840,7 +1863,7 @@ export interface Store {
   listDeliveryRecords(adminId: string, input: { accountId: string; orderNo: string }): Promise<DeliveryRecord[]>;
   getDeliveryRecordByIdempotency(adminId: string, input: { accountId: string; idempotencyKey: string }): Promise<DeliveryRecord | undefined>;
   createDeliveryRecord(input: { adminId: string; orderId: string; orderNo: string; accountId: string; deliveryType: OrderDeliveryType; idempotencyScope: string; idempotencyKey: string; attempt: number; trackingRef?: string }): Promise<DeliveryRecord>;
-  updateDeliveryRecord(input: { adminId: string; id: string; status: DeliveryRecordStatus; externalOutcome?: ExternalOutcome; externalRef?: string; couponItemId?: string; trackingRef?: string; deliveredAt?: string; failureCode?: string; failureMessage?: string }): Promise<DeliveryRecord | undefined>;
+  updateDeliveryRecord(input: { adminId: string; id: string; status: DeliveryRecordStatus; syncOrder?: boolean; externalOutcome?: ExternalOutcome; externalRef?: string; couponItemId?: string; trackingRef?: string; deliveredAt?: string; failureCode?: string; failureMessage?: string }): Promise<DeliveryRecord | undefined>;
   createOrder(input: { adminId: string; order: Omit<OrderRecord, 'id' | 'createdAt' | 'updatedAt' | 'configVersion' | 'source'> & { id?: string; createdAt?: string; updatedAt?: string; configVersion?: number; source?: OrderSource } }): Promise<OrderRecord>;
   upsertExternalOrder(input: { adminId: string; accountId: string; item: XianyuOrderItem; syncedAt: string; accountName?: string }): Promise<OrderUpsertResult>;
   deleteExternalOrdersNotInSnapshot(input: { adminId: string; accountId: string; orderNos: readonly string[] }): Promise<number>;
@@ -1900,17 +1923,17 @@ export interface Store {
   getConversation(adminId: string, conversationId: string): Promise<ConversationRecord | undefined>;
   markConversationRead(adminId: string, conversationId: string): Promise<ConversationRecord | undefined>;
   /** Soft-delete a conversation (sets deleted_at/deleted_reason, never hard-deletes) and records a chat.conversation.deleted event. Returns undefined when the conversation is missing, out of scope or already deleted. */
-  softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined>;
+  softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason, expectedVersion?: number): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined>;
   /** List soft-deleted conversations (the recycle bin), newest deleted first. Same paging shape as listConversations. */
   listDeletedConversations(adminId: string, query: ConversationListQuery): Promise<ConversationListResult>;
   /** Manually restore a soft-deleted conversation (stage 3 D-18) and record a chat.conversation.restored event. Returns undefined when the conversation is missing, out of scope or not deleted. New inbound messages still restore it automatically, as before. */
   restoreDeletedConversation(adminId: string, conversationId: string): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined>;
   /** Record one sync in which the conversation was absent from the remote list. Increments missing_count and stamps missing_since on first absence. */
-  markConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined>;
+  markConversationMissing(adminId: string, conversationId: string, expectedVersion: number, manual: boolean): Promise<ConversationRecord | undefined>;
   /** Clear the remote-missing markers, e.g. when the conversation is seen on the remote list again. */
-  clearConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined>;
+  clearConversationMissing(adminId: string, conversationId: string, expectedVersion: number): Promise<ConversationRecord | undefined>;
   /** Active (not soft-deleted) conversations of one account that have a remote ref, for the sync diff. Local-only conversations have no remote counterpart and are never reported here. */
-  listConversationExternalRefs(adminId: string, accountId: string): Promise<Array<{ conversationId: string; externalConversationRef: string; missingSince?: string; missingCount: number }>>;
+  listConversationExternalRefs(adminId: string, accountId: string): Promise<Array<{ conversationId: string; externalConversationRef: string; version: number; missingSince?: string; missingCount: number }>>;
   /** Soft-delete the messages of a conversation whose external refs are not in the kept set (message-level diff, used by a later timed sync). Returns the number of messages soft-deleted. */
   softDeleteMessagesNotIn(adminId: string, conversationId: string, externalRefsKept: string[], reason: ConversationDeletedReason): Promise<number>;
   findConversationByExternalRef(adminId: string, accountId: string, externalConversationRef: string): Promise<ConversationRecord | undefined>;
@@ -1922,9 +1945,9 @@ export interface Store {
   listAutoReplyMessages(adminId: string, conversationId: string, query: AutoReplyMessageListQuery): Promise<AutoReplyMessageListResult>;
   listConversationEvents(adminId: string, conversationId: string, afterCursor: number, limit: number): Promise<ConversationEventRecord[]>;
   findMessageByExternalRef(adminId: string, conversationId: string, externalMessageRef: string): Promise<MessageRecord | undefined>;
-  reconcileExternalMessage(input: { adminId: string; conversationId: string; externalMessageRef: string; senderRole: MessageSenderRole; bodyType: MessageBodyType; source?: MessageRecord['source']; riskFlags?: string[]; traceId?: string }): Promise<{ message: MessageRecord; event?: ConversationEventRecord } | undefined>;
+  reconcileExternalMessage(input: { adminId: string; conversationId: string; externalMessageRef: string; externalMessageRefAliases?: string[]; senderRole: MessageSenderRole; bodyType: MessageBodyType; source?: MessageRecord['source']; riskFlags?: string[]; traceId?: string }): Promise<{ message: MessageRecord; event?: ConversationEventRecord } | undefined>;
   createConversation(input: { adminId: string; accountId: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; tradeRole?: ConversationTradeRole; tradeRoleSource?: ConversationTradeRoleSource; tradeRoleItemRef?: string; itemSellerRef?: string; tradeRoleVerifiedAt?: string; externalConversationRef?: string }): Promise<ConversationRecord>;
-  createMessage(input: { adminId: string; conversationId: string; direction: MessageDirection; senderRole: MessageSenderRole; bodyType: MessageBodyType; bodyText?: string; bodyRef?: string; externalMessageRef?: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; orderRef?: string; productRef?: string; riskFlags?: string[]; createdAt?: string; traceId?: string }): Promise<{ message: MessageRecord; event: ConversationEventRecord }>;
+  createMessage(input: { adminId: string; conversationId: string; direction: MessageDirection; senderRole: MessageSenderRole; bodyType: MessageBodyType; bodyText?: string; bodyRef?: string; externalMessageRef?: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; orderRef?: string; productRef?: string; riskFlags?: string[]; createdAt?: string; traceId?: string }): Promise<{ message: MessageRecord; event: ConversationEventRecord; created?: boolean }>;
   createAutoReplyRun(input: { adminId: string; accountId: string; conversationId: string; inboundMessageId: string; intent: string; decision: AutoReplyDecision; status: AutoReplyRunStatus; riskFlags?: string[]; productId?: string; orderRefs?: string[]; inputDigest: string; contextDigest?: string; replyDigest?: string; senderOutcome?: AutoReplyRunRecord['senderOutcome']; outboundMessageId?: string; failureCode?: string }): Promise<AutoReplyRunRecord>;
   updateAutoReplyRun(id: string, patch: AutoReplyRunUpdate): Promise<AutoReplyRunRecord | undefined>;
   getAutoReplyRun(adminId: string, id: string): Promise<AutoReplyRunRecord | undefined>;
@@ -1953,16 +1976,17 @@ export interface Store {
   upsertAccountProxy(input: UpsertAccountProxyInput): Promise<AccountProxyRecord>;
   recordAccountProxyCheck(input: RecordAccountProxyCheckInput): Promise<AccountProxyRecord | undefined>;
   /** Stage 5 M1: auto-listing drafts (migration 086). All methods enforce the admin's account scope; get/list return undefined/empty outside scope. */
-  createListingDraft(input: { adminId: string; accountId: string; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord>;
+  createListingDraft(input: { adminId: string; accountId: string; holdForUpload?: boolean; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord>;
   getListingDraft(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined>;
   listListingDrafts(adminId: string, query: ListingDraftListQuery): Promise<ListingDraftListResult>;
   /** Drafts still waiting for generation, oldest first, for the worker. */
   listGeneratingListingDrafts(limit: number): Promise<ListingDraftRecord[]>;
-  /** Atomically lease one 'generating' draft to a worker (claimed_at fencing, leaseMs). Returns false when already claimed or not generating. */
-  claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<boolean>;
-  updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null; imageGenerationCount?: number } }): Promise<ListingDraftRecord | undefined>;
+  getGeneratingListingDraft(draftId: string): Promise<ListingDraftRecord | undefined>;
+  /** Return the leased generation version, or undefined if busy or no longer generating. */
+  claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<number | undefined>;
+  updateListingDraft(input: ListingDraftUpdate): Promise<ListingDraftRecord | undefined>;
   /** Atomically move a 'draft' (or 'ready') draft to 'publishing'. Returns false when the draft is in any other status — this is the double-publish guard. */
-  claimListingDraftForPublish(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined>;
+  claimListingDraftForPublish(adminId: string, draftId: string, expectedVersion: number): Promise<ListingDraftRecord | undefined>;
   addListingDraftImage(input: { adminId: string; draftId: string; storageKey?: string; source: ListingDraftImageSource; isCover?: boolean; sourceUrl?: string; sourceSeller?: string; generationPrompt?: string; checksum?: string; mimeType?: string; sortOrder?: number }): Promise<ListingDraftImageRecord>;
   listListingDraftImages(adminId: string, draftId: string): Promise<ListingDraftImageRecord[]>;
   updateListingDraftImage(input: { adminId: string; draftId: string; imageId: string; patch: { isCover?: boolean; sortOrder?: number; storageKey?: string; checksum?: string; generationPrompt?: string; mimeType?: string } }): Promise<ListingDraftImageRecord | undefined>;
@@ -1988,12 +2012,11 @@ export interface Store {
   /**
    * Stage 7 B (message-level diff): soft-delete the messages of a
    * conversation whose external refs are not in the kept set AND whose
-   * created_at is at/after `since` (the oldest message on the remote page).
-   * The `since` bound is what makes a partial remote page safe: messages
-   * older than the fetched window are never touched. Returns the number of
-   * messages soft-deleted.
+   * timestamps are strictly inside a complete remote window. Keep both
+   * boundaries and any message known through an alias. A changed conversation
+   * invalidates the snapshot.
    */
-  softDeleteMessagesNotInSince(adminId: string, conversationId: string, externalRefsKept: string[], since: string, reason: ConversationDeletedReason): Promise<number>;
+  softDeleteMessagesNotInSince(adminId: string, conversationId: string, externalRefsKept: string[], since: string, reason: ConversationDeletedReason, window: { before: string; expectedVersion: number }): Promise<number>;
   /**
    * Stage 7 D-18 (180-day message retention): messages older than the
    * cutoff, oldest first, across all accounts (system worker scope, no
@@ -2001,11 +2024,9 @@ export interface Store {
    * already soft-deleted messages: they follow the same 180-day rule and
    * their archive records keep deleted_at/deleted_reason.
    */
-  listExpiredMessages(input: { createdBefore: string; limit?: number }): Promise<MessageRecord[]>;
-  /** Insert message archive rows (one per archived message); duplicates by message_id are ignored so a re-run after a crash never double-archives. */
-  recordMessageArchives(rows: MessageArchiveRecord[]): Promise<number>;
-  /** Hard-delete message rows that have already been archived. Only call after the object-storage write AND the archive row both succeeded. */
-  deleteMessagesByIds(ids: string[]): Promise<number>;
+  listExpiredMessages(input: { createdBefore: string; limit?: number; excludeIds?: string[] }): Promise<MessageArchiveRecord['payload'][]>;
+  /** Commit the index and remove the unchanged source in one transaction after upload. */
+  archiveMessageIfUnchanged(row: MessageArchiveRecord, createdBefore: string): Promise<boolean>;
   /** Archive records of one admin's accounts, newest archived first (queryable audit trail for the retention sweep). */
   listMessageArchives(adminId: string, input: { accountId?: string; limit?: number }): Promise<MessageArchiveRecord[]>;
   /** One archive record, scope-checked. */

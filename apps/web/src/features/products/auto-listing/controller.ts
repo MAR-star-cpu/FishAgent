@@ -2,13 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { toAutoListingError, type AutoListingApi, type AutoListingError } from './api';
 import type { ListingDraftGenerateInput, ListingDraftPatch, ListingDraftPublishInput, ListingDraftPublishResult, ListingDraftVM } from './types';
 
-export type AutoListingStep = 'prompt' | 'generating' | 'review' | 'published' | 'failed' | 'archived';
+export type AutoListingStep = 'prompt' | 'generating' | 'review' | 'publish_unknown' | 'published' | 'failed' | 'archived';
 
 /** Pure step mapping from a draft's server status (unit-tested). */
 export function autoListingStepForDraft(draft: ListingDraftVM | undefined): AutoListingStep {
   if (!draft) return 'prompt';
   if (draft.status === 'generating' || draft.status === 'publishing') return 'generating';
   if (draft.status === 'draft' || draft.status === 'ready') return 'review';
+  if (draft.status === 'publish_unknown') return 'publish_unknown';
   if (draft.status === 'published') return 'published';
   // Stage 6 M2 (N-2 fix): an archived draft is its own step — it used to
   // fall through to 'failed' and show "草稿生成失败：未知错误".
@@ -34,12 +35,27 @@ export function useAutoListingController({ api, accountId, pollMs = 2000 }: UseA
   draftRef.current = draft;
 
   const applyDraft = useCallback((next: ListingDraftVM) => {
+    draftRef.current = next;
     setDraft(next);
     setStep(autoListingStepForDraft(next));
     if (next.status === 'failed' && next.errorMessage) {
       setError({ code: next.errorCode ?? 'MODEL_PROVIDER_EMPTY', retryable: true, message: next.errorMessage });
     }
   }, []);
+
+  const resume = useCallback(async (draftId: string) => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const next = await api.getDraft(draftId);
+      if (next.accountId !== accountId) throw new Error('草稿与当前账号不符');
+      setImageDataUrls({});
+      setPublishResult(undefined);
+      applyDraft(next);
+    } catch (caught) {
+      setError(toAutoListingError(caught));
+    } finally { setBusy(false); }
+  }, [accountId, api, applyDraft]);
 
   // Poll while the draft is generating; the worker fills the copy in.
   useEffect(() => {
@@ -99,7 +115,7 @@ export function useAutoListingController({ api, accountId, pollMs = 2000 }: UseA
     setBusy(true);
     setError(undefined);
     try {
-      applyDraft(await api.regenerateCopy(current.id));
+      applyDraft(await api.regenerateCopy(current.id, { expectedGenerationVersion: current.generationVersion }));
     } catch (caught) {
       setError(toAutoListingError(caught));
     } finally {
@@ -119,7 +135,7 @@ export function useAutoListingController({ api, accountId, pollMs = 2000 }: UseA
     setRegeneratingImageId(imageId ?? '__append__');
     setError(undefined);
     try {
-      const updated = await api.regenerateImage(current.id, imageId);
+      const updated = await api.regenerateImage(current.id, imageId, { expectedGenerationVersion: current.generationVersion });
       if (imageId) {
         setImageDataUrls((previous) => {
           const next = { ...previous };
@@ -161,7 +177,7 @@ export function useAutoListingController({ api, accountId, pollMs = 2000 }: UseA
     setBusy(true);
     setError(undefined);
     try {
-      const updated = await api.updateReference(current.id, { links, referencePriceMinor });
+      const updated = await api.updateReference(current.id, { links, referencePriceMinor }, { expectedGenerationVersion: current.generationVersion });
       applyDraft(updated);
       return updated;
     } catch (caught) {
@@ -173,24 +189,49 @@ export function useAutoListingController({ api, accountId, pollMs = 2000 }: UseA
     }
   }, [api, applyDraft]);
 
-  const publish = useCallback(async (input: ListingDraftPublishInput = {}) => {
+  const publishAttempt = useRef<{ fingerprint: string; key: string } | undefined>(undefined);
+  const publishing = useRef(false);
+  const publish = useCallback(async (input: ListingDraftPublishInput, edits: ListingDraftPatch | undefined) => {
     const current = draftRef.current;
-    if (!current) return undefined;
+    if (!current || publishing.current || !['draft', 'ready'].includes(current.status)) return undefined;
+    publishing.current = true;
     setBusy(true);
     setError(undefined);
+    let attempted = false;
     try {
-      const result = await api.publish(current.id, input);
+      const saved = edits ? await api.updateDraft(current.id, edits, { expectedGenerationVersion: current.generationVersion }) : current;
+      if (edits) {
+        applyDraft(saved);
+        if (saved.title !== edits.title || saved.description !== edits.description || saved.priceMinor !== edits.priceMinor) {
+          setError({ code: 'REVIEW_SAVED_DRAFT', message: '保存时已调整文案，请核对更新后的草稿再发布。', retryable: false });
+          return undefined;
+        }
+      }
+      const body = { ...input, expectedGenerationVersion: saved.generationVersion };
+      const fingerprint = JSON.stringify([current.id, body]);
+      if (publishAttempt.current?.fingerprint !== fingerprint) {
+        publishAttempt.current = { fingerprint, key: `auto-listing-publish-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`}` };
+      }
+      attempted = true;
+      const result = await api.publish(current.id, body, { idempotencyKey: publishAttempt.current.key });
       setPublishResult(result);
       applyDraft(result.draft);
       return result;
     } catch (caught) {
       const mapped = toAutoListingError(caught);
       setError(mapped);
-      // A blocked publish leaves the draft editable: refresh it so the
-      // recorded error and warnings are visible on the review step.
-      try { applyDraft(await api.getDraft(current.id)); } catch { /* keep the local draft */ }
+      // Never pair a newer revision with stale local form fields. Conflicts
+      // require an explicit reload. Lost responses must read server state.
+      if (attempted && mapped.code !== 'DRAFT_VERSION_CONFLICT') {
+        try {
+          const latest = await api.getDraft(current.id);
+          if (latest.status !== 'draft' || latest.generationVersion === draftRef.current?.generationVersion) applyDraft(latest);
+          if (latest.status === 'published') setError(undefined);
+        } catch { /* retain this attempt key and the local draft */ }
+      }
       throw mapped;
     } finally {
+      publishing.current = false;
       setBusy(false);
     }
   }, [api, applyDraft]);
@@ -201,7 +242,7 @@ export function useAutoListingController({ api, accountId, pollMs = 2000 }: UseA
     setBusy(true);
     setError(undefined);
     try {
-      applyDraft(await api.archive(current.id));
+      applyDraft(await api.archive(current.id, { expectedGenerationVersion: current.generationVersion }));
     } catch (caught) {
       setError(toAutoListingError(caught));
     } finally {
@@ -210,6 +251,7 @@ export function useAutoListingController({ api, accountId, pollMs = 2000 }: UseA
   }, [api, applyDraft]);
 
   const reset = useCallback(() => {
+    draftRef.current = undefined;
     setDraft(undefined);
     setPublishResult(undefined);
     setError(undefined);
@@ -226,6 +268,7 @@ export function useAutoListingController({ api, accountId, pollMs = 2000 }: UseA
     publishResult,
     imageDataUrls,
     generate,
+    resume,
     regenerateCopy,
     regenerateImage,
     saveDraft,

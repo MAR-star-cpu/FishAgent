@@ -66,16 +66,15 @@ describe('createMockAutoListingApi', () => {
     await expect(api.publish(referenceDraft.id)).rejects.toMatchObject({ payload: { error: { code: 'REFERENCE_IMAGE_BLOCKED' } } });
   });
 
-  it('enforces optimistic versioning on updateDraft (only regenerate bumps the version)', async () => {
+  it('advances the draft version on every save and rejects stale writers', async () => {
     const api = createMockAutoListingApi([seedDraft()]);
     const updated = await api.updateDraft('draft-seed-1', { title: '新标题' }, { expectedGenerationVersion: 1 });
     expect(updated.title).toBe('新标题');
-    expect(updated.generationVersion).toBe(1);
-    // A stale writer that still holds the pre-regenerate version (2) conflicts.
-    await expect(api.updateDraft('draft-seed-1', { title: '旧版本' }, { expectedGenerationVersion: 2 })).rejects.toMatchObject({ payload: { error: { code: 'DRAFT_VERSION_CONFLICT' } } });
-    // The same version still edits after a plain save, mirroring the server.
-    const again = await api.updateDraft('draft-seed-1', { title: '再改一次' }, { expectedGenerationVersion: 1 });
+    expect(updated.generationVersion).toBe(2);
+    await expect(api.updateDraft('draft-seed-1', { title: '旧版本' }, { expectedGenerationVersion: 1 })).rejects.toMatchObject({ payload: { error: { code: 'DRAFT_VERSION_CONFLICT' } } });
+    const again = await api.updateDraft('draft-seed-1', { title: '再改一次' }, { expectedGenerationVersion: updated.generationVersion });
     expect(again.title).toBe('再改一次');
+    expect(again.generationVersion).toBe(3);
   });
 
   it('updates the manual reference summary', async () => {

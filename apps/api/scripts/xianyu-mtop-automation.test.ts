@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { XianyuMtopClient } from '../src/xianyu-mtop.js';
+import { PRODUCT_PUBLISH_API, XianyuMtopClient } from '../src/xianyu-mtop.js';
 
 const credential = { cookieHeader: 'unb=seller-1; _m_h5_tk=token_1_suffix' };
 
@@ -139,7 +139,7 @@ test('readOrderDetail parses orderInfoVO snapshot and preserves seller role refe
   }
 });
 
-test('mutation transport exhaustion is classified as unknown, never failed', async () => {
+test('lost shipment response is unknown and must not repeat the mutation', async () => {
   const originalFetch = globalThis.fetch;
   let attempts = 0;
   globalThis.fetch = async () => {
@@ -150,10 +150,32 @@ test('mutation transport exhaustion is classified as unknown, never failed', asy
     const result = await createClient().confirmShipment('admin-1', 'account-1', 'ORDER-004');
     assert.equal(result.status, 'unknown');
     assert.equal(result.errorCode, 'MTOP_RETRY_EXHAUSTED');
-    assert.equal(attempts, 3);
+    assert.equal(attempts, 1);
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('read retries still tolerate transient network failures', async () => {
+  const original = globalThis.fetch;
+  let count = 0;
+  globalThis.fetch = async () => { count++; throw new Error('socket hang up'); };
+  try {
+    const result = await createClient().readOrderDetail('admin', 'account', 'ORDER-read');
+    assert.equal(result.success, false);
+    assert.equal(count, 3);
+  } finally { globalThis.fetch = original; }
+});
+
+test('shipment requires a positive business receipt even on HTTP 200', async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const [data, expected] of [[{ success: false }, 'failed'], [{}, 'unknown'], [true, 'succeeded']] as const) {
+      globalThis.fetch = async () => Response.json({ ret: ['SUCCESS::OK'], data });
+      const result = await createClient().confirmShipment('admin', 'account', 'ORDER-non-ack');
+      assert.equal(result.status, expected);
+    }
+  } finally { globalThis.fetch = original; }
 });
 
 test('known MTOP permission rejection is classified as failed', async () => {
@@ -195,5 +217,24 @@ test('invalid mutation inputs fail locally without touching the network', async 
     assert.equal(called, false);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('product publish never resends on connection loss, stalled response body or cookie persistence failure', async () => {
+  for (const mode of ['connection', 'body', 'cookie']) {
+    let calls = 0;
+    const client = new XianyuMtopClient({
+      loadCredential: async () => credential,
+      saveCookie: async () => { throw new Error('write failed'); },
+      resolveFetch: async () => async () => {
+        calls++;
+        if (mode === 'connection') throw new Error('response lost');
+        if (mode === 'body') return new Response(new ReadableStream({ start(controller) { controller.error(new Error('body lost')); } }));
+        return new Response(JSON.stringify({ ret: ['SUCCESS::OK'] }), { headers: { 'set-cookie': 'fixture_rotation=1; Path=/' } });
+      },
+    });
+    const result = await client.callApi('admin-1', 'account-1', PRODUCT_PUBLISH_API, '1.0', {});
+    assert.equal(calls, 1, mode);
+    assert.equal(result.errorCode, 'MTOP_RETRY_EXHAUSTED', mode);
   }
 });

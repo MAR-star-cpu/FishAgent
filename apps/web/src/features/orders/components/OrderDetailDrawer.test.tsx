@@ -91,6 +91,14 @@ describe('OrderDetailDrawer', () => {
     expect(html).not.toContain('后续交付切片');
   });
 
+  it('disables cancellation once a dispatch is underway', () => {
+    const html = renderToStaticMarkup(createElement(OrderDetailDrawer, {
+      order: { ...baseOrder, deliveryStatus: 'reserving' }, phase: 'success', error: null,
+      onClose: vi.fn(), onRetry: vi.fn(), onCancelDelivery: vi.fn(),
+    }));
+    expect(html).toMatch(/disabled="" title="已开始发货，请等待平台回执" data-testid="order-cancel-delivery-O-SKU-1"/);
+  });
+
   it('renders the deliveries tab with the consumed coupon item (stage 3 D-06)', () => {
     const html = renderToStaticMarkup(createElement(OrderDetailDrawer, {
       order: baseOrder,
@@ -108,7 +116,9 @@ describe('OrderDetailDrawer', () => {
     expect(html).toContain('交付记录（1）');
     expect(html).toContain('已发货');
     expect(html).toContain('测试卡券');
-    expect(html).toContain('核销于 2026-09-20 10:00');
+    const instant = new Date('2026-09-20T10:00:00Z');
+    const two = (n: number) => String(n).padStart(2, '0');
+    expect(html).toContain(`核销于 ${instant.getFullYear()}-${two(instant.getMonth() + 1)}-${two(instant.getDate())} ${two(instant.getHours())}:${two(instant.getMinutes())}`);
     expect(html).toContain('第 1 次尝试');
   });
 

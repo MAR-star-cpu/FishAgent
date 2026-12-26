@@ -139,6 +139,16 @@ describe('OrderTable', () => {
     expect(html).toContain('data-testid="order-deliver-O-PENDING"');
     expect(html).toContain('>发货中...</button>');
     expect(html).toContain('>取消发货</button>');
+    expect(html).toMatch(/disabled="" title="已开始发货，请等待平台回执" data-testid="order-cancel-delivery-O-PENDING"/);
+  });
+
+  it('withdraws an armed cancellation when a concurrent dispatch wins', () => {
+    const html = renderToStaticMarkup(createElement(OrderRowCancelButton, {
+      orderNo: 'started', disabledReason: '已开始发货，请等待平台回执', armed: true,
+      onArm: vi.fn(), onConfirm: vi.fn(), onDisarm: vi.fn(),
+    }));
+    expect(html).not.toContain('确认取消');
+    expect(html).toContain('disabled=""');
   });
 });
 

@@ -84,8 +84,10 @@ export interface DashboardSnapshot {
   todayOrderAmount: number;
   selectedRangeSales: number;
   autoProcessRate: number;
+  autoDeliveryAttempts?: number;
+  autoDeliverySuccesses?: number;
   pendingManualCount: number;
-  trend: Array<{ label: string; orderAmount: number; salesAmount?: number; autoProcessRate: number }>;
+  trend: Array<{ label: string; orderAmount: number; salesAmount?: number; autoProcessRate: number; autoDeliveryAttempts?: number; autoDeliverySuccesses?: number }>;
   health?: Array<{ label: string; value: string; tone: 'ok' | 'warn' | 'danger' | 'info' | 'gray' }>;
   productRank?: Array<{ title: string; subtitle: string; orders: string; deliveryConfig: '已就绪' | '待配置'; status: string; tone: 'ok' | 'warn' | 'danger' | 'info' | 'gray' }>;
   recentActivity?: Array<{ time: string; text: string; status: string; tone: 'ok' | 'warn' | 'danger' | 'info' | 'gray'; href?: string }>;

@@ -105,8 +105,16 @@ export class XianyuProductAutomationExecutionAdapter implements ProductAutomatio
         }
       }
       if (deliverableItems.length === 0) {
+        if (!noLogisticsBatchIds.length) return failedExternal('COUPON_CONTENT_EMPTY', 'no deliverable items');
+        if (!input.allowFormShipment) return failedExternal('NO_LOGISTICS_CONFIRMATION_REQUIRED', 'form delivery requires shipment confirmation');
         await this.recordAudit({ adminId, action: 'product.automation.coupon.no_logistics_pending', accountId: input.accountId, orderNo: input.orderNo, executionKey: input.executionKey, payload: { reservationId: reservation.reservationId, batchIds: noLogisticsBatchIds } });
-        return { status: 'succeeded', externalRef: `no-logistics:${reservation.reservationId}` };
+        // This send has no IM payload. Only a real shipment acknowledgement
+        // can serve as the delivery receipt, never the reservation itself.
+        const result = await this.confirmShipment({ ...input, requireFormReceipt: true });
+        if (result.status !== 'succeeded') {
+          return unknownExternal(result.errorCode ?? 'SHIPMENT_RESULT_UNKNOWN', 'form delivery requires reconciliation');
+        }
+        return { ...result, shipmentConfirmed: true };
       }
       if (!order.conversationId) return failedExternal('CONVERSATION_MISSING', 'order conversation is missing');
       const im = this.getIm();
@@ -197,18 +205,33 @@ export class XianyuProductAutomationExecutionAdapter implements ProductAutomatio
     if (!await this.loadScopedOrder(adminId, input.accountId, input.orderNo, input.productId, input.itemId)) return failedExternal('ORDER_SCOPE_MISMATCH', 'order or product scope does not match');
     const snapshot = await this.readOrder(input);
     if (!snapshot) return unknownExternal('AUTHORITATIVE_ORDER_UNAVAILABLE', 'order facts are incomplete');
-    if (snapshot.deliveryStatus === 'delivered') return this.persistDeliveredOrder(adminId, input, input.orderNo);
+    if (snapshot.deliveryStatus === 'delivered') {
+      if (input.requireFormReceipt) return unknownExternal('NO_LOGISTICS_PROOF_MISSING', 'shipment predates this delivery');
+      return this.persistDeliveredOrder(adminId, input, input.orderNo);
+    }
     if (snapshot.paymentStatus !== 'paid' || snapshot.orderStatus !== 'open' || snapshot.afterSalesStatus !== 'none' || snapshot.deliveryStatus !== 'pending') return failedExternal('ORDER_NOT_DELIVERABLE', 'order is not eligible for shipment');
     const confirmation = await this.store.getDeliveryConfirmation({ adminId, accountId: input.accountId, orderNo: input.orderNo, executionKey: input.executionKey });
     if (!confirmation && input.executionKey.startsWith('paid_auto_delivery:')) return unknownExternal('DELIVERY_CONFIRMATION_SNAPSHOT_MISSING', 'delivery confirmation parameters require manual review');
+    if (input.requireFormReceipt && (!confirmation?.noLogisticsForm || !confirmation.tradeText?.trim())) {
+      return unknownExternal('DELIVERY_CONFIRMATION_SNAPSHOT_MISSING', 'form content was not captured');
+    }
     const step = { adminId, accountId: input.accountId, orderNo: input.orderNo, executionKey: input.executionKey, stepKey: 'shipment' };
     const claim = await this.store.beginDeliverySendStep(step);
     if (claim.status === 'blocked') return unknownExternal('SHIPMENT_RESULT_UNKNOWN', 'shipment requires manual reconciliation');
     if (claim.status === 'succeeded') return this.persistDeliveredOrder(adminId, input, claim.externalRef ?? input.orderNo);
     const noLogisticsForm = confirmation?.noLogisticsForm ?? input.noLogisticsForm;
     const tradeText = confirmation?.tradeText ?? input.tradeText;
-    const result = await this.getMtop().confirmShipment(adminId, input.accountId, input.orderNo, noLogisticsForm ? tradeText ?? '' : '');
-    const mapped = mapMutationResult(result);
+    let mapped: AutomationExternalResult;
+    try {
+      mapped = mapMutationResult(await this.getMtop().confirmShipment(adminId, input.accountId, input.orderNo, noLogisticsForm ? tradeText ?? '' : ''));
+    } catch {
+      await this.store.markDeliverySendUnknown(step);
+      return unknownExternal('SHIPMENT_RESULT_UNKNOWN', 'shipment response unavailable');
+    }
+    if (input.requireFormReceipt && mapped.status === 'failed' && isAlreadyDeliveredResult(mapped)) {
+      await this.store.markDeliverySendUnknown(step);
+      return unknownExternal('NO_LOGISTICS_PROOF_MISSING', 'no matching form receipt');
+    }
     if (mapped.status === 'succeeded' || (mapped.status === 'failed' && isAlreadyDeliveredResult(mapped))) {
       const completed = await this.store.completeDeliverySendStep({ ...step, externalRef: mapped.externalRef ?? input.orderNo });
       if (!completed) return unknownExternal('SHIPMENT_CHECKPOINT_FAILED', 'shipment succeeded but checkpoint failed');
@@ -321,7 +344,7 @@ export class XianyuProductAutomationExecutionAdapter implements ProductAutomatio
     if (itemId && order.itemId !== itemId) return undefined;
     if (!order.productId) return undefined;
     const product = await this.store.getProduct(adminId, order.productId);
-    if (!product || product.accountId !== accountId) return undefined;
+    if (!product || product.accountId !== accountId || product.deletedAt || product.archivedAt || product.status === 'archived') return undefined;
     if (product.externalProductRef && product.externalProductRef !== order.itemId) return undefined;
     return order;
   }

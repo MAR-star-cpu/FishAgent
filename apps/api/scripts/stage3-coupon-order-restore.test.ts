@@ -170,3 +170,8 @@ test('stage3: delivery records list returns attempts with the consumed coupon it
   });
   assert.deepEqual((await serviceForOther.listDeliveries({ adminId: value.admin.id, accountId: value.account.id, orderNo: 'order-8' })).records, []);
 });
+
+test('delivery dispatch, cancellation and coupon receipts have mutually exclusive outcomes', { timeout: 15000 }, async () => {
+  const { verifyDeliveryRecords } = await import('./delivery-record-concurrency.js');
+  await verifyDeliveryRecords(new MemoryStore());
+});

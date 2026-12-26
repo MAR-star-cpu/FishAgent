@@ -173,7 +173,9 @@ async function run() {
   await captureViewport(cdp, 1440, 900, 'dashboard-desktop-1440x900.png');
   await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
   await waitFor(async () => String(await evaluate(cdp, 'getComputedStyle(document.querySelector(".dashboard-mobile-content")).display')) !== 'none', 'mobile dashboard content');
-  await assertText(cdp, 'Agent 在线 · 仪表盘账号 A');
+  await assertText(cdp, '仪表盘账号 A');
+  await assertText(cdp, '消息连接');
+  if (await evaluate(cdp, "document.body.innerText.includes('7 pending / 128 done')")) throw new Error('hard-coded mobile activity');
   await assertText(cdp, '今天优先处理');
   await assertText(cdp, '经营快照');
   await captureViewport(cdp, 390, 844, 'dashboard-mobile-390x844.png');

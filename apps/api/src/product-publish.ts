@@ -1,9 +1,9 @@
 import type { ProductRecord } from './domain.js';
 import { ServiceError, ProductService } from './services.js';
 import type { ModelClient } from './model-client.js';
-import { XianyuMtopClient, type MtopResult } from './xianyu-mtop.js';
+import { PRODUCT_PUBLISH_API, XianyuMtopClient, type MtopResult } from './xianyu-mtop.js';
 
-export const PRODUCT_PUBLISH_API = 'mtop.idle.pc.idleitem.publish';
+export { PRODUCT_PUBLISH_API };
 export const PRODUCT_PROPERTY_RECOMMEND_API = 'mtop.taobao.idle.kgraph.property.recommend';
 
 /**
@@ -143,14 +143,15 @@ export class ProductPublishService {
     };
   }
 
-  async publish(input: ProductPublishInput): Promise<ProductPublishResult> {
+  async publish(input: ProductPublishInput, onPhase?: (phase: 'preparing' | 'dispatch' | 'rejected') => Promise<void>): Promise<ProductPublishResult> {
+    await onPhase?.('preparing');
     validatePublishInput(input);
     const prepared = await this.prepareRecommendation(input);
     // D-10: a manual category pick arrives as a '-10000' spec override with
     // catId/catName; an empty channelCatId falls back to catId (see
     // categoryFromSpecOverride). Anything less is not a category — refuse
     // instead of falling back to a default.
-    const category = prepared.category ?? categoryFromSpecOverride(input.specOverrides);
+    const category = categoryFromSpecOverride(input.specOverrides) ?? prepared.category;
     if (!category) {
       console.log(JSON.stringify({ level: 'warn', event: 'product.publish.category_required', adminId: input.adminId, accountId: input.accountId, requestId: input.requestId, traceId: input.traceId }));
       throw new ServiceError(422, 'CATEGORY_REQUIRED', '闲鱼未能识别商品分类，请先手动选择分类后再发布');
@@ -158,12 +159,23 @@ export class ProductPublishService {
     const { uploaded, steps } = prepared;
     const normalizedCategoryPayload = applySpecOverrides(prepared.recommendation, input.specOverrides, category);
 
-    const publishResponse = await this.xianyu.callApi(input.adminId, input.accountId, PRODUCT_PUBLISH_API, '1.0', buildPublishPayload(input, uploaded, normalizedCategoryPayload, category), {
+    const payload = buildPublishPayload(input, uploaded, normalizedCategoryPayload, category);
+    await onPhase?.('dispatch');
+    const publishResponse = await this.xianyu.callApi(input.adminId, input.accountId, PRODUCT_PUBLISH_API, '1.0', payload, {
       spm_cnt: 'a21ybx.publish.0.0',
       spm_pre: 'a21ybx.home.sidebar.1.46413da6EPl7v5',
       log_id: '46413da6EPl7v5',
     });
-    if (!publishResponse.success) throw externalPublishError(publishResponse, '闲鱼商品发布失败');
+    if (!publishResponse.success) {
+      const code = publishResponse.errorCode;
+      // Only proven preflight failures or explicit remote rejections can
+      // unlock a draft. A malformed response or a transport error cannot.
+      if (code && ['CREDENTIAL_MISSING', 'MTOP_TOKEN_MISSING', 'MTOP_WRITE_PAUSED', 'MTOP_TOKEN_EXPIRED',
+        'MTOP_RATE_LIMITED', 'MTOP_PERMISSION_DENIED', 'SESSION_EXPIRED', 'ACCOUNT_VALIDATION_REQUIRED'].includes(code)) {
+        await onPhase?.('rejected');
+      }
+      throw externalPublishError(publishResponse, '闲鱼商品发布失败');
+    }
     steps.push({ api: PRODUCT_PUBLISH_API, status: 'succeeded' });
     const itemId = findStringDeep(publishResponse.response?.data, 'itemId', 'item_id', 'itemID', 'id') ?? findStringDeep(publishResponse.response, 'itemId', 'item_id', 'itemID');
     if (!itemId) throw new ServiceError(502, 'XIANYU_PUBLISH_RESULT_MISSING', '闲鱼发布成功但未返回商品 ID');

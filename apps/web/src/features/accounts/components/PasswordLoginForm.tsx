@@ -4,6 +4,7 @@ import type { AccountsApi, PasswordLoginSessionVM } from '../api';
 import { InputField } from '../../../shared/ui/InputField';
 import { Button } from '../../../shared/ui/Button';
 import { useToast } from '../../../shared/ui/ToastProvider';
+import { passwordPollRetryMs } from '../password-poll';
 import { accountErrorMessage } from '../feedback';
 import {PasswordVerificationPanel} from './PasswordVerificationPanel';
 import {createPortal} from 'react-dom';
@@ -36,25 +37,51 @@ export function PasswordLoginForm({ api, existingAccountId, onCompleted, onClose
   }, []);
   useEffect(() => {
     if (!session || !['logging_in', 'verification_required'].includes(session.status)) return;
-    let stopped = false, errors=0; let timer: ReturnType<typeof setTimeout>;
-    const fail=(cause:unknown)=>{const next={...session,status:'failed' as const};current.current=next;setSession(next);report(cause);if(initialSession?.automatic)closed.current?.();};
+    let stopped = false, errors = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    const fail = (cause: unknown) => {
+      const next = { ...session, status: 'failed' as const };
+      current.current = next;
+      setSession(next);
+      report(cause);
+      if (initialSession?.automatic) closed.current?.();
+    };
+    const schedule = (delay: number) => {
+      const remaining = Date.parse(current.current?.expiresAt ?? session.expiresAt) - Date.now();
+      timer = setTimeout(() => void poll(), Math.max(0, Math.min(delay, remaining)));
+    };
     const poll = async () => {
-      if(Date.parse(session.expiresAt)<=Date.now()){fail(new Error('PASSWORD_LOGIN_EXPIRED'));void apiRef.current.cancelPasswordSession?.(session.id).catch(()=>undefined);return;}
+      if (stopped || !mounted.current || current.current?.id !== session.id) return;
+      const expiry = Date.parse(current.current.expiresAt);
+      if (!Number.isFinite(expiry) || expiry <= Date.now()) {
+        fail(new Error('PASSWORD_LOGIN_EXPIRED'));
+        void apiRef.current.cancelPasswordSession?.(session.id).catch(() => undefined);
+        return;
+      }
       try {
         const next = await apiRef.current.getPasswordSession!(session.id);
-        if (stopped || !mounted.current) return;
-        current.current = next; setSession(next);
+        if (stopped || !mounted.current || current.current?.status === 'cancelled') return;
+        if (errors > 0) dismissToast('account-password-login');
+        current.current = next;
+        setSession(next);
         if (next.status === 'succeeded') { setPassword(''); completed.current(); return; }
-        if (['failed', 'expired'].includes(next.status)) { report(new Error(next.errorCode));if(initialSession?.automatic)closed.current?.();return; }
-        if (next.status === 'cancelled'){if(initialSession?.automatic)closed.current?.();return;}
-        errors=0;
-      } catch (cause) { if (!stopped && mounted.current) {
-        const status=cause&&typeof cause==='object'&&'status' in cause?Number(cause.status):undefined;
-        if([401,403,404,410].includes(status??0)||++errors>=3){fail(cause);return;}report(cause);
-      } }
-      if (!stopped) timer = setTimeout(() => void poll(), 1500);
+        if (['failed', 'expired', 'cancelled'].includes(next.status)) {
+          if (next.status !== 'cancelled') report(new Error(next.errorCode));
+          if (initialSession?.automatic) closed.current?.();
+          return;
+        }
+        errors = 0;
+        schedule(1500);
+      } catch (cause) {
+        if (stopped || !mounted.current || current.current?.status === 'cancelled') return;
+        const retryMs = passwordPollRetryMs(cause, ++errors);
+        if (retryMs === null) { fail(cause); return; }
+        showToast({ id: 'account-password-login', tone: 'error', message:
+          `暂时无法查询登录进度，将在 ${Math.ceil(retryMs / 1000)} 秒后重试，无需重新提交。` });
+        schedule(retryMs);
+      }
     };
-    timer = setTimeout(() => void poll(), 700);
+    schedule(700);
     return () => { stopped = true; clearTimeout(timer); };
   }, [session?.id, session?.status]);
 

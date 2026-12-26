@@ -1,7 +1,7 @@
 /** Match owned references, not administrator IDs or arbitrary business text. */
 export function purgeMemoryAccount(maps: Record<string, unknown>, accountId: string): void {
   const ids = new Set([accountId]);
-  const references = new Set(['id', 'accountId', 'productId', 'batchId', 'couponBatchId', 'couponItemId', 'conversationId', 'runId', 'sessionId', 'reservationId', 'itemId', 'assetId', 'aggregateId', 'targetRef']);
+  const references = new Set(['id', 'accountId', 'productId', 'draftId', 'batchId', 'couponBatchId', 'couponItemId', 'conversationId', 'runId', 'sessionId', 'reservationId', 'itemId', 'assetId', 'aggregateId', 'targetRef']);
   const owned = (value: unknown): boolean => {
     if (typeof value === 'string') return ids.has(value);
     if (Array.isArray(value)) return value.some(owned);

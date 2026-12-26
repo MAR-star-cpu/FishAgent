@@ -11,7 +11,9 @@ const chromePath = process.env.CHROME_PATH ?? join(process.env.ProgramFiles ?? '
 const chromeProfile = join(tmpdir(), `xianyu-agent-messages-chrome-${process.pid}`);
 const fixtureImagePath = join(tmpdir(), `xianyu-agent-messages-${process.pid}.png`);
 const fixtureImagePath2 = join(tmpdir(), `xianyu-agent-messages-${process.pid}-2.png`);
-const screenshotDir = join(root, 'docs', 'evidence', 'stage5', 's4-vs5a-chat-read', 'screenshots');
+const screenshotDir = process.env.E2E_EVIDENCE_DIR
+  ? join(process.env.E2E_EVIDENCE_DIR, 'messages')
+  : join(root, 'docs', 'evidence', 'stage5', 's4-vs5a-chat-read', 'screenshots');
 const children = [];
 let apiRuntime;
 let testAdminId;
@@ -296,7 +298,8 @@ async function run() {
   await assertText(cdp, '在线聊天');
   await assertText(cdp, '买家 E2E');
   await assertText(cdp, '真实连接');
-  assert.equal(await evaluate(cdp, 'document.querySelectorAll(".messages-conversation-list button").length'), 2);
+  assert.deepEqual(await evaluate(cdp, 'Array.from(document.querySelectorAll(".messages-conversation-list button[data-conversation-id]"), button => button.dataset.conversationId).sort()'), [conversation.id, secondConversation.id].sort());
+  assert.equal(await evaluate(cdp, 'document.querySelectorAll(".messages-conversation-row > button.messages-conversation-delete").length'), 2);
   assert.equal(await evaluate(cdp, 'document.querySelectorAll(".messages-conversation-avatar img").length'), 2);
   await evaluate(cdp, `(() => {
     const textarea = document.querySelector('textarea[aria-label="消息内容"]');
@@ -325,12 +328,12 @@ async function run() {
     searchAligned: true,
   }, 'messages typography hierarchy must match the current platform preview');
   await evaluate(cdp, `(() => { const input = document.querySelector('input[aria-label="搜索会话"]'); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set; setter?.call(input, '搜索商品'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-  await waitFor(async () => await evaluate(cdp, 'document.querySelectorAll(".messages-conversation-list button").length === 1'), 'search filtering');
+  await waitFor(async () => await evaluate(cdp, 'document.querySelectorAll(".messages-conversation-list button[data-conversation-id]").length === 1'), 'search filtering');
   await evaluate(cdp, `(() => { const input = document.querySelector('input[aria-label="搜索会话"]'); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set; setter?.call(input, ''); input.dispatchEvent(new Event('input', { bubbles: true })); document.querySelectorAll('.messages-filter-tabs button')[1]?.click(); })()`);
-  await waitFor(async () => await evaluate(cdp, 'document.querySelectorAll(".messages-conversation-list button").length >= 1'), 'unread filtering');
+  await waitFor(async () => await evaluate(cdp, 'document.querySelectorAll(".messages-conversation-list button[data-conversation-id]").length >= 1'), 'unread filtering');
   await evaluate(cdp, `(() => { const input = document.querySelector('input[aria-label="搜索会话"]'); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set; setter?.call(input, '搜索用户'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-  await waitFor(async () => await evaluate(cdp, 'document.querySelectorAll(".messages-conversation-list button").length === 1'), 'buyer search filtering');
-  await evaluate(cdp, 'document.querySelector(".messages-conversation-list button")?.click()');
+  await waitFor(async () => await evaluate(cdp, 'document.querySelectorAll(".messages-conversation-list button[data-conversation-id]").length === 1'), 'buyer search filtering');
+  await evaluate(cdp, 'document.querySelector(".messages-conversation-list button[data-conversation-id]")?.click()');
   await waitFor(async () => String(await evaluate(cdp, 'document.querySelector(".messages-main-header strong")?.textContent')).includes('搜索用户'), 'conversation selection');
   await waitFor(async () => await evaluate(cdp, 'Boolean(document.querySelector(".messages-image-button"))'), 'sent image message');
   const pageTargetsBeforeImagePreview = await cdp.send('Target.getTargets');
@@ -349,13 +352,13 @@ async function run() {
   assert.equal(fetchesAfterLiveMessage, fetchesBeforeLiveMessage, 'live message must arrive without a conversation refresh request');
   assert.equal(await evaluate(cdp, '(() => { const timeline = document.querySelector(".messages-timeline"); return Boolean(timeline && timeline.scrollTop + timeline.clientHeight >= timeline.scrollHeight - 2); })()'), true, 'timeline must stay pinned to the newest message');
   await evaluate(cdp, `(() => { const input = document.querySelector('input[aria-label="搜索会话"]'); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set; setter?.call(input, ''); input.dispatchEvent(new Event('input', { bubbles: true })); document.querySelectorAll('.messages-filter-tabs button')[0]?.click(); })()`);
-  await waitFor(async () => await evaluate(cdp, 'document.querySelectorAll(".messages-conversation-list button").length === 2'), 'conversation list after clearing search');
+  await waitFor(async () => await evaluate(cdp, 'document.querySelectorAll(".messages-conversation-list button[data-conversation-id]").length === 2'), 'conversation list after clearing search');
   await evaluate(cdp, `document.querySelector('[data-conversation-id="${conversation.id}"]')?.click()`);
   await waitFor(async () => String(await evaluate(cdp, 'document.querySelector(".messages-main-header strong")?.textContent')).includes('买家 E2E'), 'primary conversation before list reconcile');
   await apiRuntime.store.createMessage({ adminId, conversationId: secondConversation.id, direction: 'inbound', senderRole: 'buyer', bodyType: 'text', bodyText: 'list-message-without-open', source: 'system', traceId: 'messages-chrome-list-reconcile' });
   await waitFor(async () => await evaluate(cdp, `document.querySelector('[data-conversation-id="${secondConversation.id}"]')?.textContent.includes('list-message-without-open')`), 'unselected conversation preview refresh');
   assert.equal(await evaluate(cdp, 'String(document.querySelector(".messages-main-header strong")?.textContent ?? "").includes("买家 E2E")'), true, 'list reconciliation must not switch the active conversation');
-  assert.equal(await evaluate(cdp, `document.querySelector('.messages-conversation-list button')?.getAttribute('data-conversation-id')`), secondConversation.id, 'newest unselected conversation must move to the top');
+  assert.equal(await evaluate(cdp, `document.querySelector('.messages-conversation-list button[data-conversation-id]')?.getAttribute('data-conversation-id')`), secondConversation.id, 'newest unselected conversation must move to the top');
   await evaluate(cdp, `(() => { const input = document.querySelector('input[aria-label="搜索会话"]'); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set; setter?.call(input, ''); input.dispatchEvent(new Event('input', { bubbles: true })); document.querySelectorAll('.messages-filter-tabs button')[0]?.click(); })()`);
   await evaluate(cdp, `document.querySelector('[data-conversation-id="${conversation.id}"]')?.click()`);
   await waitFor(async () => (await messageBodies(cdp)).length === 100, 'primary conversation latest history page');

@@ -28,7 +28,7 @@ import { metadataWithCookieSnapshot } from './xianyu-cookie-jar.js';
 import { XianyuImService } from './xianyu-im-service.js';
 import { XianyuVerificationRecoveryBridge } from './xianyu-verification-recovery-bridge.js';
 import { IM_OWNER_RPC_PATH, XianyuImOwnerClient, XianyuImOwnerServer } from './xianyu-im-owner-rpc.js';
-import { RateLimiter, RedisRateLimitStore, classifyRateLimitTier, rateLimitKey } from './rate-limit.js';
+import { RateLimiter, RedisRateLimitStore, classifyRateLimitTier, loginRateLimitSubject, rateLimitKey } from './rate-limit.js';
 import { MessageRealtimeHub, MessageService } from './messages.js';
 import { MessageRetentionService } from './message-retention.js';
 import { RedisConversationEventBridge } from './messages-realtime.js';
@@ -184,6 +184,8 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     await modelProviderRuntime.deleteAccount(resources.accountId);
     for (const key of [resources.accountId, ...resources.loginSessionIds]) await (verificationBrowser ?? new XianyuVerificationBrowser({ userDataDir: config.xianyuVerificationBrowserUserDataDir })).deleteProfile(key);
     await objectStorage.deletePrefix(`coupons/${resources.accountId}/`);
+    await objectStorage.deletePrefix(`message-retention/${resources.accountId}/`);
+    for (const id of resources.listingDraftIds) await objectStorage.deletePrefix(`auto-listing/${id}/`);
     for (const id of resources.productIds) await objectStorage.deletePrefix(`products/${id}/`);
   });
   const coupons = new CouponService(store, async (input) => {
@@ -395,7 +397,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     // remote refs it saw. A failure throws, and syncDeletedConversations then
     // fails the whole sync without deleting anything.
     const page = await xianyuIm.listConversations(adminId, accountId, undefined, 50);
-    return page.externalConversationRefs;
+    return page.complete === true && !page.hasMore ? page.externalConversationRefs : undefined;
   });
   const autoReplyAgentSettings = new AutoReplyAgentSettingsService(store, resolveAutoReplyAgentDefaults(config), async (input) => {
     const auditId = createId();
@@ -967,7 +969,7 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
     if (ctx.path.startsWith('/api/')) {
       const tier = classifyRateLimitTier(method, ctx.path);
       const sessionId = ctx.cookies.session_id;
-      const accountId = [ctx.body.accountId, ctx.body.account, ctx.body.email, ctx.query.accountId].find((value): value is string => typeof value === 'string' && Boolean(value.trim()));
+      const accountId = tier === 'login' ? loginRateLimitSubject(ctx.path, ctx.body) : undefined;
       const decision = await runtime.rateLimiter.check(tier, rateLimitKey(tier, {
         ip: clientIp(request),
         sessionHash: sessionId ? createHash('sha256').update(sessionId).digest('hex').slice(0, 16) : undefined,
@@ -994,7 +996,7 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
             : error instanceof PiSkillError && error.code === 'FORBIDDEN'
               ? new ServiceError(403, 'FORBIDDEN', error.message)
               : undefined;
-    const mapped = serviceError ?? new ServiceError(500, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'internal error');
+    const mapped = serviceError ?? new ServiceError(500, 'INTERNAL_ERROR', '服务暂时不可用，请稍后重试');
     const body = failure(ctx, mapped.statusCode, mapped.code, mapped.message, mapped.details);
     writeJson(response, body.statusCode, body.body);
   }
@@ -2144,7 +2146,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
           ...(ctx.body.sellingPoints !== undefined ? { sellingPoints: parseStringArray(ctx.body.sellingPoints) ?? [] } : {}),
           ...(ctx.body.description !== undefined ? { description: String(ctx.body.description) } : {}),
           ...(ctx.body.priceMinor !== undefined ? { priceMinor: parsePublishMinor(ctx.body.priceMinor) } : {}),
-          ...(ctx.body.originalPriceMinor !== undefined ? { originalPriceMinor: parsePublishMinor(ctx.body.originalPriceMinor) } : {}),
+          ...(ctx.body.originalPriceMinor !== undefined ? { originalPriceMinor: ctx.body.originalPriceMinor === null ? null : parsePublishMinor(ctx.body.originalPriceMinor) } : {}),
           ...(ctx.body.priceReason !== undefined ? { priceReason: String(ctx.body.priceReason) } : {}),
           ...(ctx.body.categoryCode !== undefined ? { categoryCode: String(ctx.body.categoryCode) } : {}),
         },
@@ -2158,15 +2160,16 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
   if (autoListingActionMatch && ctx.method === 'POST') {
     const draftId = decodeURIComponent(autoListingActionMatch[1]);
     const action = autoListingActionMatch[2];
+    const expectedGenerationVersion = ctx.body.expectedGenerationVersion === undefined ? undefined : Number(ctx.body.expectedGenerationVersion);
     const accountId = optionalString(ctx.body.accountId);
     return mutation(runtime, ctx, authContext, accountId, async () => {
       if (action === 'reference-search') {
-        await runtime.autoListing.updateReference({ adminId: authContext.admin.id, draftId, links: parseStringArray(ctx.body.links) ?? [], referencePriceMinor: parseOptionalPublishMinor(ctx.body.referencePriceMinor), requestId: ctx.requestId, traceId: ctx.traceId });
+        await runtime.autoListing.updateReference({ adminId: authContext.admin.id, draftId, expectedGenerationVersion, links: parseStringArray(ctx.body.links) ?? [], referencePriceMinor: parseOptionalPublishMinor(ctx.body.referencePriceMinor), requestId: ctx.requestId, traceId: ctx.traceId });
         const view = await runtime.autoListing.getDraft({ adminId: authContext.admin.id, draftId });
         return success(ctx, toListingDraftView(view));
       }
       if (action === 'regenerate-copy') {
-        const updated = await runtime.autoListing.regenerateCopy({ adminId: authContext.admin.id, draftId, requestId: ctx.requestId, traceId: ctx.traceId });
+        const updated = await runtime.autoListing.regenerateCopy({ adminId: authContext.admin.id, draftId, expectedGenerationVersion, requestId: ctx.requestId, traceId: ctx.traceId });
         return success(ctx, toListingDraftView({ draft: updated, images: [] }));
       }
       if (action === 'regenerate-image') {
@@ -2174,16 +2177,17 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
         // when no imageId is given); other images and the copy are untouched.
         // A failed generation leaves the old image in place and returns the
         // provider error — the draft stays editable.
-        const view = await runtime.autoListing.regenerateImage({ adminId: authContext.admin.id, draftId, imageId: optionalString(ctx.body.imageId), requestId: ctx.requestId, traceId: ctx.traceId });
+        const view = await runtime.autoListing.regenerateImage({ adminId: authContext.admin.id, draftId, expectedGenerationVersion, imageId: optionalString(ctx.body.imageId), requestId: ctx.requestId, traceId: ctx.traceId });
         return success(ctx, toListingDraftView(view));
       }
       if (action === 'archive') {
-        const updated = await runtime.autoListing.archiveDraft({ adminId: authContext.admin.id, draftId, requestId: ctx.requestId, traceId: ctx.traceId });
+        const updated = await runtime.autoListing.archiveDraft({ adminId: authContext.admin.id, draftId, expectedGenerationVersion, requestId: ctx.requestId, traceId: ctx.traceId });
         return success(ctx, toListingDraftView({ draft: updated, images: [] }));
       }
       const result = await runtime.autoListing.publish({
         adminId: authContext.admin.id,
         draftId,
+        expectedGenerationVersion,
         imageIds: parseStringArray(ctx.body.imageIds),
         confirmPriceDeviation: ctx.body.confirmPriceDeviation === true || ctx.body.confirmPriceDeviation === 'true',
         categoryCode: optionalString(ctx.body.categoryCode),

@@ -258,7 +258,7 @@ export function MessagesPage({ api: providedApi, active = true }: { api?: Messag
         <div className="messages-sidebar-tools">
           <SearchField className="messages-search" aria-label="搜索会话" placeholder="搜索用户、商品或消息" value={search} onChange={(event) => setSearch(event.target.value)} onClear={() => setSearch('')} clearable />
           <div className="messages-filter-tabs" aria-label="会话筛选"><button type="button" aria-pressed={!unreadOnly} className={!unreadOnly ? 'active' : ''} onClick={() => setUnreadOnly(false)}>全部会话</button><button type="button" aria-pressed={unreadOnly} className={unreadOnly ? 'active' : ''} onClick={() => setUnreadOnly(true)}>未读{controller.state.conversations.filter((item) => item.unreadCount > 0).length ? ` (${controller.state.conversations.filter((item) => item.unreadCount > 0).length})` : ''}</button></div>
-          <button className="messages-sync-deleted" type="button" onClick={() => void handleSyncDeleted()} disabled={syncingDeleted} title="以闲鱼服务端会话列表为准比对：连续 3 次缺失或超过 24 小时未出现的会话才会在平台隐藏。手机 App 里删除的记录若服务端仍保留，不会在此隐藏。">{syncingDeleted ? '正在同步删除状态…' : '同步删除状态'}</button>
+          <button className="messages-sync-deleted" type="button" onClick={() => void handleSyncDeleted()} disabled={syncingDeleted} title="仅在手动同步获取完整列表后比对。连续 3 次缺失，或首次手动发现缺失 24 小时后仍未出现，才会移入回收站。后台检查不计入。">{syncingDeleted ? '正在同步删除状态…' : '同步删除状态'}</button>
           <button className="messages-sync-deleted" type="button" onClick={openRecycleBin} title="查看已删除的会话并手动恢复回列表；对方发来新消息时也会自动恢复。">回收站</button>
           {notice && <div className={`messages-sync-result${notice.kind === 'error' ? ' error' : ''}`} role={notice.kind === 'error' ? 'alert' : 'status'}>{notice.text}</div>}
           <div className="messages-role-filter-tabs" aria-label="身份筛选">

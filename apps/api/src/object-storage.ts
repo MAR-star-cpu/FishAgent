@@ -1,5 +1,14 @@
 import { createHash, createHmac } from 'node:crypto';
 
+/** Only application-owned object namespaces may cross the account deletion fence. */
+export function accountArtifactKey(key: string): { namespace: string; id: string } {
+  const match = /^(coupons|products|auto-listing|message-retention)\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/.+$/u.exec(key);
+  if (!match || key.includes('\\') || key.split('/').some(part => !part || part === '.' || part === '..')) {
+    throw new Error('ACCOUNT_ARTIFACT_KEY_INVALID');
+  }
+  return { namespace: match[1], id: match[2] };
+}
+
 export interface ObjectStoragePutInput {
   key: string;
   body: Buffer;

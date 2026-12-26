@@ -63,8 +63,21 @@ test('DashboardService aggregates scoped accounts, orders, products, coupons and
   assert.equal(snapshot.totalSales, 259);
   assert.equal(snapshot.todayOrderAmount, 179);
   assert.equal(snapshot.selectedRangeSales, 179);
-  assert.equal(snapshot.autoProcessRate, 50);
-  assert.equal(snapshot.pendingManualCount, 2);
+  assert.equal(snapshot.autoProcessRate, 0, 'a delivered order alone cannot prove automated execution');
+  assert.equal(snapshot.autoDeliveryAttempts, 0);
+  for (const [orderNo, status] of [['DASH-PAID', 'succeeded'], ['DASH-PENDING', 'failed']]) {
+    const executionKey = `paid_auto_delivery:${account.id}:${orderNo}`;
+    await store.claimAutomationExecution({ executionKey, fingerprint: orderNo!, ownerToken: 'test', leaseUntil: new Date(Date.now() + 60_000).toISOString() });
+    await store.completeAutomationExecution({ executionKey, ownerToken: 'test', result: { status }, retryable: false });
+  }
+  const executed = await service.getSnapshot(admin.id, new Date(now), { accountId: account.id });
+  assert.equal(executed.autoDeliverySuccesses, 1);
+  assert.equal(executed.autoDeliveryAttempts, 2);
+  assert.equal(executed.autoProcessRate, 50);
+  assert.equal(executed.trend.at(-1)?.autoProcessRate, 50);
+  assert.equal(snapshot.pendingManualCount, 3, 'one pending order, unread conversation and unverified IM connection');
+  assert.equal(snapshot.health[0]?.value, '已断开');
+  assert.ok(snapshot.riskTodos.some((todo) => todo.id.startsWith('account-')));
   assert.equal('availableCouponCount' in snapshot, false);
   assert.equal(snapshot.trend.at(-1)?.orderAmount, 249);
   assert.equal(snapshot.trend.at(-1)?.salesAmount, 179);

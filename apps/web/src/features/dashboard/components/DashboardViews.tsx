@@ -57,9 +57,7 @@ function formatAxisTick(value: number, kind: 'currency' | 'percent') {
 }
 
 export function MiniAreaChart({ state, compact = false }: { state: DashboardState; compact?: boolean }) {
-  const points = state.data?.trend.length ? state.data.trend : [
-    { label: '周一', sales: 52, secondary: 82 }, { label: '周二', sales: 59, secondary: 85 }, { label: '周三', sales: 56, secondary: 84 }, { label: '周四', sales: 71, secondary: 88 }, { label: '周五', sales: 69, secondary: 90 }, { label: '周六', sales: 80, secondary: 93 },
-  ];
+  const points = state.data?.trend ?? [];
   const salesScale = createChartScale(points.map((point) => point.sales), 'currency');
   const secondaryScale = createChartScale(points.map((point) => point.secondary), 'percent');
   const makePath = (values: number[], scale: ChartScale) => values.map((value, index) => {
@@ -69,12 +67,17 @@ export function MiniAreaChart({ state, compact = false }: { state: DashboardStat
   const salesValues = points.map((point) => point.sales);
   const secondaryValues = points.map((point) => point.secondary);
   const sales = makePath(salesValues, salesScale);
-  const secondary = makePath(secondaryValues, secondaryScale);
+  const secondary = secondaryValues.map((value, index) => {
+    if (points[index]?.attempts === 0) return '';
+    const x = CHART_LEFT + index * (CHART_RIGHT - CHART_LEFT) / Math.max(1, points.length - 1);
+    const move = !index || points[index - 1]?.attempts === 0;
+    return `${move ? 'M' : 'L'}${x.toFixed(1)} ${chartY(value, secondaryScale).toFixed(1)}`;
+  }).join(' ');
   const labels = points.map((point) => point.label);
   const labelStep = Math.max(1, Math.ceil(labels.length / 6));
   const gradientSuffix = compact ? 'mobile' : 'desktop';
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
-  const activeIndex = hoveredIndex === null ? null : Math.min(hoveredIndex, Math.max(0, points.length - 1));
+  const activeIndex = hoveredIndex === null || !points.length ? null : Math.min(hoveredIndex, Math.max(0, points.length - 1));
   const hoverX = activeIndex === null ? 0 : CHART_LEFT + (activeIndex * (CHART_RIGHT - CHART_LEFT)) / Math.max(1, points.length - 1);
   const tooltipLeft = Math.min(86, Math.max(14, (hoverX / 520) * 100));
   const activeSalesTop = activeIndex === null ? 0 : (chartY(points[activeIndex]!.sales, salesScale) / 232) * 100;
@@ -90,28 +93,33 @@ export function MiniAreaChart({ state, compact = false }: { state: DashboardStat
     const clampedRatio = Math.min(1, Math.max(0, plotRatio));
     setHoveredIndex(Math.round(clampedRatio * (points.length - 1)));
   };
-  return <div className={`dashboard-chart-wrap${compact ? ' dashboard-chart-compact' : ''}`} role="img" aria-label="销售金额与自动处理趋势图">
+  if (!points.length) return <div className="dashboard-empty-row">该时段暂无趋势数据</div>;
+  return <div className={`dashboard-chart-wrap${compact ? ' dashboard-chart-compact' : ''}`} role="img" aria-label="销售金额与自动发货趋势图">
     <svg viewBox="0 0 520 232" preserveAspectRatio="none" onMouseMove={handleMouseMove} onMouseLeave={() => setHoveredIndex(null)}>
       <defs>
         <linearGradient id={`dashboard-sales-${gradientSuffix}`} x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#C56A21" stopOpacity="0.14"/><stop offset="100%" stopColor="#C56A21" stopOpacity="0.01"/></linearGradient>
         <linearGradient id={`dashboard-secondary-${gradientSuffix}`} x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#2E7D5B" stopOpacity="0.10"/><stop offset="100%" stopColor="#2E7D5B" stopOpacity="0.01"/></linearGradient>
       </defs>
       {salesScale.ticks.map((tick) => <line key={tick} x1={CHART_LEFT} x2={CHART_RIGHT} y1={chartY(tick, salesScale)} y2={chartY(tick, salesScale)} className="dashboard-chart-grid"/>)}
-      <path d={`${secondary} L ${CHART_RIGHT} ${CHART_BOTTOM} L ${CHART_LEFT} ${CHART_BOTTOM} Z`} fill={`url(#dashboard-secondary-${gradientSuffix})`}/>
+      {points.length > 1 && points.every(point => point.attempts !== 0) &&
+        <path d={`${secondary} L ${CHART_RIGHT} ${CHART_BOTTOM} L ${CHART_LEFT} ${CHART_BOTTOM} Z`} fill={`url(#dashboard-secondary-${gradientSuffix})`}/>}
       <path d={`${sales} L ${CHART_RIGHT} ${CHART_BOTTOM} L ${CHART_LEFT} ${CHART_BOTTOM} Z`} fill={`url(#dashboard-sales-${gradientSuffix})`}/>
-      <path d={secondary} className="dashboard-chart-line dashboard-chart-line-secondary"/>
+      {!!secondary.trim() && <path d={secondary} className="dashboard-chart-line dashboard-chart-line-secondary"/>}
+      {points.map((point, index) => point.attempts && !points[index - 1]?.attempts && !points[index + 1]?.attempts
+        ? <circle key={index} cx={CHART_LEFT + index * (CHART_RIGHT - CHART_LEFT) / Math.max(1, points.length - 1)}
+          cy={chartY(point.secondary, secondaryScale)} r={2.5} fill="#2E7D5B"/> : null)}
       <path d={sales} className="dashboard-chart-line dashboard-chart-line-sales"/>
       {activeIndex !== null ? <line x1={hoverX} x2={hoverX} y1={CHART_TOP} y2={CHART_BOTTOM} className="dashboard-chart-hover-line"/> : null}
     </svg>
     {activeIndex !== null ? <div className="dashboard-chart-point-layer" aria-hidden="true">
       <span className="dashboard-chart-point dashboard-chart-point-sales" style={{ left: `${(hoverX / 520) * 100}%`, top: `${activeSalesTop}%` }}/>
-      <span className="dashboard-chart-point dashboard-chart-point-secondary" style={{ left: `${(hoverX / 520) * 100}%`, top: `${activeSecondaryTop}%` }}/>
+      {points[activeIndex]!.attempts !== 0 && <span className="dashboard-chart-point dashboard-chart-point-secondary" style={{ left: `${(hoverX / 520) * 100}%`, top: `${activeSecondaryTop}%` }}/>}
     </div> : null}
     <div className="dashboard-chart-y-axis dashboard-y-axis-primary" aria-hidden="true">{salesScale.ticks.slice().reverse().map((tick) => <span key={tick}>{formatAxisTick(tick, 'currency')}</span>)}</div>
     <div className="dashboard-chart-y-axis dashboard-y-axis-secondary" aria-hidden="true">{secondaryScale.ticks.slice().reverse().map((tick) => <span key={tick}>{formatAxisTick(tick, 'percent')}</span>)}</div>
     <div className="dashboard-chart-axis" aria-hidden="true">{labels.map((label, index) => <span key={`${label}-${index}`}>{labels.length <= 7 || index === 0 || index === labels.length - 1 || index % labelStep === 0 ? label : ''}</span>)}</div>
-    {activeIndex !== null ? <div className="dashboard-chart-tooltip" style={{ left: `${tooltipLeft}%` }}><strong>{points[activeIndex]!.label}</strong><span>销售金额 ¥{points[activeIndex]!.sales.toLocaleString('zh-CN')}</span><span>AI 闭环率 {points[activeIndex]!.secondary}%</span></div> : null}
-    <div className="dashboard-chart-legend"><span><i className="dashboard-legend-line sales"/>销售金额</span><span><i className="dashboard-legend-line secondary"/>AI 闭环率</span></div>
+    {activeIndex !== null ? <div className="dashboard-chart-tooltip" style={{ left: `${tooltipLeft}%` }}><strong>{points[activeIndex]!.label}</strong><span>销售金额 ¥{points[activeIndex]!.sales.toLocaleString('zh-CN')}</span><span>自动发货成功率 {points[activeIndex]!.attempts === 0 ? '暂无记录' : `${points[activeIndex]!.secondary}%`}</span></div> : null}
+    <div className="dashboard-chart-legend"><span><i className="dashboard-legend-line sales"/>销售金额</span><span><i className="dashboard-legend-line secondary"/>自动发货成功率</span></div>
   </div>;
 }
 
@@ -213,7 +221,7 @@ export function DashboardDesktopContent({ state, query, onOpenTodo, onRefresh, o
   return <section className="dashboard-page-stack" data-dashboard-surface="desktop">
     <div className="dashboard-kpi-grid">{data.kpis.map((kpi) => kpi.key === 'pendingManual' ? <PendingManualKpiCard key={kpi.key} kpi={kpi} riskTodos={data.riskTodos} onOpenTodo={onOpenTodo} surface="desktop"/> : <article className="dashboard-card dashboard-kpi-card" key={kpi.key}><div className="dashboard-kpi-label">{kpi.label}</div><div className="dashboard-kpi-value">{kpi.value}</div><div className="dashboard-kpi-delta"><span className={toneClass(kpi.tone)}>{kpi.delta}</span><small>{kpi.context}</small></div></article>)}</div>
     <div className="dashboard-main-grid"><article className="dashboard-card dashboard-panel dashboard-trend-panel"><div className="dashboard-trend-toolbar"><TrendRangeControl query={query} onChange={onTrendQueryChange}/></div><div className="dashboard-trend-total"><span>销售总额：</span><strong>¥{data.selectedRangeSales.toLocaleString('zh-CN')}</strong></div><MiniAreaChart state={state}/></article></div>
-    <div className="dashboard-two-grid"><article className="dashboard-card dashboard-panel"><div className="dashboard-panel-head"><div><h2>商品排行</h2><p>按当前账号订单与交付配置状态排序。</p></div><Badge tone="info">{data.productRank.length} 个商品</Badge></div><div className="dashboard-data-table dashboard-products-table"><div className="dashboard-table-head"><span>商品</span><span>订单</span><span>交付配置</span><span>状态</span></div>{data.productRank.length ? data.productRank.map((row) => <div className="dashboard-table-row" key={row.title}><span><b>{row.title}</b><small>{row.subtitle}</small></span><span>{row.orders}</span><span>{row.deliveryConfig}</span><Badge tone={row.tone}>{row.status}</Badge></div>) : <div className="dashboard-empty-row">暂无商品排行</div>}</div></article><article className="dashboard-card dashboard-panel"><div className="dashboard-panel-head"><div><h2>最近处理记录</h2><p>最近 24 小时的 AI、订单与风险动作。</p></div><Badge tone="ok">自动刷新</Badge></div><div className="dashboard-timeline">{data.recentActivity.length ? data.recentActivity.map((item) => <button className="dashboard-timeline-row" key={`${item.time}-${item.text}`} type="button" onClick={() => item.href && onOpenTodo(item.href)}><strong>{item.time}</strong><span>{item.text}</span><Badge tone={item.tone}>{item.status}</Badge></button>) : <div className="dashboard-empty-row">暂无最近处理记录</div>}</div></article></div>
+    <div className="dashboard-two-grid"><article className="dashboard-card dashboard-panel"><div className="dashboard-panel-head"><div><h2>商品排行</h2><p>按当前账号订单与交付配置状态排序。</p></div><Badge tone="info">{data.productRank.length} 个商品</Badge></div><div className="dashboard-data-table dashboard-products-table"><div className="dashboard-table-head"><span>商品</span><span>订单</span><span>交付配置</span><span>状态</span></div>{data.productRank.length ? data.productRank.map((row) => <div className="dashboard-table-row" key={row.title}><span><b>{row.title}</b><small>{row.subtitle}</small></span><span>{row.orders}</span><span>{row.deliveryConfig}</span><Badge tone={row.tone}>{row.status}</Badge></div>) : <div className="dashboard-empty-row">暂无商品排行</div>}</div></article><article className="dashboard-card dashboard-panel"><div className="dashboard-panel-head"><div><h2>最近处理记录</h2><p>最近 24 小时的订单与未读消息。</p></div><button type="button" className="dashboard-text-button" disabled={state.refreshing} onClick={onRefresh}>{state.refreshing ? '刷新中' : '刷新'}</button></div><div className="dashboard-timeline">{data.recentActivity.length ? data.recentActivity.map((item) => <button className="dashboard-timeline-row" key={`${item.time}-${item.text}`} type="button" onClick={() => item.href && onOpenTodo(item.href)}><strong>{item.time}</strong><span>{item.text}</span><Badge tone={item.tone}>{item.status}</Badge></button>) : <div className="dashboard-empty-row">暂无最近处理记录</div>}</div></article></div>
   </section>;
 }
 
@@ -235,12 +243,24 @@ function DashboardStateView({ state, onRetry }: { state: DashboardState; onRetry
 export function DashboardMobileContent({ state, accountLabel = '当前账号', onOpenTodo, onRefresh = () => undefined }: { state: DashboardState; accountLabel?: string; onOpenTodo: (id: string) => void; onRefresh?: () => void }) {
   const data = state.data;
   if (!data || state.phase !== 'success') return <div className="dashboard-mobile-state"><DashboardStateViewBlock state={state} onRefresh={onRefresh}/></div>;
+  const connection = data.health.find(item => item.label === '消息连接' || item.label === '监听心跳');
+  const otherHealth = data.health.filter(item => item !== connection).slice(0, 2);
   return <div className="dashboard-mobile-page" data-dashboard-surface="mobile">
-    <section className="dashboard-mobile-status-summary dashboard-card"><div className="dashboard-mobile-section-head"><div><h2>Agent 在线 · {accountLabel}</h2><p>180 秒托管策略 · 立即发货已启用 · 心跳 14:24:08</p></div><Badge tone="ok">正常</Badge></div><div className="dashboard-mobile-health-grid"><span><b>发货状态</b><small>自动发货正常</small></span><span><b>Outbox</b><small>7 pending / 128 done</small></span></div></section>
-    <section className="dashboard-mobile-quick-grid" aria-label="移动端快捷动作">{[['补交付凭证', '考研英语资料', 'warn'], ['确认风险', '跨商品资源请求', 'danger'], ['查看发货', '7 单已执行', 'ok'], ['补充知识', '2 条新问题', 'info']].map(([title, meta, tone]) => <button type="button" className={`dashboard-mobile-quick-card dashboard-tone-card-${tone}`} key={title} onClick={() => onOpenTodo(title)}><span>{title}</span><small>{meta}</small></button>)}</section>
+    <section className="dashboard-mobile-status-summary dashboard-card">
+      <div className="dashboard-mobile-section-head">
+        <div><h2>{accountLabel}</h2><p>消息连接 · 最近刷新 {new Date(data.updatedAt).toLocaleTimeString('zh-CN', { hour12: false })}</p></div>
+        <Badge tone={connection?.tone ?? 'gray'}>{connection?.value ?? '待确认'}</Badge>
+      </div>
+      {otherHealth.length > 0 && <div className="dashboard-mobile-health-grid">{otherHealth.map(item =>
+        <span key={item.label}><b>{item.label}</b><small>{item.value}</small></span>)}</div>}
+    </section>
+    <section className="dashboard-mobile-quick-grid" aria-label="移动端快捷动作">
+      <button type="button" className="dashboard-mobile-quick-card" onClick={() => onOpenTodo('/accounts')}><span>账号管理</span><small>查看连接与验证</small></button>
+      <button type="button" className="dashboard-mobile-quick-card" onClick={() => onOpenTodo('/orders')}><span>订单管理</span><small>查看发货记录</small></button>
+    </section>
     <div className="dashboard-mobile-kpis">{data.kpis.map((kpi) => kpi.key === 'pendingManual' ? <PendingManualKpiCard key={kpi.key} kpi={kpi} riskTodos={data.riskTodos} onOpenTodo={onOpenTodo} surface="mobile"/> : <article className="dashboard-card dashboard-kpi-card" key={kpi.key}><div className="dashboard-kpi-label">{kpi.label}</div><div className="dashboard-kpi-value">{kpi.value}</div><div className="dashboard-kpi-delta"><span className={toneClass(kpi.tone)}>{kpi.delta}</span><small>{kpi.context}</small></div></article>)}</div>
-    <section className="dashboard-card dashboard-mobile-task-card"><div className="dashboard-mobile-section-head"><div><h2>今天优先处理</h2><p>按风险和时效排序，不展示桌面大表格。</p></div><Badge tone="warn">{data.riskTodos.length} 待办</Badge></div><div className="dashboard-mobile-task-list">{data.riskTodos.slice(0, 3).map((todo) => <button type="button" className={`dashboard-mobile-task-row ${todo.severity === 'high' ? 'urgent' : ''}`} key={todo.id} onClick={() => onOpenTodo(todo.id)}><i/><div><strong>{todo.title}</strong><span>{todo.detail}</span></div><Badge tone={todo.tone}>{todo.severity === 'high' ? '补凭证' : todo.severity === 'medium' ? '确认' : '补知识'}</Badge></button>)}</div></section>
-    <section className="dashboard-card dashboard-mobile-pulse-card"><div className="dashboard-mobile-section-head"><div><h2>经营快照</h2><p>只保留移动端可扫读指标。</p></div><button type="button" className="dashboard-text-button">详情</button></div><div className="dashboard-mobile-sales-total"><span>销售总额：</span><strong>¥{data.selectedRangeSales.toLocaleString('zh-CN')}</strong></div><MiniAreaChart state={state} compact/></section>
+    <section className="dashboard-card dashboard-mobile-task-card"><div className="dashboard-mobile-section-head"><div><h2>今天优先处理</h2><p>按当前账号的待办记录显示。</p></div><Badge tone="warn">{data.riskTodos.length} 待办</Badge></div><div className="dashboard-mobile-task-list">{!data.riskTodos.length && <p className="dashboard-empty-row">暂无待办</p>}{data.riskTodos.slice(0, 3).map((todo) => <button type="button" className={`dashboard-mobile-task-row ${todo.severity === 'high' ? 'urgent' : ''}`} key={todo.id} onClick={() => onOpenTodo(todo.id)}><i/><div><strong>{todo.title}</strong><span>{todo.detail}</span></div><Badge tone={todo.tone}>查看</Badge></button>)}</div></section>
+    <section className="dashboard-card dashboard-mobile-pulse-card"><div className="dashboard-mobile-section-head"><div><h2>经营快照</h2><p>当前所选时段</p></div><button type="button" className="dashboard-text-button" disabled={state.refreshing} onClick={onRefresh}>{state.refreshing ? '刷新中' : '刷新'}</button></div><div className="dashboard-mobile-sales-total"><span>销售总额：</span><strong>¥{data.selectedRangeSales.toLocaleString('zh-CN')}</strong></div><MiniAreaChart state={state} compact/></section>
   </div>;
 }
 

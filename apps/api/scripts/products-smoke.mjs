@@ -165,6 +165,29 @@ try {
   assert.equal(crossAccountUpdate.response.status, 403);
   assert.equal(crossAccountUpdate.body.error.code, 'FORBIDDEN');
 
+  const otherAccount = await runtime.store.createAccount({ adminId, platform: 'xianyu', sellerRef: 'seller-products-other' });
+  const missingId = '00000000-0000-4000-8000-000000000001';
+  for (const [key, targetId, accountId, status, code] of [
+    ['foreign-scope-missing', missingId, foreignAccount.id, 403, 'FORBIDDEN'],
+    ['foreign-no-scope', foreignProduct.id, undefined, 404, 'NOT_FOUND'],
+    ['foreign-own-scope', foreignProduct.id, account.id, 404, 'NOT_FOUND'],
+    ['missing-own-scope', missingId, account.id, 404, 'NOT_FOUND'],
+    ['wrong-owned-account', product.id, otherAccount.id, 403, 'FORBIDDEN'],
+  ]) {
+    const denied = await request(`/api/v1/products/${targetId}`, {
+      method: 'PATCH',
+      headers: { cookie, 'X-CSRF-Token': csrf, 'Idempotency-Key': `product-update-${key}`, 'If-Match-Version': '1' },
+      body: JSON.stringify({ accountId, title: '越权更新' }),
+    });
+    assert.equal(denied.response.status, status, key);
+    assert.equal(denied.body.error.code, code, key);
+  }
+  for (const [ownerId, original] of [[adminId, product], [foreignAdmin.id, foreignProduct]]) {
+    const unchanged = await runtime.store.getProduct(ownerId, original.id);
+    assert.equal(unchanged.title, original.title);
+    assert.equal(unchanged.configVersion, 1);
+  }
+
   const forbidden = await request('/api/v1/products?accountId=00000000-0000-0000-0000-000000000000', { headers: { cookie } });
   assert.equal(forbidden.response.status, 403);
   assert.equal(forbidden.body.error.code, 'FORBIDDEN');

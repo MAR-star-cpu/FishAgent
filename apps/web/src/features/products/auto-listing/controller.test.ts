@@ -25,6 +25,7 @@ describe('autoListingStepForDraft', () => {
     expect(autoListingStepForDraft(draftWith('publishing'))).toBe('generating');
     expect(autoListingStepForDraft(draftWith('draft'))).toBe('review');
     expect(autoListingStepForDraft(draftWith('ready'))).toBe('review');
+    expect(autoListingStepForDraft(draftWith('publish_unknown'))).toBe('publish_unknown');
     expect(autoListingStepForDraft(draftWith('published'))).toBe('published');
     expect(autoListingStepForDraft(draftWith('failed'))).toBe('failed');
     // N-2 (stage 6 fix): archived is its own step, not the failure panel.

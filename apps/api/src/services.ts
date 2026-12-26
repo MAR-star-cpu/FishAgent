@@ -452,17 +452,14 @@ export class ProductService {
   async update(input: { adminId: string; productId: string; accountId?: string; expectedConfigVersion: unknown; patch: Record<string, unknown>; requestId: string; traceId: string }): Promise<ProductRecord> {
     if (!isUuid(input.productId)) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
     if (!Number.isSafeInteger(input.expectedConfigVersion) || Number(input.expectedConfigVersion) < 1) throw new ServiceError(422, 'VALIDATION_FAILED', 'expectedConfigVersion must be a positive integer');
-    // Stage 4 fix (B-1): every PATCH first resolves the product through
-    // getProduct, which hides soft-deleted rows — a deleted product is
-    // 404 here, so no field-only PATCH can mutate it and leak into a
-    // later restore. Previously only the accountId / autoReplyEnabled /
-    // status branches went through getProduct.
+    // Reject an unauthorized explicit scope independently of whether the product exists.
+    if (input.accountId !== undefined && (!isUuid(input.accountId) || !(await this.store.hasAccountScope(input.adminId, input.accountId)))) {
+      throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
+    }
+    // All patches still resolve a visible, non-deleted product before writing.
     const existing = await this.store.getProduct(input.adminId, input.productId);
     if (!existing) throw new ServiceError(404, 'NOT_FOUND', 'product not found');
-    if (input.accountId !== undefined) {
-      if (!isUuid(input.accountId) || !(await this.store.hasAccountScope(input.adminId, input.accountId))) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
-      if (existing.accountId !== input.accountId) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
-    }
+    if (input.accountId !== undefined && existing.accountId !== input.accountId) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
     const patch = validateProductWrite(input.patch, true);
     if (patch.autoReplyEnabled !== undefined) {
       const current = existing;
@@ -482,6 +479,7 @@ export class ProductService {
         patch.status = current.archivedFromStatus ?? patch.status;
         patch.archivedAt = null;
         patch.archivedFromStatus = null;
+        if ((patch.autoReplyEnabled ?? current.autoReplyEnabled) !== false) patch.autoReplyEnabledAt = new Date().toISOString();
       } else {
         throw new ServiceError(422, 'INVALID_PRODUCT_STATUS_TRANSITION', 'product status can only change through archive and restore');
       }
@@ -615,7 +613,7 @@ export class ProductSyncService {
     }
     for (const syncedItem of syncedItems) {
       const upserted = await this.store.upsertExternalProduct({ adminId: input.adminId, accountId: input.accountId, item: syncedItem, syncedAt });
-      products.push(upserted.product);
+      if (!upserted.product.deletedAt && !upserted.product.archivedAt && upserted.product.status !== 'archived') products.push(upserted.product);
       if (upserted.action === 'created') createdCount += 1;
       else if (upserted.action === 'updated') updatedCount += 1;
       else if (upserted.action === 'skipped_deleted') skippedDeletedCount += 1;

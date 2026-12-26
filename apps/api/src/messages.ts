@@ -230,44 +230,44 @@ export class MessageService {
    * Stage 7 B adds `markOnly` (observation mode for the timed worker): the
    * diff and the marking run exactly as above, but a conversation that
    * reaches the delete threshold is counted in `wouldDelete` instead of
-   * being soft-deleted. The threshold rule itself is unchanged; only the
-   * final step is held back while the one-week observation runs. The
-   * manual "同步删除状态" button keeps markOnly unset (default false).
+   * being soft-deleted. Only complete manual syncs advance the separate
+   * deletion threshold. Background observations cannot authorize a deletion.
    */
   async syncDeletedConversations(input: { adminId: string; accountId: string; requestId: string; traceId: string; markOnly?: boolean }): Promise<SyncDeletedConversationsResult> {
     if (!(await this.store.hasAccountScope(input.adminId, input.accountId))) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
     if (!this.listRemoteConversationRefs) throw new ServiceError(503, 'XIANYU_SYNC_UNAVAILABLE', 'conversation sync is not configured for this deployment');
+    const local = await this.store.listConversationExternalRefs(input.adminId, input.accountId);
     let remoteRefs: string[] | undefined;
     try {
       remoteRefs = await this.listRemoteConversationRefs(input.adminId, input.accountId);
     } catch {
       throw new ServiceError(502, 'XIANYU_SYNC_FAILED', '闲鱼会话同步失败，未做任何删除');
     }
-    if (remoteRefs === undefined) throw new ServiceError(502, 'XIANYU_SYNC_FAILED', '闲鱼会话同步未返回会话列表，未做任何删除');
+    if (remoteRefs === undefined) throw new ServiceError(502, 'XIANYU_SYNC_FAILED', '闲鱼会话列表不完整，已跳过删除比对，请稍后重试');
     const remote = new Set(remoteRefs);
-    const local = await this.store.listConversationExternalRefs(input.adminId, input.accountId);
     const deletedConversationIds: string[] = [];
     const wouldDeleteConversationIds: string[] = [];
     let missing = 0;
     for (const entry of local) {
       if (remote.has(entry.externalConversationRef)) {
-        if (entry.missingSince || entry.missingCount > 0) await this.store.clearConversationMissing(input.adminId, entry.conversationId);
+        if (entry.missingSince || entry.missingCount > 0) await this.store.clearConversationMissing(input.adminId, entry.conversationId, entry.version);
         continue;
       }
-      const marked = await this.store.markConversationMissing(input.adminId, entry.conversationId);
+      const marked = await this.store.markConversationMissing(input.adminId, entry.conversationId, entry.version, !input.markOnly);
       if (!marked) continue;
       missing += 1;
-      const missingCount = marked.missingCount ?? 0;
-      const missingSinceMs = marked.missingSince ? Date.parse(marked.missingSince) : Date.now();
+      const missingCount = (input.markOnly ? marked.missingCount : marked.manualMissingCount) ?? 0;
+      const missingSince = input.markOnly ? marked.missingSince : marked.manualMissingSince;
+      const missingSinceMs = missingSince ? Date.parse(missingSince) : Date.now();
       const overGrace = Date.now() - missingSinceMs >= SYNC_DELETED_MISSING_GRACE_MS;
       if (missingCount < SYNC_DELETED_MISSING_THRESHOLD && !overGrace) continue;
       if (input.markOnly) {
         wouldDeleteConversationIds.push(entry.conversationId);
         continue;
       }
-      const deleted = await this.store.softDeleteConversation(input.adminId, entry.conversationId, 'remote_missing');
+      const deleted = await this.store.softDeleteConversation(input.adminId, entry.conversationId, 'remote_missing', marked.version);
       if (!deleted) continue;
-      await this.audit({ actorId: input.adminId, action: 'conversation.deleted', targetRef: entry.conversationId, requestId: input.requestId, traceId: input.traceId, payload: { reason: 'remote_missing' as ConversationDeletedReason, missingCount, missingSince: marked.missingSince }, accountId: deleted.conversation.accountId });
+      await this.audit({ actorId: input.adminId, action: 'conversation.deleted', targetRef: entry.conversationId, requestId: input.requestId, traceId: input.traceId, payload: { reason: 'remote_missing' as ConversationDeletedReason, missingCount, missingSince }, accountId: deleted.conversation.accountId });
       this.realtime.publish(deleted.event);
       try { void Promise.resolve(this.publishExternal?.(deleted.event)).catch(() => undefined); } catch { /* Redis transport must not fail a committed sync */ }
       deletedConversationIds.push(entry.conversationId);
@@ -304,26 +304,20 @@ export class MessageService {
   }
 
   async importExternalMessage(input: { adminId: string; conversationId: string; direction: MessageRecord['direction']; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; bodyText?: string; bodyRef?: string; externalMessageRef: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; riskFlags?: string[]; createdAt?: string; traceId: string }): Promise<{ message: MessageVM; event?: RealtimeEventVM; created: boolean }> {
-    const existing = await this.store.findMessageByExternalRef(input.adminId, input.conversationId, input.externalMessageRef);
-    if (existing) {
-      const reconciled = await this.store.reconcileExternalMessage({
-        adminId: input.adminId,
-        conversationId: input.conversationId,
-        externalMessageRef: input.externalMessageRef,
-        senderRole: input.senderRole,
-        bodyType: input.bodyType,
-        source: input.source,
-        riskFlags: input.riskFlags,
-        traceId: input.traceId,
-      });
-      const message = reconciled?.message ?? existing;
+    // A platform ID can arrive later as an alias, or vice versa. Reconcile
+    // the entire group, including a concurrent duplicate during creation.
+    let reconciled = await this.store.reconcileExternalMessage(input);
+    const created = reconciled ? undefined : await this.store.createMessage(input);
+    if (created?.created === false) reconciled = await this.store.reconcileExternalMessage(input);
+    if (reconciled) {
+      const message = reconciled.message;
       if (reconciled?.event) {
         this.realtime.publish(reconciled.event);
         try { void Promise.resolve(this.publishExternal?.(reconciled.event)).catch(() => undefined); } catch { /* Redis transport must not fail a committed message */ }
       }
       return { message: this.toMessageView(message), ...(reconciled?.event ? { event: toEventView(reconciled.event) } : {}), created: false };
     }
-    const created = await this.store.createMessage({ ...input, createdAt: input.createdAt });
+    if (!created || created.created === false) throw new ServiceError(409, 'MESSAGE_IDENTITY_CHANGED', '消息标识已变化，请重试');
     const event = toEventView(created.event);
     this.realtime.publish(created.event);
     try { void Promise.resolve(this.publishExternal?.(created.event)).catch(() => undefined); } catch { /* Redis transport must not fail a committed external message */ }

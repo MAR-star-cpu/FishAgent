@@ -26,7 +26,7 @@ test('both tables drain multiple bounded batches and keep the exact cutoff bound
     quarantine.set(event.id, { id: event.id, accountId: 'account', reasonCode: 'TEST', payloadDigest: 'digest', payloadSize: 1, receivedAt: createdAt, createdAt });
   }
   const worker = new RecordRetentionWorker(store, { batchSize: 1, maxBatches: 5 });
-  assert.deepEqual(await worker.pollOnce(now), { cutoff, quarantineDeleted: 2, auditDeleted: 2 });
+  assert.deepEqual(await worker.pollOnce(now), { cutoff, quarantineDeleted: 2, auditDeleted: 2, messagesArchived: 0, messagesDeleted: 0, messageArchiveErrors: [] });
   assert.deepEqual(store.audits.map(event => event.createdAt), [cutoff, now]);
   assert.deepEqual([...quarantine.values()].map(event => event.createdAt), [cutoff, now]);
   assert.equal((await worker.pollOnce(now)).auditDeleted, 0);

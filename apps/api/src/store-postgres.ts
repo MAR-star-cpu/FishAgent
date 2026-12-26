@@ -1,3 +1,7 @@
+import { canTransitionDelivery, deliveryOrderState, type DeliveryRecordUpdate } from './delivery-record-state.js';
+import { postgresDashboardMetrics, type DashboardPeriod } from './dashboard-metrics.js';
+import { isDeepStrictEqual } from 'node:util';
+import { accountArtifactKey } from './object-storage.js';
 import { isRecoverableAutomationSkip, isRecoverableManualRetryFailure, RECOVERABLE_AUTOMATION_SKIP_REASONS, RECOVERABLE_MANUAL_RETRY_REASONS } from './product-automation-execution-policy.js';
 import { cleanupRecordTable, writeAuditEvent, writeInboundQuarantine } from './record-retention-postgres.js';
 import { ACCOUNT_MESSAGE_CONNECTION_SQL } from './account-connection.js';
@@ -25,6 +29,7 @@ import type { PaymentEventJob } from './domain.js';
 
 type Row = Record<string, unknown>;
 const PRODUCT_COUPON_BATCHES_SELECT = `(select coalesce(json_agg(json_build_object('id', cb.sequence_id, 'label', cb.label) order by binding.priority desc, binding.created_at, cb.sequence_id), '[]'::json) from coupons.coupon_bindings binding join coupons.coupon_batches cb on cb.id=binding.coupon_batch_id where binding.product_id=p.id and binding.status='active' and cb.status <> 'voided') as coupon_batches`;
+const VISIBLE_PRODUCT_SQL = "p.deleted_at is null and p.archived_at is null and p.status <> 'archived'";
 const AUTO_REPLY_PRODUCT_SELECT = `p.id,p.external_product_ref,p.title,
         coalesce(nullif(btrim(p.description), ''), nullif(btrim(p.attributes_json #>> '{xianyu,detail,summary,description}'), '')) as description,
         p.default_reply_template,p.knowledge_base,p.price_minor,p.status,
@@ -430,9 +435,12 @@ export class PostgresStore implements Store {
     return (result.rowCount ?? 0) === 1;
   }
   async withAccountArtifactWrite<T>(key: string, work: () => Promise<T>): Promise<T> {
-    const match = /^(coupons|products)\/([0-9a-f-]{36})\//i.exec(key);
-    if (!match) throw new Error('ACCOUNT_ARTIFACT_KEY_INVALID');
-    const owner = match[1] === 'coupons' ? match[2] : (await this.pool.query('select account_id from products.products where id=$1', [match[2]])).rows[0]?.account_id;
+    const { namespace, id } = accountArtifactKey(key);
+    const owner = namespace === 'products'
+      ? (await this.pool.query('select account_id from products.products where id=$1', [id])).rows[0]?.account_id
+      : namespace === 'auto-listing'
+        ? (await this.pool.query('select account_id from products.listing_drafts where id=$1', [id])).rows[0]?.account_id
+        : id;
     if (!owner) throw new Error('ACCOUNT_ARTIFACT_OWNER_MISSING');
     return this.withAccountWriteGuard(owner, work);
   }
@@ -470,7 +478,8 @@ export class PostgresStore implements Store {
       artifactsLocked = true;
       const products = await client.query('select id from products.products where account_id=$1', [accountId]);
       const sessions = await client.query('select id from auth.account_login_sessions where account_id=$1', [accountId]);
-      await cleanup?.({ accountId, productIds: products.rows.map(row => String(row.id)), loginSessionIds: sessions.rows.map(row => String(row.id)) });
+      const drafts = await client.query('select id from products.listing_drafts where account_id=$1', [accountId]);
+      await cleanup?.({ accountId, listingDraftIds: drafts.rows.map(row => String(row.id)), productIds: products.rows.map(row => String(row.id)), loginSessionIds: sessions.rows.map(row => String(row.id)) });
       await client.query('begin');
       await client.query('select id from accounts.accounts where id=$1 for update', [accountId]);
       await purgeAccountRows(client, accountId);
@@ -487,7 +496,7 @@ export class PostgresStore implements Store {
     const conditions = ["EXISTS (SELECT 1 FROM auth.account_scopes scope WHERE scope.account_id=p.account_id AND scope.admin_id=$1 AND scope.status='active' AND (scope.expires_at IS NULL OR scope.expires_at>now()))", 'p.deleted_at IS NULL'];
     if (query.accountId) { params.push(query.accountId); conditions.push(`p.account_id=$${params.length}`); }
     if (query.status) { params.push(query.status); conditions.push(`p.status=$${params.length}`); }
-    else if (!query.includeArchived) conditions.push(`p.status <> 'archived'`);
+    if (query.status !== 'archived' && (query.status || !query.includeArchived)) conditions.push(VISIBLE_PRODUCT_SQL);
     if (query.keyword) {
       const rawKeyword = query.keyword.trim().toLowerCase();
       const normalizedKeyword = normalizeProductCatalogSearchText(query.keyword);
@@ -514,6 +523,7 @@ export class PostgresStore implements Store {
     const params: unknown[] = [adminId, query.accountId];
     const conditions = [
       'p.account_id=$2',
+      VISIBLE_PRODUCT_SQL,
       "EXISTS (SELECT 1 FROM auth.account_scopes scope WHERE scope.account_id=p.account_id AND scope.admin_id=$1 AND scope.status='active' AND (scope.expires_at IS NULL OR scope.expires_at>now()))",
     ];
     if (query.productId) {
@@ -534,7 +544,7 @@ export class PostgresStore implements Store {
   async findProductAutoReplyEnabled(adminId: string, accountId: string, itemRef: string): Promise<ProductAutoReplyGate> {
     const ref = itemRef.trim();
     if (!ref) return { enabled: true };
-    const result = await this.pool.query(`select p.auto_reply_enabled, p.auto_reply_enabled_at
+    const result = await this.pool.query(`select (${VISIBLE_PRODUCT_SQL}) and p.auto_reply_enabled as auto_reply_enabled, p.auto_reply_enabled_at
       from products.products p
       where p.account_id=$2
         and (
@@ -550,6 +560,7 @@ export class PostgresStore implements Store {
           where scope.account_id=p.account_id and scope.admin_id=$1 and scope.status='active'
             and (scope.expires_at is null or scope.expires_at>now())
         )
+      order by auto_reply_enabled asc, p.auto_reply_enabled_at desc nulls last
       limit 1`, [adminId, accountId, ref]);
     if (!result.rows[0]) return { enabled: true };
     const enabled = result.rows[0].auto_reply_enabled !== false;
@@ -561,6 +572,7 @@ export class PostgresStore implements Store {
     const baseParams: unknown[] = [adminId, query.accountId];
     const baseConditions = [
       'p.account_id=$2',
+      VISIBLE_PRODUCT_SQL,
       "EXISTS (SELECT 1 FROM auth.account_scopes scope WHERE scope.account_id=p.account_id AND scope.admin_id=$1 AND scope.status='active' AND (scope.expires_at IS NULL OR scope.expires_at>now()))",
     ];
     if (query.productId) {
@@ -796,6 +808,10 @@ export class PostgresStore implements Store {
     }
     return this.getProduct(input.adminId, input.productId);
   }
+  async dashboardMetrics(adminId: string, period: DashboardPeriod) {
+    return postgresDashboardMetrics(this.pool, adminId, period);
+  }
+
   async listOrders(adminId: string, query: OrderListQuery): Promise<OrderListResult> {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
@@ -1185,24 +1201,66 @@ export class PostgresStore implements Store {
   }
   async createDeliveryRecord(input: { adminId: string; orderId: string; orderNo: string; accountId: string; deliveryType: OrderRecord['deliveryType']; idempotencyScope: string; idempotencyKey: string; attempt: number; trackingRef?: string }): Promise<DeliveryRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
-    const existing = await this.pool.query(`select * from orders.delivery_records where idempotency_scope=$1 and idempotency_key=$2 limit 1`, [input.idempotencyScope, input.idempotencyKey]);
-    if (existing.rows[0]) return this.toDeliveryRecord(existing.rows[0]);
-    const inserted = await this.pool.query(`insert into orders.delivery_records (id,order_id,order_no,account_id,delivery_type,status,idempotency_scope,idempotency_key,attempt,tracking_ref)
-      values ($1,$2,$3,$4,$5,'pending',$6,$7,$8,$9)
-      on conflict (idempotency_scope,idempotency_key) do nothing
-      returning *`, [createId(), input.orderId, input.orderNo, input.accountId, input.deliveryType, input.idempotencyScope, input.idempotencyKey, input.attempt, input.trackingRef ?? null]);
-    if (inserted.rows[0]) return this.toDeliveryRecord(inserted.rows[0]);
-    const readback = await this.pool.query(`select * from orders.delivery_records where idempotency_scope=$1 and idempotency_key=$2 limit 1`, [input.idempotencyScope, input.idempotencyKey]);
-    if (!readback.rows[0]) throw new Error('DELIVERY_RECORD_READBACK_FAILED');
-    return this.toDeliveryRecord(readback.rows[0]);
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      // Different request keys still contend for the same physical order.
+      const locked = await client.query('select delivery_status from orders.orders where id=$1 and account_id=$2 and order_no=$3 for update',
+        [input.orderId, input.accountId, input.orderNo]);
+      const replay = async () => (await client.query(`select * from orders.delivery_records
+        where account_id=$1 and idempotency_scope=$2 and idempotency_key=$3`, [input.accountId, input.idempotencyScope, input.idempotencyKey])).rows[0];
+      const existing = await replay();
+      if (existing) { await client.query('commit'); return this.toDeliveryRecord(existing); }
+      const blocking = await client.query(`select 1 from orders.delivery_records where account_id=$1 and order_no=$2
+        and (status<>'failed' or attempt >= $3) limit 1`, [input.accountId, input.orderNo, input.attempt]);
+      if (!['pending', 'failed'].includes(locked.rows[0]?.delivery_status) || blocking.rows.length) throw new Error('DELIVERY_ATTEMPT_CONFLICT');
+      const inserted = await client.query(`insert into orders.delivery_records (id,order_id,order_no,account_id,delivery_type,status,idempotency_scope,idempotency_key,attempt,tracking_ref)
+        values ($1,$2,$3,$4,$5,'pending',$6,$7,$8,$9) on conflict (idempotency_scope,idempotency_key) do nothing returning *`,
+        [createId(), input.orderId, input.orderNo, input.accountId, input.deliveryType, input.idempotencyScope, input.idempotencyKey, input.attempt, input.trackingRef ?? null]);
+      const row = inserted.rows[0] ?? await replay();
+      if (!row) throw new Error('DELIVERY_ATTEMPT_CONFLICT');
+      await client.query('commit');
+      return this.toDeliveryRecord(row);
+    } catch (error) { await client.query('rollback'); throw error; }
+    finally { client.release(); }
   }
-  async updateDeliveryRecord(input: { adminId: string; id: string; status: DeliveryRecordStatus; externalOutcome?: 'known_success' | 'known_failure' | 'unknown'; externalRef?: string; couponItemId?: string; trackingRef?: string; deliveredAt?: string; failureCode?: string; failureMessage?: string }): Promise<DeliveryRecord | undefined> {
-    const current = await this.pool.query('select account_id from orders.delivery_records where id=$1', [input.id]);
+  async updateDeliveryRecord(input: DeliveryRecordUpdate): Promise<DeliveryRecord | undefined> {
+    const current = await this.pool.query('select order_id, account_id from orders.delivery_records where id=$1', [input.id]);
     if (!current.rows[0]) return undefined;
     const accountId = String(current.rows[0].account_id);
     if (!(await this.hasAccountScope(input.adminId, accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
-    const result = await this.pool.query(`update orders.delivery_records set status=$2, external_outcome=coalesce($3,external_outcome), external_ref=coalesce($4,external_ref), coupon_item_id=coalesce($5,coupon_item_id), tracking_ref=coalesce($6,tracking_ref), delivered_at=coalesce($7,delivered_at), failure_code=coalesce($8,failure_code), failure_message=coalesce($9,failure_message), updated_at=now() where id=$1 returning *`, [input.id, input.status, input.externalOutcome ?? null, input.externalRef ?? null, input.couponItemId ?? null, input.trackingRef ?? null, input.deliveredAt ?? null, input.failureCode ?? null, input.failureMessage ?? null]);
-    return result.rows[0] ? this.toDeliveryRecord(result.rows[0]) : undefined;
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const orderId = current.rows[0].order_id;
+      const order = (await client.query('select delivery_status from orders.orders where id=$1 and account_id=$2 for update',
+        [orderId, accountId])).rows[0];
+      const latest = (await client.query(`select id, status from orders.delivery_records where order_id=$1 and account_id=$2
+        order by attempt desc, created_at desc limit 1 for update`, [orderId, accountId])).rows[0];
+      if (!order || latest?.id !== input.id || !canTransitionDelivery(latest.status, input.status, order.delivery_status)) {
+        await client.query('rollback');
+        return undefined;
+      }
+      const result = await client.query(`update orders.delivery_records set status=$2,
+        external_outcome=coalesce($3,external_outcome), external_ref=coalesce($4,external_ref),
+        coupon_item_id=coalesce($5,coupon_item_id), tracking_ref=coalesce($6,tracking_ref), delivered_at=coalesce($7,delivered_at),
+        failure_code=case when $2='succeeded' then null else coalesce($8,failure_code) end,
+        failure_message=case when $2='succeeded' then null else coalesce($9,failure_message) end, updated_at=now()
+        where id=$1 and status=$10 returning *`, [input.id, input.status, input.externalOutcome ?? null, input.externalRef ?? null,
+        input.couponItemId ?? null, input.trackingRef ?? null, input.deliveredAt ?? null, input.failureCode ?? null,
+        input.failureMessage ?? null, latest.status]);
+      const row = result.rows[0];
+      if (!row) { await client.query('rollback'); return undefined; }
+      if (input.syncOrder && (order.delivery_status !== 'delivered' || input.status === 'succeeded')) {
+        const state = deliveryOrderState(input);
+        await client.query(`update orders.orders set delivery_status=$2, delivery_fail_reason=$3, delivery_type=$4,
+          order_status=case when $2='delivered' and order_status='failed' then 'open' else order_status end,
+          updated_at=now(), config_version=config_version+1 where id=$1`, [orderId, state.status, state.reason ?? null, row.delivery_type]);
+      }
+      await client.query('commit');
+      return this.toDeliveryRecord(row);
+    } catch (error) { await client.query('rollback'); throw error; }
+    finally { client.release(); }
   }
   async createOrder(input: { adminId: string; order: Omit<OrderRecord, 'id' | 'createdAt' | 'updatedAt' | 'configVersion' | 'source'> & { id?: string; createdAt?: string; updatedAt?: string; configVersion?: number; source?: OrderSource } }): Promise<OrderRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.order.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
@@ -1309,7 +1367,7 @@ export class PostgresStore implements Store {
   }
 
   async restoreDeletedProduct(adminId: string, productId: string): Promise<ProductRecord | undefined> {
-    const updated = await this.pool.query(`update products.products set deleted_at=null, deleted_reason=null, config_version=config_version+1, updated_at=now() where id=$1 and deleted_at is not null and exists (select 1 from auth.account_scopes scope where scope.account_id=products.products.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning *`, [productId, adminId]);
+    const updated = await this.pool.query(`update products.products set deleted_at=null, deleted_reason=null, auto_reply_enabled_at=case when auto_reply_enabled then now() else null end, config_version=config_version+1, updated_at=now() where id=$1 and deleted_at is not null and exists (select 1 from auth.account_scopes scope where scope.account_id=products.products.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning *`, [productId, adminId]);
     if (!updated.rows[0]) return undefined;
     return this.getProduct(adminId, productId);
   }
@@ -1373,16 +1431,29 @@ export class PostgresStore implements Store {
     let action: ProductUpsertResult['action'] = 'created';
     try {
       await client.query('begin');
+      // Serialise alias discovery with other syncs for this account.
+      await client.query("select pg_advisory_xact_lock(hashtextextended('catalog-sync:' || $1::text, 0))", [input.accountId]);
       const existingResult = await client.query(`select *
         from products.products
-        where account_id=$1 and external_product_ref = any($2::text[])
-        order by (external_product_ref=$3) desc, updated_at desc, id
+        where account_id=$1 and (external_product_ref = any($2::text[])
+          or (attributes_json #> '{xianyu,externalProductRefs}') ?| $2::text[])
+        order by (external_product_ref=$3) desc nulls last, (external_product_ref = any($2::text[])) desc nulls last, updated_at desc, id
         limit 1 for update`, [input.accountId, knownRefs, input.item.externalProductRef]);
       const existing = existingResult.rows[0] as Row | undefined;
       // Stage 4 (D-08): a soft-deleted product is never resurrected by sync.
       if (existing?.deleted_at) {
-        productId = String(existing.id);
-        await client.query('rollback');
+        const attributes = (existing.attributes_json ?? {}) as Record<string, unknown>;
+        const data = attributes.xianyu;
+        const xianyu = data && typeof data === 'object' && !Array.isArray(data) ? data as Record<string, unknown> : {};
+        const aliases = Array.isArray(xianyu.externalProductRefs) ? xianyu.externalProductRefs.map(String) : [];
+        const refs = [...new Set([...aliases, String(existing.external_product_ref ?? ''), ...knownRefs].filter(Boolean))];
+        if (refs.length !== aliases.length) {
+          const next = { ...attributes, xianyu: { ...xianyu, externalProductRefs: refs } };
+          await client.query('update products.products set attributes_json=$2::jsonb where id=$1 and deleted_at is not null',
+            [existing.id, JSON.stringify(next)]);
+          existing.attributes_json = next;
+        }
+        await client.query('commit');
         return { action: 'skipped_deleted', product: this.toProduct({ ...existing, sku_count: 0, asset_count: 0, coupon_batches: null }) };
       }
       if (existing && String(existing.source ?? 'local') === 'local' && String(existing.status) === 'draft') {
@@ -1420,7 +1491,7 @@ export class PostgresStore implements Store {
             category_code=$6,
             attributes_json=$5::jsonb,
             price_minor=$7,
-            status='published',
+            status=case when status='archived' or archived_at is not null then 'archived' else 'published' end,
             source='xianyu',
             last_synced_at=$8,
             xianyu_updated_at=coalesce($9, xianyu_updated_at),
@@ -1432,9 +1503,19 @@ export class PostgresStore implements Store {
       } else {
         const inserted = await client.query(`insert into products.products (id,account_id,external_product_ref,title,description,category_code,attributes_json,price_minor,status,source,last_synced_at,xianyu_updated_at,xianyu_list_rank,source_payload_digest,auto_reply_enabled_at)
           values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,'published','xianyu',$9,$10,$11,$12,$13)
-          on conflict (account_id,external_product_ref) where external_product_ref is not null do update set title=excluded.title,description=coalesce(nullif(btrim(excluded.description), ''), nullif(btrim(products.products.description), ''), nullif(btrim(excluded.attributes_json #>> '{xianyu,detail,summary,description}'), '')),category_code=excluded.category_code,attributes_json=excluded.attributes_json,price_minor=excluded.price_minor,status='published',source='xianyu',last_synced_at=excluded.last_synced_at,xianyu_updated_at=coalesce(excluded.xianyu_updated_at,products.products.xianyu_updated_at),xianyu_list_rank=coalesce(excluded.xianyu_list_rank,products.products.xianyu_list_rank),source_payload_digest=excluded.source_payload_digest,config_version=products.products.config_version+1,updated_at=now()
+          on conflict (account_id,external_product_ref) where external_product_ref is not null do update set title=excluded.title,description=coalesce(nullif(btrim(excluded.description), ''), nullif(btrim(products.products.description), ''), nullif(btrim(excluded.attributes_json #>> '{xianyu,detail,summary,description}'), '')),category_code=excluded.category_code,attributes_json=excluded.attributes_json,price_minor=excluded.price_minor,
+            status=case when products.products.status='archived' or products.products.archived_at is not null then 'archived' else 'published' end,
+            source='xianyu',last_synced_at=excluded.last_synced_at,xianyu_updated_at=coalesce(excluded.xianyu_updated_at,products.products.xianyu_updated_at),xianyu_list_rank=coalesce(excluded.xianyu_list_rank,products.products.xianyu_list_rank),source_payload_digest=excluded.source_payload_digest,config_version=products.products.config_version+1,updated_at=now()
+          where products.products.deleted_at is null and not (products.products.source='local' and products.products.status='draft')
           returning id, (xmax = 0) as inserted`, [productId, input.accountId, input.item.externalProductRef, input.item.title, input.item.description ?? null, input.item.categoryCode ?? null, JSON.stringify(attributes), input.item.priceMinor ?? null, input.syncedAt, input.item.xianyuUpdatedAt ?? null, input.item.xianyuListRank ?? null, input.item.sourcePayloadDigest, input.syncedAt]);
-        productId = String(inserted.rows[0]?.id ?? productId);
+        if (!inserted.rowCount) {
+          const conflict = await client.query('select * from products.products where account_id=$1 and external_product_ref=$2', [input.accountId, input.item.externalProductRef]);
+          const product = conflict.rows[0];
+          if (!product) throw new Error('PRODUCT_SYNC_READBACK_FAILED');
+          await client.query('rollback');
+          return { action: product.deleted_at ? 'skipped_deleted' : 'skipped_local_draft', product: this.toProduct({ ...product, sku_count: 0, asset_count: 0 }) };
+        }
+        productId = String(inserted.rows[0].id);
         action = inserted.rows[0]?.inserted ? 'created' : 'updated';
       }
       await client.query('commit');
@@ -1500,24 +1581,31 @@ export class PostgresStore implements Store {
     };
   }
 
+  // listing_drafts.account_id is text in migration 086, scopes use UUID.
+  private readonly activeListingScope = `exists (select 1 from auth.account_scopes scope
+    join accounts.accounts a on a.id=scope.account_id
+    where scope.admin_id=listing_drafts.admin_id and scope.account_id::text=listing_drafts.account_id
+      and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())
+      and a.status<>'disabled' and a.deletion_started_at is null)`;
+
   private async listingDraftScopeCheck(adminId: string, draftId: string): Promise<{ accountId: string } | undefined> {
-    const current = await this.pool.query('select admin_id, account_id from products.listing_drafts where id=$1', [draftId]);
+    const current = await this.pool.query(`select admin_id, account_id from products.listing_drafts where id=$1 and ${this.activeListingScope}`, [draftId]);
     if (!current.rows[0]) return undefined;
     if (String(current.rows[0].admin_id) !== adminId) return undefined;
     return { accountId: String(current.rows[0].account_id) };
   }
 
-  async createListingDraft(input: { adminId: string; accountId: string; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord> {
+  async createListingDraft(input: { adminId: string; accountId: string; holdForUpload?: boolean; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const id = createId();
-    await this.pool.query('insert into products.listing_drafts (id,admin_id,account_id,prompt,reference_summary) values ($1,$2,$3,$4::jsonb,$5::jsonb)', [id, input.adminId, input.accountId, JSON.stringify(input.prompt), input.referenceSummary ? JSON.stringify(input.referenceSummary) : null]);
+    await this.pool.query('insert into products.listing_drafts (id,admin_id,account_id,prompt,reference_summary,claimed_at) values ($1,$2,$3,$4::jsonb,$5::jsonb,case when $6 then now() end)', [id, input.adminId, input.accountId, JSON.stringify(input.prompt), input.referenceSummary ? JSON.stringify(input.referenceSummary) : null, Boolean(input.holdForUpload)]);
     const draft = await this.getListingDraft(input.adminId, id);
     if (!draft) throw new Error('LISTING_DRAFT_CREATE_READBACK_FAILED');
     return draft;
   }
 
   async getListingDraft(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined> {
-    const result = await this.pool.query('select * from products.listing_drafts where id=$1 and admin_id=$2', [draftId, adminId]);
+    const result = await this.pool.query(`select * from products.listing_drafts where id=$1 and admin_id=$2 and ${this.activeListingScope}`, [draftId, adminId]);
     if (!result.rows[0]) return undefined;
     return this.toListingDraft(result.rows[0] as Row);
   }
@@ -1526,7 +1614,7 @@ export class PostgresStore implements Store {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
     const params: unknown[] = [adminId];
-    const conditions = ['admin_id=$1'];
+    const conditions = ['admin_id=$1', this.activeListingScope];
     if (query.accountId) { params.push(query.accountId); conditions.push(`account_id=$${params.length}`); }
     if (query.status) { params.push(query.status); conditions.push(`status=$${params.length}`); }
     const where = conditions.join(' AND ');
@@ -1539,16 +1627,21 @@ export class PostgresStore implements Store {
   }
 
   async listGeneratingListingDrafts(limit: number): Promise<ListingDraftRecord[]> {
-    const rows = await this.pool.query(`select * from products.listing_drafts where status='generating' order by created_at asc, id asc limit $1`, [Math.max(1, limit)]);
+    const rows = await this.pool.query(`select * from products.listing_drafts where status='generating' and ${this.activeListingScope} order by claimed_at nulls first, created_at asc, id asc limit $1`, [Math.max(1, limit)]);
     return rows.rows.map((row) => this.toListingDraft(row as Row));
   }
 
-  async claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<boolean> {
-    const result = await this.pool.query(`update products.listing_drafts set claimed_at=now(), updated_at=now() where id=$1 and status='generating' and (claimed_at is null or claimed_at < now() - ($2 || ' milliseconds')::interval)`, [draftId, String(Math.max(0, leaseMs))]);
-    return (result.rowCount ?? 0) > 0;
+  async getGeneratingListingDraft(draftId: string): Promise<ListingDraftRecord | undefined> {
+    const result = await this.pool.query(`select * from products.listing_drafts where id=$1 and status='generating' and ${this.activeListingScope}`, [draftId]);
+    return result.rows[0] ? this.toListingDraft(result.rows[0] as Row) : undefined;
   }
 
-  async updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null; imageGenerationCount?: number } }): Promise<ListingDraftRecord | undefined> {
+  async claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<number | undefined> {
+    const result = await this.pool.query(`update products.listing_drafts set generation_version=generation_version+case when claimed_at is null then 0 else 1 end, claimed_at=now(), updated_at=now() where id=$1 and status='generating' and ${this.activeListingScope} and (claimed_at is null or claimed_at < now() - ($2 || ' milliseconds')::interval) returning generation_version`, [draftId, String(Math.max(0, leaseMs))]);
+    return result.rows[0] ? Number(result.rows[0].generation_version) : undefined;
+  }
+
+  async updateListingDraft(input: import('./domain.js').ListingDraftUpdate): Promise<ListingDraftRecord | undefined> {
     const scope = await this.listingDraftScopeCheck(input.adminId, input.draftId);
     if (!scope) return undefined;
     const patch = input.patch;
@@ -1576,20 +1669,71 @@ export class PostgresStore implements Store {
     if (patch.claimedAt !== undefined) add('claimed_at', patch.claimedAt);
     if (fields.length === 0) return this.getListingDraft(input.adminId, input.draftId);
     fields.push('updated_at=now()');
-    const versionCondition = input.expectedGenerationVersion !== undefined ? ` and generation_version=$${values.length + 1}` : '';
-    if (input.expectedGenerationVersion !== undefined) values.push(input.expectedGenerationVersion);
-    const result = await this.pool.query(`update products.listing_drafts set ${fields.join(', ')} where id=$1${versionCondition} returning *`, values);
-    if (!result.rows[0]) {
-      if (input.expectedGenerationVersion !== undefined) throw new Error('LISTING_DRAFT_VERSION_CONFLICT');
-      return undefined;
-    }
-    return this.toListingDraft(result.rows[0] as Row);
+    const conditions = ['id=$1', this.activeListingScope];
+    const check = (column: string, value: unknown) => {
+      if (value !== undefined) conditions.push(`${column}=$${values.push(value)}`);
+    };
+    check('admin_id', input.adminId);
+    check('generation_version', input.expectedGenerationVersion);
+    check('status', input.expectedStatus);
+    check('image_generation_count', input.expectedImageGenerationCount);
+    if (input.imageLeaseBefore) conditions.push(`(claimed_at is null or claimed_at < $${values.push(input.imageLeaseBefore)})`);
+    // The version and its image mutations must become visible together.
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const result = await client.query(`update products.listing_drafts set ${fields.join(', ')} where ${conditions.join(' and ')} returning *`, values);
+      if (!result.rows[0]) {
+        if (input.expectedGenerationVersion !== undefined) throw new Error('LISTING_DRAFT_VERSION_CONFLICT');
+        await client.query('rollback');
+        return undefined;
+      }
+      const image = input.imagePatch;
+      if (image) {
+        const changed = await client.query(`update products.listing_draft_images set
+          is_cover=coalesce($3,is_cover), sort_order=coalesce($4,sort_order), storage_key=coalesce($5,storage_key),
+          generation_prompt=coalesce($6,generation_prompt), checksum=coalesce($7,checksum), mime_type=coalesce($8,mime_type)
+          where id=$1 and draft_id=$2`, [image.imageId, input.draftId, image.isCover, image.sortOrder, image.storageKey, image.generationPrompt, image.checksum, image.mimeType]);
+        if (!changed.rowCount) throw new Error('LISTING_DRAFT_IMAGE_NOT_FOUND');
+        if (image.isCover) await client.query('update products.listing_draft_images set is_cover=false where draft_id=$1 and id<>$2 and is_cover', [input.draftId, image.imageId]);
+      }
+      const added = input.appendImage;
+      if (added) await client.query(`insert into products.listing_draft_images
+        (draft_id,storage_key,source,is_cover,generation_prompt,checksum,mime_type,sort_order) values ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [input.draftId, added.storageKey, added.source, added.isCover, added.generationPrompt, added.checksum, added.mimeType, added.sortOrder]);
+      await client.query('commit');
+      return this.toListingDraft(result.rows[0] as Row);
+    } catch (error) {
+      await client.query('rollback');
+      throw error;
+    } finally { client.release(); }
   }
 
-  async claimListingDraftForPublish(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined> {
-    const result = await this.pool.query(`update products.listing_drafts set status='publishing', updated_at=now() where id=$1 and admin_id=$2 and status in ('draft','ready') returning *`, [draftId, adminId]);
-    if (!result.rows[0]) return undefined;
-    return this.toListingDraft(result.rows[0] as Row);
+  async claimListingDraftForPublish(adminId: string, draftId: string, expectedVersion: number): Promise<ListingDraftRecord | undefined> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      // Serialize just the reservation, never an MTOP call. The committed
+      // publishing row excludes another draft until the outcome is recorded.
+      const account = await client.query(`select a.id from accounts.accounts a join products.listing_drafts d on d.account_id=a.id::text
+        where d.id=$1 and d.admin_id=$2 and a.deletion_started_at is null and a.status<>'disabled' for update of a`, [draftId, adminId]);
+      if (!account.rows[0]) { await client.query('rollback'); return undefined; }
+      const accountId = String(account.rows[0].id);
+      // A crashed process must not stall this account indefinitely. Retain
+      // the reservation for quota accounting and never resend that draft.
+      await client.query(`update products.listing_drafts set status='publish_unknown', error_code='PUBLISH_OUTCOME_UNKNOWN',
+        error_message='发布中断，请先在闲鱼核对商品' where account_id=$1 and status='publishing' and updated_at<now()-interval '15 minutes'`, [accountId]);
+      const result = await client.query(`update products.listing_drafts set status='publishing', updated_at=now()
+        where id=$1 and admin_id=$2 and generation_version=$3 and status in ('draft','ready') and ${this.activeListingScope}
+        and (claimed_at is null or claimed_at < now()-interval '5 minutes')
+        and not exists(select 1 from products.listing_drafts busy where busy.account_id=$4 and busy.status='publishing') returning *`,
+        [draftId, adminId, expectedVersion, accountId]);
+      await client.query('commit');
+      return result.rows[0] ? this.toListingDraft(result.rows[0] as Row) : undefined;
+    } catch (error) {
+      await client.query('rollback');
+      throw error;
+    } finally { client.release(); }
   }
 
   async addListingDraftImage(input: { adminId: string; draftId: string; storageKey?: string; source: ListingDraftImageRecord['source']; isCover?: boolean; sourceUrl?: string; sourceSeller?: string; generationPrompt?: string; checksum?: string; mimeType?: string; sortOrder?: number }): Promise<ListingDraftImageRecord> {
@@ -1629,12 +1773,12 @@ export class PostgresStore implements Store {
   }
 
   async countListingDraftsPublishedSince(adminId: string, accountId: string, dayStart: string): Promise<number> {
-    const result = await this.pool.query(`select count(*)::int as count from products.listing_drafts where admin_id=$1 and account_id=$2 and status='published' and published_at >= $3`, [adminId, accountId, dayStart]);
+    const result = await this.pool.query(`select count(*)::int as count from products.listing_drafts where account_id=$2 and status in ('published','publish_unknown') and coalesce(published_at,updated_at) >= $3 and exists(select 1 from auth.account_scopes s where s.admin_id=$1 and s.account_id::text=$2 and s.status='active')`, [adminId, accountId, dayStart]);
     return Number(result.rows[0]?.count ?? 0);
   }
 
   async getLastListingPublishAt(adminId: string, accountId: string): Promise<string | undefined> {
-    const result = await this.pool.query(`select max(published_at) as last_at from products.listing_drafts where admin_id=$1 and account_id=$2 and status='published'`, [adminId, accountId]);
+    const result = await this.pool.query(`select max(coalesce(published_at,updated_at)) as last_at from products.listing_drafts where account_id=$2 and status in ('published','publish_unknown') and exists(select 1 from auth.account_scopes s where s.admin_id=$1 and s.account_id::text=$2 and s.status='active')`, [adminId, accountId]);
     const value = result.rows[0]?.last_at;
     return value ? new Date(String(value)).toISOString() : undefined;
   }
@@ -1753,36 +1897,75 @@ export class PostgresStore implements Store {
     };
   }
 
-  async softDeleteMessagesNotInSince(adminId: string, conversationId: string, externalRefsKept: string[], since: string, reason: ConversationDeletedReason): Promise<number> {
-    const conversation = await this.getConversation(adminId, conversationId);
-    if (!conversation) return 0;
-    const result = await this.pool.query("update messages.messages set deleted_at=now(),deleted_reason=$4 where conversation_id=$1 and deleted_at is null and external_message_ref is not null and created_at >= $3::timestamptz and not (external_message_ref = any($2::text[]))", [conversationId, externalRefsKept, since, reason]);
+  async softDeleteMessagesNotInSince(adminId: string, conversationId: string, externalRefsKept: string[], since: string, reason: ConversationDeletedReason, window: { before: string; expectedVersion: number }): Promise<number> {
+    if (!externalRefsKept.length || !(Date.parse(since) < Date.parse(window.before))) return 0;
+    const result = await this.pool.query(`with current_conversation as (
+      select c.id from messages.conversations c
+      where c.id=$1 and c.deleted_at is null and c.version=$6 and c.missing_count=0
+        and exists (select 1 from auth.account_scopes s where s.account_id=c.account_id and s.admin_id=$7
+                    and s.status='active' and (s.expires_at is null or s.expires_at>now())) for update
+    ) update messages.messages m set deleted_at=now(),deleted_reason=$4
+      from current_conversation c where m.conversation_id=c.id and m.deleted_at is null
+        and m.external_message_ref is not null and not (m.risk_flags ? 'source_timestamp_invalid')
+        and m.created_at > $3::timestamptz and m.created_at < $5::timestamptz
+        and not (m.external_message_ref = any($2::text[]))
+        and not exists (select 1 from messages.message_external_ref_aliases a
+                         where a.message_id=m.id and a.external_message_ref=any($2::text[]))`,
+      [conversationId, externalRefsKept, since, reason, window.before, window.expectedVersion, adminId]);
     return result.rowCount ?? 0;
   }
 
-  async listExpiredMessages(input: { createdBefore: string; limit?: number }): Promise<MessageRecord[]> {
-    const limit = Math.max(1, Math.min(1000, Math.trunc(input.limit ?? 100)));
-    const result = await this.pool.query('select * from messages.messages where created_at < $1::timestamptz order by created_at asc, id asc limit $2', [input.createdBefore, limit]);
-    return result.rows.map((row) => this.toMessage(row as Row));
+  private archivePayload(row: Row): MessageArchiveRecord['payload'] {
+    return { ...this.toMessage(row), externalMessageRefAliases: row.aliases as string[] };
   }
 
-  async recordMessageArchives(rows: MessageArchiveRecord[]): Promise<number> {
-    let inserted = 0;
-    for (const row of rows) {
-      const result = await this.pool.query(`insert into messages.message_archives
+  async listExpiredMessages(input: { createdBefore: string; limit?: number; excludeIds?: string[] }): Promise<MessageArchiveRecord['payload'][]> {
+    const limit = Math.max(1, Math.min(1000, Math.trunc(input.limit ?? 100)));
+    const result = await this.pool.query(`select m.*,
+        array(select a.external_message_ref from messages.message_external_ref_aliases a where a.message_id=m.id order by a.external_message_ref) aliases
+      from messages.messages m where m.created_at < $1::timestamptz and not (m.id=any($3::uuid[]))
+        and not exists (select 1 from messages.message_archives a where a.message_id=m.id and a.restored_at >= $1::timestamptz)
+        and not exists (select 1 from messages.auto_reply_runs r where r.inbound_message_id=m.id or r.outbound_message_id=m.id)
+        and not exists (select 1 from messages.auto_reply_inbound_inbox i where i.inbound_message_id=m.id)
+      order by m.created_at, m.id limit $2`, [input.createdBefore, limit, input.excludeIds ?? []]);
+    return result.rows.map((row) => this.archivePayload(row as Row));
+  }
+
+  async archiveMessageIfUnchanged(row: MessageArchiveRecord, createdBefore: string): Promise<boolean> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      // Serialise with late alias enrichment before taking a fresh snapshot.
+      await client.query('select id from messages.conversations where id=$1 and account_id=$2 for update', [row.conversationId, row.accountId]);
+      const source = await client.query(`select m.*,
+          array(select a.external_message_ref from messages.message_external_ref_aliases a where a.message_id=m.id order by a.external_message_ref) aliases
+        from messages.messages m where m.id=$1 and m.account_id=$2 and m.conversation_id=$3 and m.created_at < $4 for update`,
+        [row.messageId, row.accountId, row.conversationId, createdBefore]);
+      if (!source.rows[0] || !isDeepStrictEqual(this.archivePayload(source.rows[0]), row.payload)) {
+        await client.query('rollback');
+        return false;
+      }
+      const index = await client.query(`insert into messages.message_archives
         (id,message_id,account_id,conversation_id,external_message_ref,storage_key,payload,deleted_at,deleted_reason,archived_at,created_at)
         values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::timestamptz,$9,$10::timestamptz,$11::timestamptz)
-        on conflict (message_id) do nothing`,
-      [row.id, row.messageId, row.accountId, row.conversationId, row.externalMessageRef ?? null, row.storageKey, JSON.stringify(row.payload), row.deletedAt ?? null, row.deletedReason ?? null, row.archivedAt, row.createdAt]);
-      inserted += result.rowCount ?? 0;
-    }
-    return inserted;
-  }
-
-  async deleteMessagesByIds(ids: string[]): Promise<number> {
-    if (ids.length === 0) return 0;
-    const result = await this.pool.query('delete from messages.messages where id = any($1::uuid[])', [ids]);
-    return result.rowCount ?? 0;
+        on conflict (message_id) do update set storage_key=excluded.storage_key,payload=excluded.payload,
+          external_message_ref=excluded.external_message_ref,deleted_at=excluded.deleted_at,deleted_reason=excluded.deleted_reason,
+          archived_at=excluded.archived_at,restored_at=null
+        where message_archives.account_id=excluded.account_id and message_archives.conversation_id=excluded.conversation_id
+          and (message_archives.restored_at is null or message_archives.restored_at < $12::timestamptz)`,
+        [row.id, row.messageId, row.accountId, row.conversationId, row.externalMessageRef ?? null, row.storageKey,
+          JSON.stringify(row.payload), row.deletedAt ?? null, row.deletedReason ?? null, row.archivedAt, row.createdAt, createdBefore]);
+      if (!index.rowCount) { await client.query('rollback'); return false; }
+      const deleted = await client.query('delete from messages.messages where id=$1', [row.messageId]);
+      if (deleted.rowCount !== 1) throw new Error('ARCHIVE_SOURCE_CHANGED');
+      await client.query('commit');
+      return true;
+    } catch (error) {
+      await client.query('rollback');
+      // An inbox or reply reference may have arrived during the upload.
+      if ((error as { code?: string }).code === '23503') return false;
+      throw error;
+    } finally { client.release(); }
   }
 
   async listMessageArchives(adminId: string, input: { accountId?: string; limit?: number }): Promise<MessageArchiveRecord[]> {
@@ -1800,25 +1983,43 @@ export class PostgresStore implements Store {
   }
 
   async restoreMessageArchive(adminId: string, archiveId: string): Promise<MessageRecord | undefined> {
-    const archive = await this.getMessageArchive(adminId, archiveId);
-    if (!archive) return undefined;
-    const existing = await this.pool.query('select id from messages.messages where id=$1', [archive.messageId]);
-    if (existing.rows[0]) return undefined;
-    const message = archive.payload;
+    const client = await this.pool.connect();
     try {
-      await this.pool.query(`insert into messages.messages
+      await client.query('begin');
+      const locked = await client.query(`select a.* from messages.message_archives a
+        join messages.conversations c on c.id=a.conversation_id and c.account_id=a.account_id
+        where a.id=$1 and a.restored_at is null and exists (select 1 from auth.account_scopes s
+          where s.account_id=a.account_id and s.admin_id=$2 and s.status='active'
+            and (s.expires_at is null or s.expires_at>now())) for update of c,a`, [archiveId, adminId]);
+      if (!locked.rows[0]) { await client.query('rollback'); return undefined; }
+      const archive = this.toMessageArchive(locked.rows[0]);
+      const message = archive.payload;
+      const aliases = [...new Set(message.externalMessageRefAliases ?? [])].filter((ref) => ref && ref !== message.externalMessageRef);
+      if (archive.messageId !== message.id || archive.accountId !== message.accountId || archive.conversationId !== message.conversationId
+        || archive.externalMessageRef !== message.externalMessageRef) { await client.query('rollback'); return undefined; }
+      const refs = [message.externalMessageRef, ...aliases].filter(Boolean);
+      const existing = await client.query(`select 1 from messages.messages where id=$1 or (account_id=$2 and external_message_ref=any($3::text[]))
+        union all select 1 from messages.message_external_ref_aliases where account_id=$2 and external_message_ref=any($3::text[]) limit 1`,
+        [message.id, message.accountId, refs]);
+      if (existing.rows[0]) { await client.query('rollback'); return undefined; }
+      const restored = await client.query(`insert into messages.messages
         (id,conversation_id,account_id,direction,sender_role,body_type,body_text,body_ref,redaction_state,status,read_status,read_at,deleted_at,deleted_reason,external_message_ref,source,order_ref,product_ref,risk_flags,handling_mode,created_at)
-        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
-      [message.id, message.conversationId, message.accountId, message.direction, message.senderRole, message.bodyType, message.bodyText ?? null, message.bodyRef ?? null, message.redactionState, message.status, message.readStatus, message.readAt ?? null, message.deletedAt ?? null, message.deletedReason ?? null, message.externalMessageRef ?? null, message.source ?? null, message.orderRef ?? null, message.productRef ?? null, message.riskFlags ?? [], message.handlingMode, message.createdAt]);
+        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20,$21) returning *`,
+        [message.id, message.conversationId, message.accountId, message.direction, message.senderRole, message.bodyType,
+          message.bodyText ?? null, message.bodyRef ?? null, message.redactionState, message.status, message.readStatus,
+          message.readAt ?? null, message.deletedAt ?? null, message.deletedReason ?? null, message.externalMessageRef ?? null,
+          message.source ?? null, message.orderRef ?? null, message.productRef ?? null, JSON.stringify(message.riskFlags ?? []), message.handlingMode, message.createdAt]);
+      if (aliases.length) await client.query(`insert into messages.message_external_ref_aliases (account_id,conversation_id,message_id,external_message_ref)
+        select $1,$2,$3,ref from unnest($4::text[]) ref`, [message.accountId, message.conversationId, message.id, aliases]);
+      await client.query('update messages.message_archives set restored_at=now() where id=$1', [archive.id]);
+      await client.query('update messages.conversations set version=version+1 where id=$1', [message.conversationId]);
+      await client.query('commit');
+      return this.toMessage(restored.rows[0]);
     } catch (error) {
-      // A live message already holds this (conversation_id, external_message_ref)
-      // — e.g. the message was re-imported after archival. Never duplicate it.
+      await client.query('rollback');
       if ((error as { code?: string }).code === '23505') return undefined;
       throw error;
-    }
-    await this.pool.query('update messages.message_archives set restored_at=now() where id=$1', [archive.id]);
-    const restored = await this.pool.query('select * from messages.messages where id=$1', [archive.messageId]);
-    return restored.rows[0] ? this.toMessage(restored.rows[0] as Row) : undefined;
+    } finally { client.release(); }
   }
 
   async listCouponBatches(adminId: string, query: CouponBatchListQuery): Promise<CouponBatchListResult> {
@@ -2129,8 +2330,9 @@ export class PostgresStore implements Store {
       let consumedOrderNo: string | undefined;
       if (row.purpose === 'delivery') {
         const proof = await client.query(`select g.order_no from orders.delivery_send_guards g
-          where g.execution_key=$1 and g.status='active'
-            and exists (select 1 from orders.delivery_send_steps s where s.execution_key=$1 and s.status='succeeded') limit 1`, [input.executionKey]);
+          where g.execution_key=$1 and g.status='active' and g.account_id=$2
+            and exists (select 1 from orders.delivery_send_steps s where s.execution_key=g.execution_key
+              and s.account_id=g.account_id and s.order_no=g.order_no and s.status='succeeded') limit 1`, [input.executionKey, row.account_id]);
         if (!proof.rows[0]) throw new Error('COUPON_COMMIT_WITHOUT_SEND_PROOF');
         consumedOrderNo = String(proof.rows[0].order_no);
       }
@@ -2142,7 +2344,7 @@ export class PostgresStore implements Store {
       // explicitly marked reusable return to `available`; every other item
       // becomes `consumed` with its ledger fields stamped, so it can never
       // be reserved again.
-      const settled = await client.query(`update coupons.coupon_items i
+      const settled = await client.query(`with settled as (update coupons.coupon_items i
         set status=case when b.reusable then 'available' else 'consumed' end,
           reserved_until=null,
           consumed_at=case when b.reusable then null else now() end,
@@ -2150,7 +2352,9 @@ export class PostgresStore implements Store {
           consumed_by_order_no=case when b.reusable then null else $3 end
         from coupons.coupon_batches b
         where b.id=i.batch_id and i.status='reserved'
-          and i.id in (select ri.item_id from coupons.coupon_reservation_items ri where ri.reservation_id=$1) returning i.id`, [input.reservationId, input.reservationId, consumedOrderNo ?? null]);
+          and i.id in (select ri.item_id from coupons.coupon_reservation_items ri where ri.reservation_id=$1) returning i.id,b.reusable)
+        update coupons.coupon_reservation_items ri set reusable_at_commit=settled.reusable from settled
+        where ri.reservation_id=$1 and ri.item_id=settled.id returning ri.item_id`, [input.reservationId, input.reservationId, consumedOrderNo ?? null]);
       if (expectedItemCount <= 0 || (settled.rowCount ?? 0) !== expectedItemCount) throw new Error('COUPON_RESERVATION_INCONSISTENT');
       await client.query("update coupons.coupon_reservations set status='committed',reason=null,finalized_at=now(),updated_at=now() where id=$1", [input.reservationId]);
       const committed = await client.query('select * from coupons.coupon_reservations where id=$1', [input.reservationId]);
@@ -2197,6 +2401,7 @@ export class PostgresStore implements Store {
     const params: unknown[] = [adminId];
     const conditions = ["c.deleted_at is null", "exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))"];
     if (query.accountId) { params.push(query.accountId); conditions.push(`c.account_id=$${params.length}`); }
+    if (query.unreadOnly) conditions.push('c.unread_count>0');
     const cursor = query.cursor ? decodeConversationCursor(query.cursor) : undefined;
     if (cursor) {
       const updatedAtIndex = params.length + 1;
@@ -2229,18 +2434,6 @@ export class PostgresStore implements Store {
     return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
   }
 
-  /** Same scope check as getConversation, but also returns soft-deleted rows: message import/restore needs to see them. Never used for API reads. */
-  private async getConversationIncludingDeleted(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
-    const result = await this.pool.query("select c.* from messages.conversations c where c.id=$1 and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))", [conversationId, adminId]);
-    return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
-  }
-
-  /** Clear the soft-delete markers of a conversation (a new message arrived). Returns false when the row was not soft-deleted. */
-  private async restoreConversation(adminId: string, conversationId: string): Promise<boolean> {
-    const result = await this.pool.query("update messages.conversations c set deleted_at=null,deleted_reason=null,missing_since=null,missing_count=0,version=c.version+1,updated_at=now() where c.id=$1 and c.deleted_at is not null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))", [conversationId, adminId]);
-    return (result.rowCount ?? 0) > 0;
-  }
-
   async markConversationRead(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
     const result = await this.pool.query("update messages.conversations c set unread_count=0, version=c.version+1 where c.id=$1 and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning c.*", [conversationId, adminId]);
     return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
@@ -2255,15 +2448,19 @@ export class PostgresStore implements Store {
     return this.toConversationEvent(eventResult.rows[0]);
   }
 
-  async softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined> {
+  async softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason, expectedVersion?: number): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined> {
     const client = await this.pool.connect();
     try {
       await client.query('begin');
       const found = await client.query("select c.* from messages.conversations c where c.id=$1 and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) for update", [conversationId, adminId]);
       if (!found.rows[0]) { await client.query('rollback'); return undefined; }
+      if (reason === 'remote_missing' && (Number(found.rows[0].version) !== expectedVersion || !Number(found.rows[0].manual_missing_count))) {
+        await client.query('rollback');
+        return undefined;
+      }
       // Only the conversation row is soft-deleted. Its messages stay intact so
       // a later inbound message restores the full history with it.
-      const updated = await client.query("update messages.conversations set deleted_at=now(),deleted_reason=$2,missing_since=null,missing_count=0,version=version+1,updated_at=now() where id=$1 returning *", [conversationId, reason]);
+      const updated = await client.query("update messages.conversations set deleted_at=now(),deleted_reason=$2,missing_since=null,missing_count=0,manual_missing_since=null,manual_missing_count=0,version=version+1,updated_at=now() where id=$1 returning *", [conversationId, reason]);
       const conversation = this.toConversation(updated.rows[0]);
       const event = await this.appendConversationEvent(client, conversation, 'chat.conversation.deleted', `soft-delete:${conversation.id}`);
       await client.query('commit');
@@ -2298,7 +2495,7 @@ export class PostgresStore implements Store {
       await client.query('begin');
       const found = await client.query("select c.* from messages.conversations c where c.id=$1 and c.deleted_at is not null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) for update", [conversationId, adminId]);
       if (!found.rows[0]) { await client.query('rollback'); return undefined; }
-      const updated = await client.query("update messages.conversations set deleted_at=null,deleted_reason=null,missing_since=null,missing_count=0,version=version+1,updated_at=now() where id=$1 returning *", [conversationId]);
+      const updated = await client.query("update messages.conversations set deleted_at=null,deleted_reason=null,missing_since=null,missing_count=0,manual_missing_since=null,manual_missing_count=0,version=version+1,updated_at=now() where id=$1 returning *", [conversationId]);
       const conversation = this.toConversation(updated.rows[0]);
       const event = await this.appendConversationEvent(client, conversation, 'chat.conversation.restored', `manual-restore:${conversation.id}`);
       await client.query('commit');
@@ -2306,19 +2503,26 @@ export class PostgresStore implements Store {
     } catch (error) { await client.query('rollback'); throw error; } finally { client.release(); }
   }
 
-  async markConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
-    const result = await this.pool.query("update messages.conversations c set missing_count=c.missing_count+1,missing_since=coalesce(c.missing_since,now()),updated_at=now() where c.id=$1 and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning c.*", [conversationId, adminId]);
+  async markConversationMissing(adminId: string, conversationId: string, expectedVersion: number, manual: boolean): Promise<ConversationRecord | undefined> {
+    const result = await this.pool.query(`update messages.conversations c
+      set missing_count=c.missing_count+1,missing_since=coalesce(c.missing_since,now()),
+        manual_missing_count=c.manual_missing_count + case when $4::boolean then 1 else 0 end,
+        manual_missing_since=case when $4 then coalesce(c.manual_missing_since,now()) else c.manual_missing_since end,
+        version=c.version+1,updated_at=now()
+      where c.id=$1 and c.version=$3 and c.deleted_at is null and exists (select 1 from auth.account_scopes scope
+        where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active'
+        and (scope.expires_at is null or scope.expires_at>now())) returning c.*`, [conversationId, adminId, expectedVersion, manual]);
     return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
   }
 
-  async clearConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
-    const result = await this.pool.query("update messages.conversations c set missing_since=null,missing_count=0 where c.id=$1 and c.deleted_at is null and (c.missing_since is not null or c.missing_count<>0) and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning c.*", [conversationId, adminId]);
+  async clearConversationMissing(adminId: string, conversationId: string, expectedVersion: number): Promise<ConversationRecord | undefined> {
+    const result = await this.pool.query("update messages.conversations c set missing_since=null,missing_count=0,manual_missing_since=null,manual_missing_count=0,version=c.version+1 where c.id=$1 and c.version=$3 and c.deleted_at is null and (c.missing_since is not null or c.missing_count<>0) and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning c.*", [conversationId, adminId, expectedVersion]);
     return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
   }
 
-  async listConversationExternalRefs(adminId: string, accountId: string): Promise<Array<{ conversationId: string; externalConversationRef: string; missingSince?: string; missingCount: number }>> {
-    const result = await this.pool.query("select c.id,c.external_conversation_ref,c.missing_since,c.missing_count from messages.conversations c where c.account_id=$2 and c.external_conversation_ref is not null and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) order by c.updated_at desc", [adminId, accountId]);
-    return result.rows.map((row) => ({ conversationId: String(row.id), externalConversationRef: String(row.external_conversation_ref), missingSince: iso(row.missing_since), missingCount: Number(row.missing_count ?? 0) }));
+  async listConversationExternalRefs(adminId: string, accountId: string): Promise<Array<{ conversationId: string; externalConversationRef: string; version: number; missingSince?: string; missingCount: number }>> {
+    const result = await this.pool.query("select c.id,c.external_conversation_ref,c.version,c.missing_since,c.missing_count from messages.conversations c where c.account_id=$2 and c.external_conversation_ref is not null and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) order by c.updated_at desc", [adminId, accountId]);
+    return result.rows.map((row) => ({ conversationId: String(row.id), externalConversationRef: String(row.external_conversation_ref), version: Number(row.version), missingSince: iso(row.missing_since), missingCount: Number(row.missing_count ?? 0) }));
   }
 
   async softDeleteMessagesNotIn(adminId: string, conversationId: string, externalRefsKept: string[], reason: ConversationDeletedReason): Promise<number> {
@@ -2378,7 +2582,7 @@ export class PostgresStore implements Store {
         unread_count=coalesce(excluded.unread_count,messages.conversations.unread_count),
         last_message_preview=case when excluded.last_message_at is not null and (messages.conversations.last_message_at is null or excluded.last_message_at>=messages.conversations.last_message_at) then coalesce(excluded.last_message_preview,messages.conversations.last_message_preview) else messages.conversations.last_message_preview end,
         last_message_at=case when excluded.last_message_at is not null and (messages.conversations.last_message_at is null or excluded.last_message_at>=messages.conversations.last_message_at) then excluded.last_message_at else messages.conversations.last_message_at end,
-        missing_since=null,missing_count=0,
+        missing_since=null,missing_count=0,manual_missing_since=null,manual_missing_count=0,
         deleted_at=case when messages.conversations.deleted_reason='remote_missing' then null else messages.conversations.deleted_at end,
         deleted_reason=case when messages.conversations.deleted_reason='remote_missing' then null else messages.conversations.deleted_reason end,
         version=messages.conversations.version+1,
@@ -2495,18 +2699,44 @@ export class PostgresStore implements Store {
     return result.rows[0] ? this.toMessage(result.rows[0]) : undefined;
   }
 
-  async reconcileExternalMessage(input: { adminId: string; conversationId: string; externalMessageRef: string; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; source?: MessageRecord['source']; riskFlags?: string[]; traceId?: string }): Promise<{ message: MessageRecord; event?: ConversationEventRecord } | undefined> {
-    const conversation = await this.getConversation(input.adminId, input.conversationId);
-    if (!conversation) return undefined;
+  private async lockMessageConversation(client: PoolClient, adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
+    const locked = await client.query(`select c.* from messages.conversations c where c.id=$1 and exists
+      (select 1 from auth.account_scopes s where s.account_id=c.account_id and s.admin_id=$2 and s.status='active'
+       and (s.expires_at is null or s.expires_at>now())) for update`, [conversationId, adminId]);
+    return locked.rows[0] ? this.toConversation(locked.rows[0]) : undefined;
+  }
+
+  private async resolveMessageRefs(client: PoolClient, conversation: ConversationRecord, refs: string[]): Promise<MessageRecord | undefined> {
+    const found = await client.query(`select m.* from messages.messages m where m.conversation_id=$1
+      and (m.external_message_ref=any($2::text[]) or exists (select 1 from messages.message_external_ref_aliases a
+        where a.message_id=m.id and a.external_message_ref=any($2::text[]))) limit 2 for update`, [conversation.id, refs]);
+    if (found.rows.length > 1) throw new Error('MESSAGE_IDENTITY_CONFLICT');
+    if (!found.rows[0]) return undefined;
+    const existing = this.toMessage(found.rows[0]);
+    const aliases = [...new Set(refs.filter(ref => ref !== existing.externalMessageRef))];
+    if (aliases.length) {
+      const inserted = await client.query(`insert into messages.message_external_ref_aliases (account_id,conversation_id,message_id,external_message_ref)
+        select $1,$2,$3,ref from unnest($4::text[]) ref order by ref on conflict (account_id,external_message_ref) do nothing`,
+        [conversation.accountId, conversation.id, existing.id, aliases]);
+      if (inserted.rowCount !== aliases.length) {
+        const other = await client.query(`select 1 from messages.message_external_ref_aliases
+          where account_id=$1 and external_message_ref=any($2::text[]) and message_id<>$3 limit 1`, [conversation.accountId, aliases, existing.id]);
+        if (other.rows[0]) throw new Error('MESSAGE_IDENTITY_CONFLICT');
+      }
+      if (inserted.rowCount) await client.query('update messages.conversations set version=version+1 where id=$1', [conversation.id]);
+    }
+    return existing;
+  }
+
+  async reconcileExternalMessage(input: { adminId: string; conversationId: string; externalMessageRef: string; externalMessageRefAliases?: string[]; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; source?: MessageRecord['source']; riskFlags?: string[]; traceId?: string }): Promise<{ message: MessageRecord; event?: ConversationEventRecord } | undefined> {
     const client = await this.pool.connect();
     try {
       await client.query('begin');
-      const result = await client.query('select m.* from messages.messages m where m.conversation_id=$1 and (m.external_message_ref=$2 or exists (select 1 from messages.message_external_ref_aliases a where a.message_id=m.id and a.external_message_ref=$2)) limit 1 for update', [input.conversationId, input.externalMessageRef]);
-      if (!result.rows[0]) {
-        await client.query('commit');
-        return undefined;
-      }
-      const current = this.toMessage(result.rows[0]);
+      const conversation = await this.lockMessageConversation(client, input.adminId, input.conversationId);
+      if (!conversation) { await client.query('rollback'); return undefined; }
+      const refs = [input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter(Boolean);
+      const current = await this.resolveMessageRefs(client, conversation, refs);
+      if (!current) { await client.query('commit'); return undefined; }
       const systemUpgrade = current.direction === 'inbound' && input.senderRole === 'system' && input.bodyType === 'system';
       const mergedRiskFlags = [...new Set([...current.riskFlags, ...(input.riskFlags ?? [])])];
       const changed = (systemUpgrade && (current.senderRole !== 'system' || current.bodyType !== 'system' || (input.source && current.source !== input.source)))
@@ -2545,32 +2775,32 @@ export class PostgresStore implements Store {
     return this.toConversation(result.rows[0]);
   }
 
-  async createMessage(input: { adminId: string; conversationId: string; direction: MessageRecord['direction']; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; bodyText?: string; bodyRef?: string; externalMessageRef?: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; orderRef?: string; productRef?: string; riskFlags?: string[]; createdAt?: string; traceId?: string }): Promise<{ message: MessageRecord; event: ConversationEventRecord }> {
-    const conversation = await this.getConversationIncludingDeleted(input.adminId, input.conversationId);
-    if (!conversation) throw new Error('CONVERSATION_NOT_FOUND');
-    // A new message for a soft-deleted conversation restores it (with its
-    // history, which soft-delete deliberately leaves intact).
-    if (conversation.deletedAt) await this.restoreConversation(input.adminId, input.conversationId);
-    if (input.externalMessageRef || (input.externalMessageRefAliases?.length ?? 0) > 0) {
-      const refs = [input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter((value): value is string => Boolean(value));
-      const existing = await this.pool.query('select m.* from messages.messages m left join messages.message_external_ref_aliases a on a.message_id=m.id where m.conversation_id=$1 and (m.external_message_ref = any($2::text[]) or a.external_message_ref = any($2::text[])) limit 1', [input.conversationId, refs]);
-      if (existing.rows[0]) {
-        const message = this.toMessage(existing.rows[0]);
-        const eventResult = await this.pool.query("select * from messages.events where conversation_id=$1 and payload_json->'message'->>'id'=$2 order by cursor desc limit 1", [input.conversationId, message.id]);
-        if (eventResult.rows[0]) return { message, event: this.toConversationEvent(eventResult.rows[0]) };
-      }
-    }
+  async createMessage(input: { adminId: string; conversationId: string; direction: MessageRecord['direction']; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; bodyText?: string; bodyRef?: string; externalMessageRef?: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; orderRef?: string; productRef?: string; riskFlags?: string[]; createdAt?: string; traceId?: string }): Promise<{ message: MessageRecord; event: ConversationEventRecord; created?: boolean }> {
     const client = await this.pool.connect();
     try {
       await client.query('begin');
+      const conversation = await this.lockMessageConversation(client, input.adminId, input.conversationId);
+      if (!conversation) throw new Error('CONVERSATION_NOT_FOUND');
+      if (input.externalMessageRef || (input.externalMessageRefAliases?.length ?? 0) > 0) {
+        const refs = [input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter((value): value is string => Boolean(value));
+        const message = await this.resolveMessageRefs(client, conversation, refs);
+        if (message) {
+          const eventResult = await client.query("select * from messages.events where conversation_id=$1 and payload_json->'message'->>'id'=$2 order by cursor desc limit 1", [input.conversationId, message.id]);
+          if (eventResult.rows[0]) {
+            await client.query('commit');
+            return { created: false, message, event: this.toConversationEvent(eventResult.rows[0]) };
+          }
+          throw new Error('MESSAGE_EVENT_MISSING');
+        }
+      }
       const id = createId();
       const createdAt = input.createdAt ?? new Date().toISOString();
       const messageResult = await client.query('insert into messages.messages (id,conversation_id,account_id,direction,sender_role,body_type,body_text,body_ref,external_message_ref,source,order_ref,product_ref,risk_flags,handling_mode,created_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15) returning *', [id, conversation.id, conversation.accountId, input.direction, input.senderRole, input.bodyType, input.bodyText ?? null, input.bodyRef ?? null, input.externalMessageRef ?? null, input.source ?? null, input.orderRef ?? null, input.productRef ?? null, JSON.stringify(input.riskFlags ?? []), conversation.handlingMode, createdAt]);
-      for (const alias of input.externalMessageRefAliases ?? []) {
+      for (const alias of new Set(input.externalMessageRefAliases ?? [])) {
         if (!alias || alias === input.externalMessageRef) continue;
-        await client.query('insert into messages.message_external_ref_aliases (account_id,conversation_id,message_id,external_message_ref) values ($1,$2,$3,$4) on conflict (account_id,external_message_ref) do nothing', [conversation.accountId, conversation.id, id, alias]);
+        await client.query('insert into messages.message_external_ref_aliases (account_id,conversation_id,message_id,external_message_ref) values ($1,$2,$3,$4)', [conversation.accountId, conversation.id, id, alias]);
       }
-      const updated = await client.query("update messages.conversations set unread_count=unread_count + case when $2='inbound' then 1 else 0 end, last_message_preview=case when last_message_at is null or $4::timestamptz>=last_message_at then $3 else last_message_preview end, last_message_at=greatest(coalesce(last_message_at,$4::timestamptz),$4::timestamptz), version=version+1, updated_at=greatest(updated_at, $4::timestamptz) where id=$1 returning *", [conversation.id, input.direction, input.bodyText?.slice(0, 180) ?? null, createdAt]);
+      const updated = await client.query("update messages.conversations set deleted_at=null,deleted_reason=null,missing_since=null,missing_count=0,manual_missing_since=null,manual_missing_count=0,unread_count=unread_count + case when $2='inbound' then 1 else 0 end, last_message_preview=case when last_message_at is null or $4::timestamptz>=last_message_at then $3 else last_message_preview end, last_message_at=greatest(coalesce(last_message_at,$4::timestamptz),$4::timestamptz), version=version+1, updated_at=greatest(updated_at, $4::timestamptz) where id=$1 returning *", [conversation.id, input.direction, input.bodyText?.slice(0, 180) ?? null, createdAt]);
       // Serialize cursor allocation per conversation. PostgreSQL does not allow
       // FOR UPDATE on an aggregate result, so use a transaction-scoped advisory
       // lock before reading max(cursor) and inserting the next event.
@@ -2585,15 +2815,7 @@ export class PostgresStore implements Store {
       return { message, event: this.toConversationEvent(eventResult.rows[0]) };
     } catch (error) {
       await client.query('rollback');
-      if ((error as { code?: string }).code === '23505' && (input.externalMessageRef || (input.externalMessageRefAliases?.length ?? 0) > 0)) {
-        const refs = [input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter((value): value is string => Boolean(value));
-        const existing = await this.pool.query('select m.* from messages.messages m left join messages.message_external_ref_aliases a on a.message_id=m.id where m.conversation_id=$1 and (m.external_message_ref = any($2::text[]) or a.external_message_ref = any($2::text[])) limit 1', [input.conversationId, refs]);
-        if (existing.rows[0]) {
-          const message = this.toMessage(existing.rows[0]);
-          const eventResult = await this.pool.query("select * from messages.events where conversation_id=$1 and payload_json->'message'->>'id'=$2 order by cursor desc limit 1", [input.conversationId, message.id]);
-          if (eventResult.rows[0]) return { message, event: this.toConversationEvent(eventResult.rows[0]) };
-        }
-      }
+      if ((error as { code?: string }).code === '23505' && input.externalMessageRefAliases?.length) throw new Error('MESSAGE_IDENTITY_CONFLICT');
       throw error;
     } finally { client.release(); }
   }
@@ -3532,7 +3754,7 @@ export class PostgresStore implements Store {
     };
   }
 
-  private toConversation(row: Row): ConversationRecord { const rawRole = row.trade_role ? String(row.trade_role) : 'unknown'; const tradeRole: ConversationTradeRole = rawRole === 'seller' || rawRole === 'buyer' ? rawRole : 'unknown'; return { id: String(row.id), accountId: String(row.account_id), externalConversationRef: row.external_conversation_ref ? String(row.external_conversation_ref) : undefined, buyerRef: String(row.buyer_ref), buyerDisplayName: row.buyer_display_name ? String(row.buyer_display_name) : undefined, buyerAvatarUrl: row.buyer_avatar_url ? String(row.buyer_avatar_url) : undefined, itemRef: row.item_ref ? String(row.item_ref) : undefined, itemTitle: row.item_title ? String(row.item_title) : undefined, itemImageUrl: row.item_image_url ? String(row.item_image_url) : undefined, tradeRole, tradeRoleSource: row.trade_role_source ? String(row.trade_role_source) as ConversationTradeRoleSource : undefined, tradeRoleItemRef: row.trade_role_item_ref ? String(row.trade_role_item_ref) : undefined, itemSellerRef: row.item_seller_ref ? String(row.item_seller_ref) : undefined, tradeRoleVerifiedAt: iso(row.trade_role_verified_at), unreadCount: Number(row.unread_count ?? 0), lastMessagePreview: row.last_message_preview ? String(row.last_message_preview) : undefined, lastMessageAt: iso(row.last_message_at), handlingMode: row.handling_mode as ConversationRecord['handlingMode'], version: Number(row.version ?? 1), deletedAt: iso(row.deleted_at), deletedReason: row.deleted_reason ? String(row.deleted_reason) as ConversationRecord['deletedReason'] : undefined, missingSince: iso(row.missing_since), missingCount: row.missing_count === null || row.missing_count === undefined ? undefined : Number(row.missing_count), createdAt: dateIso(row.created_at), updatedAt: dateIso(row.updated_at) }; }
+  private toConversation(row: Row): ConversationRecord { const rawRole = row.trade_role ? String(row.trade_role) : 'unknown'; const tradeRole: ConversationTradeRole = rawRole === 'seller' || rawRole === 'buyer' ? rawRole : 'unknown'; return { id: String(row.id), accountId: String(row.account_id), externalConversationRef: row.external_conversation_ref ? String(row.external_conversation_ref) : undefined, buyerRef: String(row.buyer_ref), buyerDisplayName: row.buyer_display_name ? String(row.buyer_display_name) : undefined, buyerAvatarUrl: row.buyer_avatar_url ? String(row.buyer_avatar_url) : undefined, itemRef: row.item_ref ? String(row.item_ref) : undefined, itemTitle: row.item_title ? String(row.item_title) : undefined, itemImageUrl: row.item_image_url ? String(row.item_image_url) : undefined, tradeRole, tradeRoleSource: row.trade_role_source ? String(row.trade_role_source) as ConversationTradeRoleSource : undefined, tradeRoleItemRef: row.trade_role_item_ref ? String(row.trade_role_item_ref) : undefined, itemSellerRef: row.item_seller_ref ? String(row.item_seller_ref) : undefined, tradeRoleVerifiedAt: iso(row.trade_role_verified_at), unreadCount: Number(row.unread_count ?? 0), lastMessagePreview: row.last_message_preview ? String(row.last_message_preview) : undefined, lastMessageAt: iso(row.last_message_at), handlingMode: row.handling_mode as ConversationRecord['handlingMode'], version: Number(row.version ?? 1), deletedAt: iso(row.deleted_at), deletedReason: row.deleted_reason ? String(row.deleted_reason) as ConversationRecord['deletedReason'] : undefined, manualMissingCount: Number(row.manual_missing_count ?? 0), manualMissingSince: iso(row.manual_missing_since), missingSince: iso(row.missing_since), missingCount: row.missing_count === null || row.missing_count === undefined ? undefined : Number(row.missing_count), createdAt: dateIso(row.created_at), updatedAt: dateIso(row.updated_at) }; }
   private toMessage(row: Row): MessageRecord { const riskFlags = Array.isArray(row.risk_flags) ? row.risk_flags.map(String) : []; return { id: String(row.id), conversationId: String(row.conversation_id), accountId: String(row.account_id), direction: row.direction as MessageRecord['direction'], senderRole: row.sender_role as MessageRecord['senderRole'], bodyType: row.body_type as MessageRecord['bodyType'], bodyText: row.body_text ? String(row.body_text) : undefined, bodyRef: row.body_ref ? String(row.body_ref) : undefined, redactionState: row.redaction_state as MessageRecord['redactionState'], status: row.status as MessageRecord['status'], readStatus: Number(row.read_status ?? 0) === 2 ? 2 : 0, readAt: iso(row.read_at), deletedAt: iso(row.deleted_at), deletedReason: row.deleted_reason ? String(row.deleted_reason) as MessageRecord['deletedReason'] : undefined, externalMessageRef: row.external_message_ref ? String(row.external_message_ref) : undefined, source: row.source as MessageRecord['source'], orderRef: row.order_ref ? String(row.order_ref) : undefined, productRef: row.product_ref ? String(row.product_ref) : undefined, riskFlags, handlingMode: row.handling_mode as MessageRecord['handlingMode'], createdAt: dateIso(row.created_at) }; }
   private toAutoReplyRun(row: Row): AutoReplyRunRecord {
     const riskFlags = Array.isArray(row.risk_flags) ? row.risk_flags.map(String) : [];

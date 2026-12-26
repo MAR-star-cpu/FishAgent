@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer, type Socket } from 'node:net';
 import test from 'node:test';
 import { loadConfig, validateProductionConfig } from '../src/config.js';
 import { DEFAULT_CREDENTIAL_ENCRYPTION_KEY, decryptCredentialValue, decryptCredentialValueWithLegacyFallback, encryptCredentialValue, isLegacyCredentialCiphertext, reencryptCredentialValue } from '../src/credential-crypto.js';
 import { ApiKeyCredentialService } from '../src/credential-store.js';
 import { MemoryStore } from '../src/store-memory.js';
-import { classifyRateLimitTier, RateLimiter } from '../src/rate-limit.js';
+import { classifyRateLimitTier, loginRateLimitSubject, rateLimitKey, RateLimiter, RedisRateLimitStore } from '../src/rate-limit.js';
 import { isMtopRateLimited, MtopRateLimitCircuit, MTOP_RATE_LIMIT_BACKOFF_MS } from '../src/mtop-rate-limit.js';
 import { hasImOwnerSecret, XianyuImOwnerClient } from '../src/xianyu-im-owner-rpc.js';
 import { XianyuMtopClient } from '../src/xianyu-mtop.js';
@@ -78,6 +80,31 @@ test('owner RPC: the public default key is never a valid owner secret', () => {
   assert.throws(() => new XianyuImOwnerClient('http://127.0.0.1:8080', DEFAULT_CREDENTIAL_ENCRYPTION_KEY), /XIANYU_IM_OWNER_SECRET_REQUIRED/);
 });
 
+test('status polls, cancellations and authenticated controller operations preserve the login budget', async () => {
+  const limiter = new RateLimiter();
+  for (const path of ['accounts/password-login/pending', 'accounts/password-login/session', 'accounts/a/password-login/saved',
+    'auth/qr-sessions/qr', 'auth/invites', 'accounts/a/login-sessions/qr', 'verification-sessions/v']) {
+    for (const method of ['GET', 'HEAD']) assert.equal(classifyRateLimitTier(method, '/api/v1/' + path), 'read');
+  }
+  for (let i = 0; i < 40; i++) {
+    assert.equal((await limiter.check(classifyRateLimitTier('GET', '/api/v1/accounts/password-login/session'), 'same')).allowed, true);
+  }
+  for (const path of ['accounts/password-login/session/cancel', 'auth/qr-sessions/qr/cancel', 'auth/logout',
+    ...['claim', 'release', 'auto', 'presentation', 'request-human'].map(action => 'verification-sessions/v/' + action)]) {
+    assert.equal(classifyRateLimitTier('POST', '/api/v1/' + path), 'write');
+  }
+  for (const path of ['accounts/password-login', 'accounts/password-login/session/verification', 'verification-sessions/retry',
+    'accounts/a/password-login/retry', 'accounts/a/login-sessions', 'accounts/a/login-sessions/qr/renew', 'auth/qr-sessions', 'auth/cookie-login']) {
+    assert.equal(classifyRateLimitTier('POST', '/api/v1/' + path), 'login');
+  }
+  const subject = loginRateLimitSubject('/api/v1/auth/password-login', { email: 'Buyer@Example.org', accountId: 'irrelevant' });
+  const key = rateLimitKey('login', { accountId: subject });
+  assert.equal(key, rateLimitKey('login', { accountId: ' buyer@example.org ' }));
+  assert.doesNotMatch(key, /buyer|example/i);
+  assert.equal(loginRateLimitSubject('/api/v1/accounts/owner/password-login/retry', { accountId: 'other' }), 'owner');
+  assert.equal(loginRateLimitSubject('/api/v1/accounts/password-login', { account: 'actual', accountId: 'other' }), 'actual');
+});
+
 test('rate limiter: tiers are classified and enforced with Retry-After', async () => {
   assert.equal(classifyRateLimitTier('POST', '/api/v1/auth/password-login'), 'login');
   assert.equal(classifyRateLimitTier('POST', '/api/v1/auth/invites'), 'login');
@@ -94,9 +121,139 @@ test('rate limiter: tiers are classified and enforced with Retry-After', async (
   assert.equal((await limiter.check('write', 'write:test')).allowed, false);
 });
 
+test('rate limiter: concurrent cold requests share one bounded connection and retain local limits', { timeout: 6_000 }, async (t) => {
+  t.mock.method(Date, 'now', () => 61_000);
+  const clients = new Set<Socket>();
+  let connections = 0;
+  const server = createServer(socket => {
+    connections++;
+    clients.add(socket);
+    socket.on('error', () => socket.destroy());
+    socket.on('close', () => clients.delete(socket));
+    socket.resume(); // Accept TCP, but never deliver the Redis ready response.
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const store = new RedisRateLimitStore('redis://127.0.0.1:' + address.port);
+  let episodes = 0;
+  const limiter = new RateLimiter(store, () => { episodes++; });
+  try {
+    const results = await Promise.all(Array.from({ length: 6 }, () => limiter.check('login', 'sample')));
+    assert.equal(connections, 1);
+    assert.equal(episodes, 1);
+    assert.equal(results.filter(r => r.allowed).length, 5);
+    assert.equal((await limiter.check('login', 'sample')).allowed, false);
+  } finally {
+    await limiter.close();
+    for (const socket of clients) socket.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('rate limiter: outages keep the known budget and recovery publishes only a lower bound', async (t) => {
+  let now = 61_500;
+  t.mock.method(Date, 'now', () => now);
+  let offline = false;
+  let remote = 3;
+  let episodes = 0;
+  const limiter = new RateLimiter({
+    async increment(key, windowMs, windowId, minimum) {
+      assert.equal(key, 'login:seller');
+      assert.equal(windowMs, 60_000);
+      assert.equal(windowId, Math.floor(now / windowMs));
+      if (offline) throw new Error('fixture unavailable');
+      remote = Math.max(remote + 1, minimum);
+      return remote;
+    },
+  }, () => { episodes += 1; });
+  assert.equal((await limiter.check('login', 'seller')).remaining, 1);
+  offline = true;
+  assert.equal((await limiter.check('login', 'seller')).remaining, 0);
+  const denied = await limiter.check('login', 'seller');
+  assert.equal(denied.allowed, false);
+  assert.equal(denied.retryAfterSeconds, 59);
+  assert.equal(episodes, 1);
+  offline = false;
+  assert.equal((await limiter.check('login', 'seller')).allowed, false);
+  assert.equal(remote, 7);
+  // A lost reply for a command Redis already applied must not be replayed.
+  offline = true;
+  remote += 1;
+  assert.equal((await limiter.check('login', 'seller')).auditThresholdReached, true);
+  assert.equal(episodes, 2);
+  offline = false;
+  await limiter.check('login', 'seller');
+  assert.equal(remote, 9);
+  now = 120_000;
+  remote = 0;
+  assert.equal((await limiter.check('login', 'seller')).remaining, 4);
+  await limiter.close();
+});
+
+test('rate limiter: an in-flight failure includes earlier reservations confirmed while it waited', async (t) => {
+  t.mock.method(Date, 'now', () => 62_000);
+  const first = Promise.withResolvers<number>();
+  const second = Promise.withResolvers<number>();
+  const third = Promise.withResolvers<number>();
+  const pending = [first, second, third];
+  const minima: number[] = [];
+  const limiter = new RateLimiter({
+    async increment(_key, _ms, _windowId, minimum) {
+      minima.push(minimum);
+      return pending.shift()?.promise ?? minimum;
+    },
+  });
+  const one = limiter.check('login', 'seller');
+  const two = limiter.check('login', 'seller');
+  const three = limiter.check('login', 'seller');
+  first.resolve(5);
+  assert.equal((await one).remaining, 0);
+  third.reject(new Error('disconnected'));
+  assert.equal((await three).allowed, false);
+  second.reject(new Error('disconnected'));
+  assert.equal((await two).allowed, false);
+  const recovered = await limiter.check('login', 'seller');
+  assert.equal(recovered.allowed, false);
+  assert.equal(recovered.auditThresholdReached, true);
+  assert.deepEqual(minima, [1, 2, 3, 8]);
+  await limiter.close();
+});
+
+test('rate limiter: a late shared counter cannot reset an in-flight reservation or a new window', async (t) => {
+  let now = 60_500;
+  t.mock.method(Date, 'now', () => now);
+  const delayed = Promise.withResolvers<number>();
+  const last = Promise.withResolvers<number>();
+  let calls = 0;
+  const limiter = new RateLimiter({
+    async increment(_key, _ms, _windowId, minimum) {
+      calls += 1;
+      if (calls === 1) return delayed.promise;
+      if (calls === 2) return 5;
+      if (calls === 3) throw new Error('unavailable');
+      if (calls === 4) return last.promise;
+      return minimum;
+    },
+  });
+  const first = limiter.check('login', 'seller');
+  assert.equal((await limiter.check('login', 'seller')).remaining, 0);
+  delayed.resolve(1);
+  assert.equal((await first).remaining, 4);
+  assert.equal((await limiter.check('login', 'seller')).allowed, false);
+  const oldWindow = limiter.check('login', 'seller');
+  now = 120_000;
+  assert.equal((await limiter.check('login', 'seller')).remaining, 4);
+  last.resolve(7);
+  assert.equal((await oldWindow).allowed, false);
+  assert.equal((await limiter.check('login', 'seller')).remaining, 3);
+  await limiter.close();
+});
+
 test('rate limiter: a real HTTP login endpoint returns 429 with Retry-After after 5 attempts', async () => {
   const { createApp } = await import('../src/app.js');
-  const config = loadConfig({ NODE_ENV: 'test', ALLOW_IN_MEMORY: 'true', XIANYU_QR_MODE: 'stub', AGENT_RUNTIME: 'in-process', AUTO_REPLY_MODEL_ENABLED: 'false' });
+  const config = loadConfig({ NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', ALLOW_IN_MEMORY: 'true', XIANYU_QR_MODE: 'stub', AGENT_RUNTIME: 'in-process', AUTO_REPLY_MODEL_ENABLED: 'false' });
   const api = createApp(config);
   try {
     await api.listen();

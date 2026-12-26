@@ -4,6 +4,9 @@ const port = Number(process.env.PORT ?? 18080);
 const runtime = createApp({ host: process.env.HOST ?? '127.0.0.1', port, cookieSecure: false, allowInMemory: true, sessionIdleMs: 1_800_000, sessionAbsoluteMs: 28_800_000, xianyuQrMode: 'stub' });
 runtime.xianyu.verifyLogin = async () => ({ success: true, accountInvalid: false, cookieHeader: 'unb=real-seller; _m_h5_tk=token_1' });
 runtime.xianyu.fetchProfile = async () => ({ success: true, accountInvalid: false, cookieHeader: 'unb=real-seller; _m_h5_tk=token_1', response: { data: { userNick: '真实闲鱼昵称', userId: 'real-seller', avatarUrl: 'https://img.example/avatar.png', shopName: '真实店铺备注' } } });
+// The account UI harness uses a synthetic profile. Never send its fixture
+// credentials to the platform or claim that an IM connection was established.
+runtime.xianyuIm.startListener = async () => undefined;
 await runtime.listen();
 console.log(`e2e harness listening on ${runtime.config.host}:${runtime.config.port}`);
 const shutdown = async () => { await runtime.close(); process.exit(0); };

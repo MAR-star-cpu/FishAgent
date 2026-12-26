@@ -73,8 +73,11 @@ describe('dashboard views', () => {
 
   it('renders the independent mobile composition', () => {
     const html = renderToStaticMarkup(createElement(DashboardMobileContent, { state, onOpenTodo: vi.fn() }));
-    expect(html).toContain('Agent 在线 · 当前账号');
-    expect(html).toContain('补交付凭证');
+    expect(html).toContain('当前账号');
+    expect(html).toContain('消息连接');
+    expect(html).not.toContain('7 pending');
+    expect(html).not.toContain('14:24:08');
+    expect(html).toContain('查看发货记录');
     expect(html).toContain('今天优先处理');
     expect(html).toContain('经营快照');
     expect(html).toContain('dashboard-pending-manual-card');
@@ -83,15 +86,15 @@ describe('dashboard views', () => {
 
   it('renders the selected account label instead of a hard-coded account name', () => {
     const html = renderToStaticMarkup(createElement(DashboardMobileContent, { state, accountLabel: '小店账号 B', onOpenTodo: vi.fn() }));
-    expect(html).toContain('Agent 在线 · 小店账号 B');
+    expect(html).toContain('小店账号 B');
     expect(html).not.toContain('闲鱼账号 A');
   });
 
-  it('renders the selected-range sales series alongside the AI rate', () => {
+  it('renders the selected-range sales series alongside the automatic delivery rate', () => {
     const html = renderToStaticMarkup(createElement(MiniAreaChart, { state }));
     expect(html).toContain('dashboard-chart-line-sales');
     expect(html).toContain('销售金额');
-    expect(html).toContain('AI 闭环率');
+    expect(html).toContain('自动发货成功率');
     expect(html).not.toContain('订单金额 ¥');
   });
 
@@ -146,4 +149,15 @@ describe('dashboard views', () => {
     expect(html).toContain('100%');
     expect(html).not.toContain('¥150');
   });
+});
+
+it('shows disconnection and never fills absent sales or execution records with sample values', () => {
+  const offline = { ...state, data: { ...state.data!, trend: [], health: [{ label: '消息连接', value: '已断开', tone: 'warn' as const }] } };
+  const html = renderToStaticMarkup(createElement(DashboardMobileContent, { state: offline, accountLabel: '离线店铺', onOpenTodo: vi.fn() }));
+  expect(html).toContain('已断开');
+  expect(html).toContain('该时段暂无趋势数据');
+  expect(html).not.toContain('Agent 在线');
+  expect(html).not.toContain('自动发货正常');
+  const manual = { ...offline, data: { ...offline.data, trend: [{ label: '今天', sales: 42, secondary: 0, attempts: 0 }] } };
+  expect(renderToStaticMarkup(createElement(MiniAreaChart, { state: manual }))).not.toContain('dashboard-chart-line-secondary');
 });
