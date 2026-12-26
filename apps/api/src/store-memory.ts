@@ -1,3 +1,4 @@
+import { canTransitionDelivery, deliveryOrderState, type DeliveryRecordUpdate } from './delivery-record-state.js';
 import { memoryDashboardMetrics, type DashboardPeriod } from './dashboard-metrics.js';
 import { isDeepStrictEqual } from 'node:util';
 import { accountArtifactKey } from './object-storage.js';
@@ -157,6 +158,8 @@ export class MemoryStore implements Store {
   private readonly riskNotifications = new Map<string, { id: string; adminId: string; accountId: string; eventType: 'verification_required' | 'verification_cleared'; createdAt: string; read: boolean }>();
   private readonly healthSignals = new Map<string, { accountId: string; kind: 'verification_required' | 'degraded'; source: string; code?: string; episode?: string; revision?: string; seenAt: string; recoveryRequest?: VerificationRecoveryRequest }>();
   private readonly deliveryRecords = new Map<string, DeliveryRecord>();
+  private readonly reusableCouponReceipts = new Map<string, Set<string>>();
+  private readonly oneTimeDeliveryItems = new Set<string>();
   private readonly automationExecutions = new Map<string, AutomationExecutionLedgerRecord>();
   private readonly reviewFacts = new Map<string, { accountId: string; orderNo: string; eventId: string; reviewedAt: string }>();
   private readonly couponBatches = new Map<string, CouponBatchRecord>();
@@ -1701,6 +1704,11 @@ export class MemoryStore implements Store {
       for (const item of selected as CouponItemRecord[]) {
         const batch = this.couponBatches.get(item.batchId);
         if (batch?.reusable === true) {
+          if (reservation.purpose === 'delivery') {
+            const receipts = this.reusableCouponReceipts.get(input.executionKey) ?? new Set<string>();
+            receipts.add(item.id);
+            this.reusableCouponReceipts.set(input.executionKey, receipts);
+          }
           item.status = 'available'; item.reservedUntil = undefined; item.consumedAt = undefined;
           item.consumedByReservationId = undefined; item.consumedByOrderNo = undefined;
         } else {
@@ -3330,14 +3338,37 @@ export class MemoryStore implements Store {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const existing = [...this.deliveryRecords.values()].find((candidate) => candidate.accountId === input.accountId && candidate.idempotencyScope === input.idempotencyScope && candidate.idempotencyKey === input.idempotencyKey);
     if (existing) return structuredClone(existing);
+    const order = [...this.orders.values()].find(row => row.id === input.orderId && row.accountId === input.accountId && row.orderNo === input.orderNo);
+    const previous = [...this.deliveryRecords.values()].filter(row => row.orderId === input.orderId);
+    if (!order || !['pending', 'failed'].includes(order.deliveryStatus)
+      || previous.some(row => row.status !== 'failed' || row.attempt >= input.attempt)) throw new Error('DELIVERY_ATTEMPT_CONFLICT');
     const now = new Date().toISOString();
     const record: DeliveryRecord = { id: createId(), orderId: input.orderId, orderNo: input.orderNo, accountId: input.accountId, deliveryType: input.deliveryType, status: 'pending', idempotencyScope: input.idempotencyScope, idempotencyKey: input.idempotencyKey, attempt: input.attempt, trackingRef: input.trackingRef, createdAt: now, updatedAt: now };
     this.deliveryRecords.set(record.id, record);
     return structuredClone(record);
   }
-  async updateDeliveryRecord(input: { adminId: string; id: string; status: DeliveryRecordStatus; externalOutcome?: 'known_success' | 'known_failure' | 'unknown'; externalRef?: string; couponItemId?: string; trackingRef?: string; deliveredAt?: string; failureCode?: string; failureMessage?: string }): Promise<DeliveryRecord | undefined> {
+  async updateDeliveryRecord(input: DeliveryRecordUpdate): Promise<DeliveryRecord | undefined> {
     const existing = this.deliveryRecords.get(input.id);
     if (!existing || !(await this.hasAccountScope(input.adminId, existing.accountId))) return undefined;
+    const order = [...this.orders.values()].find(row => row.id === existing.orderId && row.accountId === existing.accountId);
+    if (!order || !canTransitionDelivery(existing.status, input.status, order.deliveryStatus)
+      || [...this.deliveryRecords.values()].some(row => row.orderId === existing.orderId && row.attempt > existing.attempt)) return undefined;
+    const itemId = input.couponItemId ?? existing.couponItemId;
+    if (itemId) {
+      const item = this.couponItems.get(itemId);
+      if (!item || this.couponBatches.get(item.batchId)?.accountId !== existing.accountId) throw new Error('DELIVERY_COUPON_SCOPE_MISMATCH');
+      const key = `manual-delivery:${existing.accountId}:${existing.orderNo}`;
+      if (input.status === 'succeeded' && !this.reusableCouponReceipts.get(key)?.has(itemId)) {
+        if (this.oneTimeDeliveryItems.has(itemId)) throw new Error('DELIVERY_COUPON_ALREADY_USED');
+        this.oneTimeDeliveryItems.add(itemId);
+      }
+    }
+    if (input.syncOrder && (order.deliveryStatus !== 'delivered' || input.status === 'succeeded')) {
+      const state = deliveryOrderState(input);
+      Object.assign(order, { deliveryStatus: state.status, deliveryFailReason: state.reason, deliveryType: existing.deliveryType,
+        updatedAt: new Date().toISOString(), configVersion: order.configVersion + 1 });
+      if (state.status === 'delivered' && order.orderStatus === 'failed') order.orderStatus = 'open';
+    }
     Object.assign(existing, {
       status: input.status,
       ...(input.externalOutcome !== undefined ? { externalOutcome: input.externalOutcome } : {}),
@@ -3347,6 +3378,7 @@ export class MemoryStore implements Store {
       ...(input.deliveredAt !== undefined ? { deliveredAt: input.deliveredAt } : {}),
       ...(input.failureCode !== undefined ? { failureCode: input.failureCode } : {}),
       ...(input.failureMessage !== undefined ? { failureMessage: input.failureMessage } : {}),
+      ...(input.status === 'succeeded' ? { failureCode: undefined, failureMessage: undefined } : {}),
       updatedAt: new Date().toISOString(),
     });
     return structuredClone(existing);

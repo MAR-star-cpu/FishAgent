@@ -41,6 +41,8 @@ export function OrderDetailDrawer({ order, phase, error, onClose, onRetry, onOpe
   const latestRecord = deliveries?.records[0];
   const deliverDisabledReason = !order
     ? undefined
+    : latestRecord?.status === 'unknown'
+      ? '发货结果未知，请先核对闲鱼订单'
     : order.deliveryStatus === 'delivered'
       ? '订单已发货'
       : order.deliveryStatus === 'cancelled'
@@ -59,7 +61,11 @@ export function OrderDetailDrawer({ order, phase, error, onClose, onRetry, onOpe
           : undefined;
   const cancelDisabledReason = !order
     ? undefined
-    : ['pending', 'reserving', 'failed'].includes(order.deliveryStatus)
+    : delivering || retrying || order.deliveryStatus === 'reserving' || latestRecord?.status === 'running'
+      ? '已开始发货，请等待平台回执'
+    : latestRecord?.status === 'unknown'
+      ? '发货结果未知，请先核对闲鱼订单'
+    : ['pending', 'failed'].includes(order.deliveryStatus)
       ? undefined
       : order.deliveryStatus === 'delivered'
         ? '订单已发货，不可取消本地发货记录'
@@ -74,7 +80,7 @@ export function OrderDetailDrawer({ order, phase, error, onClose, onRetry, onOpe
         {(onDeliver || onRetryDelivery || onCancelDelivery) && <section className="orders-detail-actions" aria-label="发货操作">
           {onDeliver && <button className="btn primary btn-small" type="button" disabled={delivering || Boolean(deliverDisabledReason)} title={deliverDisabledReason ?? '手动发货'} data-testid={`order-deliver-${order.orderNo}`} onClick={() => onDeliver()}>{delivering ? '发货中...' : '发货'}</button>}
           {onRetryDelivery && <button className="btn primary btn-small" type="button" disabled={retrying || Boolean(retryDisabledReason)} title={retryDisabledReason ?? '仅当最新一次发货失败时可重试'} data-testid={`order-retry-delivery-${order.orderNo}`} onClick={() => onRetryDelivery()}>{retrying ? '发货中...' : '重试发货'}</button>}
-          {onCancelDelivery && (cancelArmed
+          {onCancelDelivery && (cancelArmed && !cancelDisabledReason
             ? <span className="orders-cancel-confirm"><span>仅取消本地发货记录，不影响闲鱼订单状态，确认取消？</span><button className="btn danger btn-small" type="button" disabled={cancelling} data-testid={`order-cancel-delivery-confirm-${order.orderNo}`} onClick={() => { setCancelArmed(false); onCancelDelivery(); }}>{cancelling ? '取消中...' : '确认取消'}</button><button className="btn ghost btn-small" type="button" onClick={() => setCancelArmed(false)}>返回</button></span>
             : <button className="btn ghost btn-small" type="button" disabled={cancelling || Boolean(cancelDisabledReason)} title={cancelDisabledReason ?? '仅取消本地发货记录，不影响闲鱼订单状态'} data-testid={`order-cancel-delivery-${order.orderNo}`} onClick={() => setCancelArmed(true)}>取消发货</button>)}
         </section>}

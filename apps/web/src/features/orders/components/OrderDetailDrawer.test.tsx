@@ -91,6 +91,14 @@ describe('OrderDetailDrawer', () => {
     expect(html).not.toContain('后续交付切片');
   });
 
+  it('disables cancellation once a dispatch is underway', () => {
+    const html = renderToStaticMarkup(createElement(OrderDetailDrawer, {
+      order: { ...baseOrder, deliveryStatus: 'reserving' }, phase: 'success', error: null,
+      onClose: vi.fn(), onRetry: vi.fn(), onCancelDelivery: vi.fn(),
+    }));
+    expect(html).toMatch(/disabled="" title="已开始发货，请等待平台回执" data-testid="order-cancel-delivery-O-SKU-1"/);
+  });
+
   it('renders the deliveries tab with the consumed coupon item (stage 3 D-06)', () => {
     const html = renderToStaticMarkup(createElement(OrderDetailDrawer, {
       order: baseOrder,

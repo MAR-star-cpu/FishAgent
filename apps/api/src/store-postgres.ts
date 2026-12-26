@@ -1,3 +1,4 @@
+import { canTransitionDelivery, deliveryOrderState, type DeliveryRecordUpdate } from './delivery-record-state.js';
 import { postgresDashboardMetrics, type DashboardPeriod } from './dashboard-metrics.js';
 import { isDeepStrictEqual } from 'node:util';
 import { accountArtifactKey } from './object-storage.js';
@@ -1200,24 +1201,66 @@ export class PostgresStore implements Store {
   }
   async createDeliveryRecord(input: { adminId: string; orderId: string; orderNo: string; accountId: string; deliveryType: OrderRecord['deliveryType']; idempotencyScope: string; idempotencyKey: string; attempt: number; trackingRef?: string }): Promise<DeliveryRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
-    const existing = await this.pool.query(`select * from orders.delivery_records where idempotency_scope=$1 and idempotency_key=$2 limit 1`, [input.idempotencyScope, input.idempotencyKey]);
-    if (existing.rows[0]) return this.toDeliveryRecord(existing.rows[0]);
-    const inserted = await this.pool.query(`insert into orders.delivery_records (id,order_id,order_no,account_id,delivery_type,status,idempotency_scope,idempotency_key,attempt,tracking_ref)
-      values ($1,$2,$3,$4,$5,'pending',$6,$7,$8,$9)
-      on conflict (idempotency_scope,idempotency_key) do nothing
-      returning *`, [createId(), input.orderId, input.orderNo, input.accountId, input.deliveryType, input.idempotencyScope, input.idempotencyKey, input.attempt, input.trackingRef ?? null]);
-    if (inserted.rows[0]) return this.toDeliveryRecord(inserted.rows[0]);
-    const readback = await this.pool.query(`select * from orders.delivery_records where idempotency_scope=$1 and idempotency_key=$2 limit 1`, [input.idempotencyScope, input.idempotencyKey]);
-    if (!readback.rows[0]) throw new Error('DELIVERY_RECORD_READBACK_FAILED');
-    return this.toDeliveryRecord(readback.rows[0]);
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      // Different request keys still contend for the same physical order.
+      const locked = await client.query('select delivery_status from orders.orders where id=$1 and account_id=$2 and order_no=$3 for update',
+        [input.orderId, input.accountId, input.orderNo]);
+      const replay = async () => (await client.query(`select * from orders.delivery_records
+        where account_id=$1 and idempotency_scope=$2 and idempotency_key=$3`, [input.accountId, input.idempotencyScope, input.idempotencyKey])).rows[0];
+      const existing = await replay();
+      if (existing) { await client.query('commit'); return this.toDeliveryRecord(existing); }
+      const blocking = await client.query(`select 1 from orders.delivery_records where account_id=$1 and order_no=$2
+        and (status<>'failed' or attempt >= $3) limit 1`, [input.accountId, input.orderNo, input.attempt]);
+      if (!['pending', 'failed'].includes(locked.rows[0]?.delivery_status) || blocking.rows.length) throw new Error('DELIVERY_ATTEMPT_CONFLICT');
+      const inserted = await client.query(`insert into orders.delivery_records (id,order_id,order_no,account_id,delivery_type,status,idempotency_scope,idempotency_key,attempt,tracking_ref)
+        values ($1,$2,$3,$4,$5,'pending',$6,$7,$8,$9) on conflict (idempotency_scope,idempotency_key) do nothing returning *`,
+        [createId(), input.orderId, input.orderNo, input.accountId, input.deliveryType, input.idempotencyScope, input.idempotencyKey, input.attempt, input.trackingRef ?? null]);
+      const row = inserted.rows[0] ?? await replay();
+      if (!row) throw new Error('DELIVERY_ATTEMPT_CONFLICT');
+      await client.query('commit');
+      return this.toDeliveryRecord(row);
+    } catch (error) { await client.query('rollback'); throw error; }
+    finally { client.release(); }
   }
-  async updateDeliveryRecord(input: { adminId: string; id: string; status: DeliveryRecordStatus; externalOutcome?: 'known_success' | 'known_failure' | 'unknown'; externalRef?: string; couponItemId?: string; trackingRef?: string; deliveredAt?: string; failureCode?: string; failureMessage?: string }): Promise<DeliveryRecord | undefined> {
-    const current = await this.pool.query('select account_id from orders.delivery_records where id=$1', [input.id]);
+  async updateDeliveryRecord(input: DeliveryRecordUpdate): Promise<DeliveryRecord | undefined> {
+    const current = await this.pool.query('select order_id, account_id from orders.delivery_records where id=$1', [input.id]);
     if (!current.rows[0]) return undefined;
     const accountId = String(current.rows[0].account_id);
     if (!(await this.hasAccountScope(input.adminId, accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
-    const result = await this.pool.query(`update orders.delivery_records set status=$2, external_outcome=coalesce($3,external_outcome), external_ref=coalesce($4,external_ref), coupon_item_id=coalesce($5,coupon_item_id), tracking_ref=coalesce($6,tracking_ref), delivered_at=coalesce($7,delivered_at), failure_code=coalesce($8,failure_code), failure_message=coalesce($9,failure_message), updated_at=now() where id=$1 returning *`, [input.id, input.status, input.externalOutcome ?? null, input.externalRef ?? null, input.couponItemId ?? null, input.trackingRef ?? null, input.deliveredAt ?? null, input.failureCode ?? null, input.failureMessage ?? null]);
-    return result.rows[0] ? this.toDeliveryRecord(result.rows[0]) : undefined;
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const orderId = current.rows[0].order_id;
+      const order = (await client.query('select delivery_status from orders.orders where id=$1 and account_id=$2 for update',
+        [orderId, accountId])).rows[0];
+      const latest = (await client.query(`select id, status from orders.delivery_records where order_id=$1 and account_id=$2
+        order by attempt desc, created_at desc limit 1 for update`, [orderId, accountId])).rows[0];
+      if (!order || latest?.id !== input.id || !canTransitionDelivery(latest.status, input.status, order.delivery_status)) {
+        await client.query('rollback');
+        return undefined;
+      }
+      const result = await client.query(`update orders.delivery_records set status=$2,
+        external_outcome=coalesce($3,external_outcome), external_ref=coalesce($4,external_ref),
+        coupon_item_id=coalesce($5,coupon_item_id), tracking_ref=coalesce($6,tracking_ref), delivered_at=coalesce($7,delivered_at),
+        failure_code=case when $2='succeeded' then null else coalesce($8,failure_code) end,
+        failure_message=case when $2='succeeded' then null else coalesce($9,failure_message) end, updated_at=now()
+        where id=$1 and status=$10 returning *`, [input.id, input.status, input.externalOutcome ?? null, input.externalRef ?? null,
+        input.couponItemId ?? null, input.trackingRef ?? null, input.deliveredAt ?? null, input.failureCode ?? null,
+        input.failureMessage ?? null, latest.status]);
+      const row = result.rows[0];
+      if (!row) { await client.query('rollback'); return undefined; }
+      if (input.syncOrder && (order.delivery_status !== 'delivered' || input.status === 'succeeded')) {
+        const state = deliveryOrderState(input);
+        await client.query(`update orders.orders set delivery_status=$2, delivery_fail_reason=$3, delivery_type=$4,
+          order_status=case when $2='delivered' and order_status='failed' then 'open' else order_status end,
+          updated_at=now(), config_version=config_version+1 where id=$1`, [orderId, state.status, state.reason ?? null, row.delivery_type]);
+      }
+      await client.query('commit');
+      return this.toDeliveryRecord(row);
+    } catch (error) { await client.query('rollback'); throw error; }
+    finally { client.release(); }
   }
   async createOrder(input: { adminId: string; order: Omit<OrderRecord, 'id' | 'createdAt' | 'updatedAt' | 'configVersion' | 'source'> & { id?: string; createdAt?: string; updatedAt?: string; configVersion?: number; source?: OrderSource } }): Promise<OrderRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.order.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
@@ -2301,7 +2344,7 @@ export class PostgresStore implements Store {
       // explicitly marked reusable return to `available`; every other item
       // becomes `consumed` with its ledger fields stamped, so it can never
       // be reserved again.
-      const settled = await client.query(`update coupons.coupon_items i
+      const settled = await client.query(`with settled as (update coupons.coupon_items i
         set status=case when b.reusable then 'available' else 'consumed' end,
           reserved_until=null,
           consumed_at=case when b.reusable then null else now() end,
@@ -2309,7 +2352,9 @@ export class PostgresStore implements Store {
           consumed_by_order_no=case when b.reusable then null else $3 end
         from coupons.coupon_batches b
         where b.id=i.batch_id and i.status='reserved'
-          and i.id in (select ri.item_id from coupons.coupon_reservation_items ri where ri.reservation_id=$1) returning i.id`, [input.reservationId, input.reservationId, consumedOrderNo ?? null]);
+          and i.id in (select ri.item_id from coupons.coupon_reservation_items ri where ri.reservation_id=$1) returning i.id,b.reusable)
+        update coupons.coupon_reservation_items ri set reusable_at_commit=settled.reusable from settled
+        where ri.reservation_id=$1 and ri.item_id=settled.id returning ri.item_id`, [input.reservationId, input.reservationId, consumedOrderNo ?? null]);
       if (expectedItemCount <= 0 || (settled.rowCount ?? 0) !== expectedItemCount) throw new Error('COUPON_RESERVATION_INCONSISTENT');
       await client.query("update coupons.coupon_reservations set status='committed',reason=null,finalized_at=now(),updated_at=now() where id=$1", [input.reservationId]);
       const committed = await client.query('select * from coupons.coupon_reservations where id=$1', [input.reservationId]);

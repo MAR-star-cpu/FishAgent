@@ -21,7 +21,7 @@ export function OrderTable({ orders, page, totalPages, total, onPageChange, onOp
 // click only arms, the confirm click fires the cancel action. Each row owns
 // its own armed state so arming one row never arms another.
 export function OrderRowCancelButton({ orderNo, cancelling, disabledReason, armed, onArm, onConfirm, onDisarm }: { orderNo: string; cancelling?: boolean; disabledReason?: string; armed: boolean; onArm: () => void; onConfirm: () => void; onDisarm: () => void }) {
-  if (armed) {
+  if (armed && !disabledReason) {
     return <span className="orders-cancel-confirm"><span>仅取消本地发货记录，不影响闲鱼订单状态，确认取消？</span><button className="btn danger btn-small" type="button" disabled={cancelling} data-testid={`order-cancel-delivery-confirm-${orderNo}`} onClick={onConfirm}>{cancelling ? '取消中...' : '确认取消'}</button><button className="btn ghost btn-small" type="button" onClick={onDisarm}>返回</button></span>;
   }
   return <button className="btn ghost btn-small orders-cancel-btn" type="button" disabled={cancelling || Boolean(disabledReason)} title={disabledReason ?? '仅取消本地发货记录，不影响闲鱼订单状态'} data-testid={`order-cancel-delivery-${orderNo}`} onClick={onArm}>{cancelling ? '取消中...' : '取消发货'}</button>;
@@ -52,7 +52,9 @@ function OrderRow({ order, retryingOrderNos, deliveringOrderNos, cancellingOrder
                 : order.deliveryStatus === 'partially_delivered'
                   ? '订单已部分发货，请在详情页确认后再发货'
                   : undefined;
-          const cancelDisabledReason = ['pending', 'reserving', 'failed'].includes(order.deliveryStatus)
+          const cancelDisabledReason = isDelivering || isRetrying || order.deliveryStatus === 'reserving'
+            ? '已开始发货，请等待平台回执'
+            : ['pending', 'failed'].includes(order.deliveryStatus)
             ? undefined
             : order.deliveryStatus === 'delivered'
               ? '订单已发货，不可取消本地发货记录'

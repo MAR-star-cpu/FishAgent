@@ -27,6 +27,7 @@ function appConfig() {
     agentRuntime: 'in-process',
     modelTimeoutMs: 5_000,
     autoReplyModelEnabled: false,
+    autoReplyPolicyBootstrapDefault: false,
     autoReplySendMode: 'simulate',
     buyerAllowlist: [],
     autoReplyRepairMode: 'enforce',
@@ -82,7 +83,7 @@ async function run() {
     adminId,
     productId,
     expectedConfigVersion: 1,
-    config: { paidAutoDelivery: { enabled: true, couponBatchIds: [batch.sequenceId] } },
+    config: { paidAutoDelivery: { enabled: true, autoConfirm: true, couponBatchIds: [batch.sequenceId] } },
     requestId: `order-delivery-pg-automation-${suffix}`,
     traceId: `order-delivery-pg-automation-${suffix}`,
   });
@@ -107,9 +108,24 @@ async function run() {
     },
   });
 
+  const facts = { orderNo, itemId: product.externalProductRef, buyerId: `buyer-${suffix}`,
+    paymentStatus: 'paid', orderStatus: 'open', deliveryStatus: 'pending', afterSalesStatus: 'none' };
+  runtime.xianyu.fetchOrderCandidates = async () => ({ success: true, items: [facts] });
+  runtime.xianyu.readOrderDetail = async () => ({ success: true, detail: facts });
+  let confirmations = 0;
+  runtime.xianyu.confirmShipment = async (_adminId, targetAccount, targetOrder, text) => {
+    assert.equal(targetAccount, accountId);
+    assert.equal(targetOrder, orderNo);
+    assert.equal(text, 'PG coupon delivery');
+    confirmations++;
+    return { status: 'succeeded', externalRef: 'fixture-shipment' };
+  };
+  const preview = await runtime.orderDelivery.preview({ adminId, accountId, orderNo, deliveryType: 'coupon_only' });
+  assert.ok(preview.checks.some(check => check.code === 'NO_LOGISTICS_CONFIRMATION_REQUIRED' && check.status === 'blocked'));
   const key = `order-delivery-pg-key-${suffix}`;
   const first = await runtime.orderDelivery.deliver({ adminId, accountId, orderNo, idempotencyKey: key, requestId: `deliver-${suffix}`, traceId: `deliver-${suffix}` });
   assert.equal(first.record.status, 'succeeded');
+  assert.equal(first.record.deliveryType, 'mixed');
   assert.ok(first.record.couponItemId);
   assert.equal(first.order?.deliveryStatus, 'delivered');
   assert.equal((await runtime.store.listDeliveryRecords(adminId, { accountId, orderNo })).length, 1);
@@ -117,6 +133,7 @@ async function run() {
   const repeated = await runtime.orderDelivery.deliver({ adminId, accountId, orderNo, idempotencyKey: key, requestId: `deliver-repeat-${suffix}`, traceId: `deliver-repeat-${suffix}` });
   assert.equal(repeated.idempotent, true);
   assert.equal(repeated.record.id, first.record.id);
+  assert.equal(confirmations, 1);
 
   const persisted = await runtime.store.pool.query(`
     select d.status, d.external_outcome, d.coupon_item_id, d.attempt, o.delivery_status,
@@ -151,6 +168,9 @@ try {
   const active = restarted ?? runtime;
   if (active?.store?.pool) {
     if (accountId) {
+      await active.store.pool.query('delete from orders.delivery_send_steps where account_id=$1', [accountId]);
+      await active.store.pool.query('delete from orders.delivery_send_guards where account_id=$1', [accountId]);
+      await active.store.pool.query('delete from orders.delivery_confirmation_snapshots where account_id=$1', [accountId]);
       await active.store.pool.query('delete from orders.delivery_records where account_id=$1', [accountId]);
       await active.store.pool.query('delete from execution.outbox_jobs where scope like $1', [`order-delivery:%:${accountId}`]);
       await active.store.pool.query('delete from coupons.coupon_reservation_items where reservation_id in (select id from coupons.coupon_reservations where account_id=$1)', [accountId]);
@@ -159,9 +179,10 @@ try {
       await active.store.pool.query('delete from coupons.coupon_bindings where coupon_batch_id in (select id from coupons.coupon_batches where account_id=$1)', [accountId]);
       await active.store.pool.query('delete from coupons.coupon_batches where account_id=$1', [accountId]);
       await active.store.pool.query('delete from orders.orders where account_id=$1', [accountId]);
-      await active.store.pool.query('delete from products.product_automation_configs where account_id=$1', [accountId]);
+      await active.store.pool.query('delete from products.automation_configs where account_id=$1', [accountId]);
       await active.store.pool.query('delete from products.products where account_id=$1', [accountId]);
       await active.store.pool.query('delete from observability.audit_events where account_id=$1', [accountId]);
+      await active.store.pool.query('delete from settings.auto_reply_repair_policies where account_id=$1', [accountId]);
       await active.store.pool.query('delete from auth.account_scopes where account_id=$1', [accountId]);
       await active.store.pool.query('delete from accounts.accounts where id=$1', [accountId]);
     }
