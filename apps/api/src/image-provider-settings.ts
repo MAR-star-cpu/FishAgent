@@ -81,6 +81,10 @@ export class ImageProviderSettingsService {
 
   async save(input: ImageProviderConfigInput): Promise<ImageProviderConfigView> {
     const normalized = normalizeInput(input);
+    // N-6: server-side minimum length, matching the frontend (new config
+    // requires >= 8 chars). Without this, a direct API call could store a
+    // 2-char key whose hint used to leak the full key (see maskApiKey).
+    if (normalized.apiKey && normalized.apiKey.length < 8) throw new ServiceError(422, 'VALIDATION_FAILED', 'API Key 长度至少 8 位');
     if (!(await this.store.hasAccountScope(input.adminId, input.accountId))) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
     const current = input.configId ? await this.store.getCredentialRef(input.adminId, input.configId) : undefined;
     if (input.configId && (!current || current.accountId !== input.accountId || current.purpose !== 'image_model_client')) throw new ServiceError(404, 'NOT_FOUND', '图片模型配置不存在');
@@ -214,8 +218,10 @@ function toView(ref: CredentialRefRecord): ImageProviderConfigView {
 function maskApiKey(value: string): string {
   const key = value.trim();
   if (!key) return '';
-  if (key.length === 1) return '*';
-  if (key.length === 2) return key;
+  // N-6: short keys must never leak plaintext in apiKeyHint. Keys of 8
+  // chars or fewer are fully masked (same length, all asterisks); longer
+  // keys keep first/last up to 4 chars visible with the middle masked.
+  if (key.length <= 8) return '*'.repeat(key.length);
   const visibleEach = Math.min(4, Math.max(1, Math.floor((key.length - 1) / 2)));
   const middleLength = key.length - visibleEach * 2;
   return `${key.slice(0, visibleEach)}${'*'.repeat(middleLength)}${key.slice(-visibleEach)}`;

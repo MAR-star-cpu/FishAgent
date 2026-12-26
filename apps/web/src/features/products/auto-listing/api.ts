@@ -250,7 +250,7 @@ export function createMockAutoListingApi(seed: ListingDraftVM[] = []): AutoListi
         referenceSummary: input.referenceLinks?.length || input.referencePriceMinor !== undefined
           ? { source: 'manual', links: input.referenceLinks ?? [], itemIds: [], referencePriceMinor: input.referencePriceMinor, medianMinor: input.referencePriceMinor, count: input.referenceLinks?.length ?? 0, capturedAt: now() }
           : undefined,
-        warnings: input.imageMode !== 'own' ? ['AI 生图为 M2 功能，当前草稿仅支持自有图；请上传实拍图后再发布'] : [],
+        warnings: [],
         status: 'draft',
         generationVersion: 1,
         imageGenerationCount: 0,

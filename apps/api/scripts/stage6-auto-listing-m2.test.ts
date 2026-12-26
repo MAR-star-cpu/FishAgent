@@ -266,6 +266,21 @@ test('stage6 M2: image provider config saves encrypted, resolves with key, never
   assert.ok(stored && stored.secretCiphertext !== 'image-secret-key-12345678');
 });
 
+test('stage6 M2: image provider save rejects short keys and fully masks short-key hints (N-6)', async () => {
+  const { admin, account, service } = await settingsFixture();
+  await rejectsWithCode(service.save(imageInput(admin.id, account.id, { apiKey: 'ab' })), 'VALIDATION_FAILED', 422);
+  await rejectsWithCode(service.save(imageInput(admin.id, account.id, { apiKey: '1234567' })), 'VALIDATION_FAILED', 422);
+  // 8 chars is the minimum: saved, and the hint is all asterisks — the key
+  // itself must never appear in any view.
+  const saved = await service.save(imageInput(admin.id, account.id, { apiKey: 'abcd1234' }));
+  assert.equal(saved.apiKeyHint, '********');
+  assert.equal(saved.apiKeyHint?.includes('abcd1234'), false);
+  assert.equal(JSON.stringify(saved).includes('abcd1234'), false);
+  const got = await service.get({ adminId: admin.id, accountId: account.id });
+  assert.equal(got?.apiKeyHint, '********');
+  assert.equal(JSON.stringify(got).includes('abcd1234'), false);
+});
+
 test('stage6 M2: image provider config is one per account, validates input, tests connectivity without generating', async () => {
   const { store, credentials, admin, account, service } = await settingsFixture();
   await service.save(imageInput(admin.id, account.id));
