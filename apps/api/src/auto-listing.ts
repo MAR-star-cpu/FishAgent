@@ -1,0 +1,623 @@
+import { createHash } from 'node:crypto';
+import type { ListingDraftImageRecord, ListingDraftListQuery, ListingDraftRecord, ListingPrompt, ListingReferenceSummary, Store } from './domain.js';
+import type { ModelClient } from './model-client.js';
+import type { ObjectStorage } from './object-storage.js';
+import { normalizeProductCatalogSearchText } from './auto-reply-product-search.js';
+import type { ProductPublishService, ProductPublishSpecOverride } from './product-publish.js';
+import { ProductService, ServiceError } from './services.js';
+
+/**
+ * Stage 5 M1 — auto-listing drafts (OVERALL_PLAN stage 5, AUTO_LISTING_DESIGN).
+ *
+ * Flow: prompt -> async draft (copy + pricing + own images in parallel,
+ * reference retrieval read-only/manual) -> draft page (editable) ->
+ * "confirm & publish" calls the existing ProductPublishService.publish().
+ * M1 NEVER auto-publishes: publish() only runs after a human confirms.
+ *
+ * Guards (D-12/D-15, reusing stage 1 D-05, not rebuilt):
+ * - source='reference' images are hard-blocked from publish (409).
+ * - Daily cap 10/account/day, publish interval >= 60s.
+ * - Price deviation vs reference median: +-30% warns, +-50% hard-blocks
+ *   unless the human passes confirmPriceDeviation.
+ * - MTOP 429 pause (30 min/account) is enforced inside
+ *   XianyuMtopClient.callApi for the publish API (D-05); this service
+ *   does not re-implement it.
+ */
+
+export const AUTO_LISTING_DAILY_LIMIT = 10;
+export const AUTO_LISTING_MIN_PUBLISH_INTERVAL_MS = 60_000;
+export const AUTO_LISTING_PRICE_WARN_RATIO = 0.3;
+export const AUTO_LISTING_PRICE_BLOCK_RATIO = 0.5;
+export const AUTO_LISTING_MAX_IMAGES = 9;
+export const AUTO_LISTING_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const AUTO_LISTING_GENERATION_LEASE_MS = 5 * 60_000;
+export const AUTO_LISTING_GENERATION_TIMEOUT_MS = 120_000;
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const GOOFISH_ITEM_PATTERN = /goofish\.com\/item\?[^#]*\bid=(\d+)/i;
+
+/** Absolute / banned phrasing (AUTO_LISTING_DESIGN §4.3). Hit -> replaced, recorded in warnings. */
+const BANNED_COPY_REPLACEMENTS: Array<[RegExp, string]> = [
+  [/全网最低/g, '价格实惠'],
+  [/全网第一/g, '口碑不错'],
+  [/正品保证|保证正品|假一赔十/g, '来源可靠'],
+  [/官方正品/g, '官方渠道购入'],
+  [/绝对正品/g, '来源可靠'],
+  [/稳赚不赔|包赚/g, '性价比高'],
+  [/秒杀/g, '优惠'],
+];
+
+export interface ListingDraftImageInput {
+  filename: string;
+  contentType: string;
+  dataBase64: string;
+}
+
+export interface ListingDraftGenerateInput {
+  adminId: string;
+  accountId: string;
+  promptText: string;
+  name?: string;
+  categoryHint?: string;
+  condition?: string;
+  sellingPoints?: string[];
+  priceRangeMinMinor?: number;
+  priceRangeMaxMinor?: number;
+  stock?: number;
+  postageMode?: string;
+  postageMinor?: number;
+  location?: string;
+  imageMode: 'own' | 'ai' | 'mixed';
+  referenceLinks?: string[];
+  referencePriceMinor?: number;
+  images?: ListingDraftImageInput[];
+  requestId: string;
+  traceId: string;
+}
+
+export interface ListingDraftView {
+  draft: ListingDraftRecord;
+  images: ListingDraftImageRecord[];
+}
+
+export interface ListingDraftPublishInput {
+  adminId: string;
+  draftId: string;
+  imageIds?: string[];
+  confirmPriceDeviation?: boolean;
+  categoryCode?: string;
+  specOverrides?: ProductPublishSpecOverride[];
+  postageMode?: 'free' | 'distance' | 'fixed' | 'none';
+  postageMinor?: number;
+  location?: string;
+  requestId: string;
+  traceId: string;
+}
+
+export interface ListingDraftPublishResult {
+  draft: ListingDraftRecord;
+  productId: string;
+  itemId: string;
+  itemUrl: string;
+  priceMinor: number;
+  imageCount: number;
+}
+
+export function parseGoofishItemId(link: string): string | undefined {
+  const match = GOOFISH_ITEM_PATTERN.exec(link.trim());
+  return match?.[1];
+}
+
+/**
+ * D-13 downgrade: reference retrieval is manual. Links are validated as
+ * goofish item URLs (item id extracted for display); the price is typed
+ * in by the human and used as the reference median. No live search is
+ * attempted — see docs/operations/reference-search-spike-stage5.md.
+ */
+export function buildReferenceSummary(links: string[], referencePriceMinor?: number): ListingReferenceSummary {
+  const cleanLinks = links.map((link) => link.trim()).filter(Boolean).slice(0, 3);
+  const itemIds: string[] = [];
+  for (const link of cleanLinks) {
+    const itemId = parseGoofishItemId(link);
+    if (itemId && !itemIds.includes(itemId)) itemIds.push(itemId);
+  }
+  return {
+    source: 'manual',
+    links: cleanLinks,
+    itemIds,
+    ...(referencePriceMinor !== undefined ? { referencePriceMinor, medianMinor: referencePriceMinor } : {}),
+    count: cleanLinks.length,
+    capturedAt: new Date().toISOString(),
+  };
+}
+
+export function sanitizeListingCopy(value: string): { text: string; replaced: string[] } {
+  let text = value;
+  const replaced: string[] = [];
+  for (const [pattern, replacement] of BANNED_COPY_REPLACEMENTS) {
+    // Global regexes are stateful (lastIndex); reset before each test.
+    pattern.lastIndex = 0;
+    if (pattern.test(text)) {
+      replaced.push(pattern.source);
+      pattern.lastIndex = 0;
+      text = text.replace(pattern, replacement);
+    }
+  }
+  return { text, replaced };
+}
+
+/** Extract the generated JSON object from a model reply (fenced or bare). */
+export function parseGeneratedCopy(raw: string): Record<string, unknown> | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  const candidate = fenced?.[1]?.trim() ?? trimmed;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start < 0 || end <= start) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(candidate.slice(start, end + 1));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function priceDeviationRatio(priceMinor: number, medianMinor: number): number {
+  if (medianMinor <= 0) return 0;
+  return Math.abs(priceMinor - medianMinor) / medianMinor;
+}
+
+export function priceDeviationWarnings(priceMinor: number | undefined, medianMinor: number | undefined): string[] {
+  if (priceMinor === undefined || medianMinor === undefined || medianMinor <= 0) return [];
+  const ratio = priceDeviationRatio(priceMinor, medianMinor);
+  if (ratio > AUTO_LISTING_PRICE_BLOCK_RATIO) return [`定价偏离参考价中位数 ${(ratio * 100).toFixed(0)}%，超过 ±50%，发布时需要二次确认`];
+  if (ratio > AUTO_LISTING_PRICE_WARN_RATIO) return [`定价偏离参考价中位数 ${(ratio * 100).toFixed(0)}%，超过 ±30%，请核对后再发布`];
+  return [];
+}
+
+function clampToRange(priceMinor: number, min?: number, max?: number): { price: number; clamped: boolean } {
+  if (min !== undefined && priceMinor < min) return { price: min, clamped: true };
+  if (max !== undefined && priceMinor > max) return { price: max, clamped: true };
+  return { price: priceMinor, clamped: false };
+}
+
+function toMinorYuan(minor: number): string {
+  return `¥${(minor / 100).toFixed(2)}`;
+}
+
+export class ListingDraftService {
+  constructor(
+    private readonly store: Store,
+    private readonly products: ProductService,
+    private readonly publisher: ProductPublishService,
+    private readonly resolveModelClient: (adminId: string, accountId: string) => Promise<ModelClient | undefined>,
+    private readonly audit: (input: { actorId: string; action: string; targetRef?: string; requestId: string; traceId: string; payload: unknown; accountId?: string }) => Promise<string>,
+    private readonly objectStorage: ObjectStorage,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  async generate(input: ListingDraftGenerateInput): Promise<ListingDraftView> {
+    const prompt = normalizePrompt(input);
+    let referenceSummary: ListingReferenceSummary | undefined;
+    if (prompt.referenceLinks?.length || prompt.referencePriceMinor !== undefined) {
+      referenceSummary = buildReferenceSummary(prompt.referenceLinks ?? [], prompt.referencePriceMinor);
+    }
+    let draft: ListingDraftRecord;
+    try {
+      draft = await this.store.createListingDraft({ adminId: input.adminId, accountId: input.accountId, prompt, referenceSummary });
+    } catch (error) {
+      throw mapListingStoreError(error);
+    }
+    const images: ListingDraftImageRecord[] = [];
+    const imagesInput = input.images ?? [];
+    try {
+      for (let index = 0; index < imagesInput.length; index++) {
+        images.push(await this.storeOwnImage(input, draft, imagesInput[index], index));
+      }
+    } catch (error) {
+      await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { status: 'failed', errorCode: 'LISTING_IMAGE_UPLOAD_FAILED', errorMessage: error instanceof Error ? error.message : '图片保存失败' } });
+      throw error instanceof ServiceError ? error : new ServiceError(502, 'LISTING_IMAGE_UPLOAD_FAILED', '自有图保存失败，请重试');
+    }
+    await this.audit({ actorId: input.adminId, action: 'listing.draft.created', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: input.accountId, payload: { promptText: prompt.promptText, imageMode: prompt.imageMode, imageCount: images.length, hasReference: Boolean(referenceSummary) } });
+    return { draft, images };
+  }
+
+  private async storeOwnImage(input: ListingDraftGenerateInput, draft: ListingDraftRecord, image: ListingDraftImageInput, index: number): Promise<ListingDraftImageRecord> {
+    const filename = image.filename.trim().slice(0, 180) || `image-${index + 1}`;
+    const contentType = image.contentType.trim().toLowerCase();
+    if (!/^image\/(jpeg|jpg|png|gif|webp)$/i.test(contentType)) throw new ServiceError(422, 'VALIDATION_FAILED', `第 ${index + 1} 张图不是支持的图片格式（jpeg/png/gif/webp）`);
+    const data = Buffer.from(image.dataBase64.replace(/\s+/g, ''), 'base64');
+    if (data.length === 0 || data.length > AUTO_LISTING_MAX_IMAGE_BYTES) throw new ServiceError(422, 'VALIDATION_FAILED', `第 ${index + 1} 张图大小不合法（须在 10MB 以内）`);
+    const checksum = createHash('sha256').update(data).digest('hex');
+    const extension = contentType.split('/')[1] === 'jpeg' ? 'jpg' : contentType.split('/')[1];
+    const storageKey = `auto-listing/${draft.id}/${index}-${checksum.slice(0, 12)}.${extension}`;
+    await this.objectStorage.putObject({ key: storageKey, body: data, contentType });
+    return this.store.addListingDraftImage({ adminId: input.adminId, draftId: draft.id, storageKey, source: 'own', isCover: index === 0, checksum, mimeType: contentType, sortOrder: index });
+  }
+
+  /** Worker entry: run one generation pass for a draft in 'generating'. */
+  async processGeneration(draftId: string): Promise<ListingDraftRecord> {
+    const draft = await this.findGeneratingDraft(draftId);
+    if (!draft) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    const client = await this.resolveModelClient(draft.adminId, draft.accountId);
+    if (!client) return this.failDraft(draft, 'MODEL_PROVIDER_NOT_CONFIGURED', '请先在配置页设置当前账号的模型 Provider');
+    const generated = await this.callModelWithRetry(client, draft);
+    if (!generated) return this.failDraft(draft, 'MODEL_PROVIDER_EMPTY', '模型未返回可用文案，请重试生成');
+    const warnings: string[] = [];
+    const prompt = draft.prompt;
+    // Title: <=30 chars, banned-word sanitized, duplicate-title warning.
+    let title = String(generated.title ?? '').trim();
+    const titleSanitized = sanitizeListingCopy(title);
+    if (titleSanitized.replaced.length > 0) warnings.push(`标题含绝对化用语，已替换：${titleSanitized.replaced.join('、')}`);
+    title = titleSanitized.text.slice(0, 30);
+    if (!title) return this.failDraft(draft, 'MODEL_PROVIDER_EMPTY', '模型未返回可用标题，请重试生成');
+    // Description: <=2000 chars, banned-word sanitized.
+    let description = String(generated.description ?? '').trim();
+    const descriptionSanitized = sanitizeListingCopy(description);
+    if (descriptionSanitized.replaced.length > 0) warnings.push(`描述含绝对化用语，已替换：${descriptionSanitized.replaced.join('、')}`);
+    description = descriptionSanitized.text.slice(0, 2000);
+    if (!description) return this.failDraft(draft, 'MODEL_PROVIDER_EMPTY', '模型未返回可用描述，请重试生成');
+    // Selling points: 3-5, each grounded in the prompt; no invented facts.
+    const sellingPoints = (Array.isArray(generated.sellingPoints) ? generated.sellingPoints : []).map((point) => sanitizeListingCopy(String(point ?? '').trim()).text).filter(Boolean).slice(0, 5);
+    // Price: integer cents, clamped into the user's range when given.
+    let priceMinor = Number(generated.priceMinor);
+    if (!Number.isSafeInteger(priceMinor) || priceMinor <= 0) return this.failDraft(draft, 'MODEL_PROVIDER_EMPTY', '模型未返回合法价格，请重试生成');
+    const clamped = clampToRange(priceMinor, prompt.priceRangeMinMinor, prompt.priceRangeMaxMinor);
+    if (clamped.clamped) warnings.push(`模型建议价超出你给的价格区间，已按区间边界调整为 ${toMinorYuan(clamped.price)}`);
+    priceMinor = clamped.price;
+    let originalPriceMinor = generated.originalPriceMinor === undefined || generated.originalPriceMinor === null ? undefined : Number(generated.originalPriceMinor);
+    if (originalPriceMinor !== undefined && (!Number.isSafeInteger(originalPriceMinor) || originalPriceMinor < priceMinor)) originalPriceMinor = undefined;
+    const priceReason = String(generated.priceReason ?? '').trim().slice(0, 500) || undefined;
+    // Duplicate-title warning against this account's existing products.
+    const duplicateTitle = await this.findDuplicateTitle(draft.adminId, draft.accountId, title);
+    if (duplicateTitle) warnings.push(`标题与已有商品“${duplicateTitle}”重复，请修改后发布，避免重复铺货`);
+    // Price deviation vs the manual reference median.
+    warnings.push(...priceDeviationWarnings(priceMinor, draft.referenceSummary?.medianMinor));
+    if (prompt.imageMode !== 'own') warnings.push('AI 生图为 M2 功能，当前草稿仅支持自有图；请上传实拍图后再发布');
+    if (!draft.referenceSummary) warnings.push('未填参考价，定价无市场对照；建议粘贴 1–3 条类似商品链接并填写参考价');
+    const updated = await this.store.updateListingDraft({
+      adminId: draft.adminId,
+      draftId: draft.id,
+      patch: {
+        title,
+        sellingPoints,
+        description,
+        priceMinor,
+        originalPriceMinor,
+        priceReason,
+        warnings,
+        status: 'draft',
+        errorCode: null,
+        errorMessage: null,
+        claimedAt: null,
+      },
+    });
+    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    await this.audit({ actorId: draft.adminId, action: 'listing.draft.generated', targetRef: draft.id, requestId: `auto-listing-${draft.id}`, traceId: `auto-listing-${draft.id}`, accountId: draft.accountId, payload: { generationVersion: draft.generationVersion, title, priceMinor, warnings } });
+    return updated;
+  }
+
+  private async callModelWithRetry(client: ModelClient, draft: ListingDraftRecord): Promise<Record<string, unknown> | undefined> {
+    const reference = draft.referenceSummary;
+    const userPrompt = [
+      `商品提示：${draft.prompt.promptText}`,
+      draft.prompt.name ? `品名：${draft.prompt.name}` : '',
+      draft.prompt.categoryHint ? `品类提示：${draft.prompt.categoryHint}` : '',
+      draft.prompt.condition ? `成色：${draft.prompt.condition}` : '',
+      draft.prompt.sellingPoints?.length ? `用户给的卖点：${draft.prompt.sellingPoints.join('、')}` : '',
+      draft.prompt.priceRangeMinMinor !== undefined || draft.prompt.priceRangeMaxMinor !== undefined ? `价格区间：${draft.prompt.priceRangeMinMinor ?? ''}–${draft.prompt.priceRangeMaxMinor ?? ''}（分）` : '',
+      reference?.medianMinor !== undefined ? `参考价：类似商品 ${reference.count} 件，中位数 ${reference.medianMinor} 分（人工填写）` : '参考价：无（用户未填）',
+      draft.prompt.stock !== undefined ? `库存：${draft.prompt.stock}` : '',
+    ].filter(Boolean).join('\n');
+    const messages = [
+      {
+        role: 'system' as const,
+        content: '你是闲鱼商品文案编辑。只输出 JSON，不要解释过程。\n铁律：\n1. 只写用户提供的事实，不虚构品牌、型号、参数、成色、配件、保修与发货时效；不确定的写“以实物为准”或留空，不许编。\n2. 标题 ≤30 字，不堆砌关键词，不用“全网最低/第一/正品保证”等绝对化用语。\n3. 描述 ≤2000 字，分段：商品概况 / 成色与瑕疵（有瑕疵必须写）/ 配件清单 / 适用场景 / 发货与售后。\n4. 价格建议必须给出来源（用户区间 / 参考价中位数），偏离参考价中位数 ±30% 以上要在 priceReason 里说明。\n5. 输出 JSON 字段：title, sellingPoints(3-5条), description, priceMinor(整数分), originalPriceMinor?, priceReason。',
+      },
+      { role: 'user' as const, content: userPrompt },
+    ];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let result: { content: string };
+      try {
+        result = await client.complete({ messages });
+      } catch {
+        return undefined;
+      }
+      const parsed = parseGeneratedCopy(result.content);
+      if (parsed && typeof parsed.title === 'string' && typeof parsed.description === 'string') return parsed;
+    }
+    return undefined;
+  }
+
+  private async findGeneratingDraft(draftId: string): Promise<ListingDraftRecord | undefined> {
+    // The worker passes only the id; the draft's own adminId scopes the read.
+    const candidates = await this.store.listGeneratingListingDrafts(100);
+    return candidates.find((draft) => draft.id === draftId);
+  }
+
+  private async findDuplicateTitle(adminId: string, accountId: string, title: string): Promise<string | undefined> {
+    const normalized = normalizeProductCatalogSearchText(title);
+    if (!normalized) return undefined;
+    const listed = await this.products.list(adminId, { accountId, page: 1, pageSize: 100 });
+    const hit = listed.items.find((product) => normalizeProductCatalogSearchText(product.title) === normalized);
+    return hit?.title;
+  }
+
+  private async failDraft(draft: ListingDraftRecord, errorCode: string, errorMessage: string): Promise<ListingDraftRecord> {
+    const updated = await this.store.updateListingDraft({ adminId: draft.adminId, draftId: draft.id, patch: { status: 'failed', errorCode, errorMessage, claimedAt: null } });
+    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    await this.audit({ actorId: draft.adminId, action: 'listing.draft.generation_failed', targetRef: draft.id, requestId: `auto-listing-${draft.id}`, traceId: `auto-listing-${draft.id}`, accountId: draft.accountId, payload: { errorCode, errorMessage } });
+    return updated;
+  }
+
+  async regenerateCopy(input: { adminId: string; draftId: string; requestId: string; traceId: string }): Promise<ListingDraftRecord> {
+    const draft = await this.requireDraft(input.adminId, input.draftId);
+    if (draft.status !== 'draft' && draft.status !== 'failed') throw new ServiceError(409, 'DRAFT_NOT_REGENERABLE', '只有待确认或生成失败的草稿可以重新生成文案');
+    const updated = await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { status: 'generating', generationVersion: draft.generationVersion + 1, errorCode: null, errorMessage: null, claimedAt: null } });
+    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    await this.audit({ actorId: input.adminId, action: 'listing.draft.regenerate_copy', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: draft.accountId, payload: { generationVersion: updated.generationVersion } });
+    return updated;
+  }
+
+  async updateReference(input: { adminId: string; draftId: string; links: string[]; referencePriceMinor?: number; requestId: string; traceId: string }): Promise<ListingDraftRecord> {
+    const draft = await this.requireDraft(input.adminId, input.draftId);
+    if (draft.status !== 'draft' && draft.status !== 'generating' && draft.status !== 'failed') throw new ServiceError(409, 'DRAFT_NOT_EDITABLE', '当前状态的草稿不能修改参考信息');
+    if (!Array.isArray(input.links) || input.links.length > 3) throw new ServiceError(422, 'VALIDATION_FAILED', '参考链接最多 3 条');
+    for (const link of input.links) {
+      if (!parseGoofishItemId(link)) throw new ServiceError(422, 'VALIDATION_FAILED', `参考链接不是有效的闲鱼商品链接：${link.slice(0, 80)}`);
+    }
+    if (input.referencePriceMinor !== undefined && (!Number.isSafeInteger(input.referencePriceMinor) || input.referencePriceMinor <= 0)) throw new ServiceError(422, 'VALIDATION_FAILED', '参考价必须是大于 0 的整数分');
+    const referenceSummary = buildReferenceSummary(input.links, input.referencePriceMinor);
+    const warnings = draft.warnings.filter((warning) => !warning.startsWith('定价偏离参考价') && warning !== '未填参考价，定价无市场对照；建议粘贴 1–3 条类似商品链接并填写参考价');
+    warnings.push(...priceDeviationWarnings(draft.priceMinor, referenceSummary.medianMinor));
+    if (!referenceSummary.medianMinor) warnings.push('未填参考价，定价无市场对照；建议粘贴 1–3 条类似商品链接并填写参考价');
+    const updated = await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { referenceSummary, warnings } });
+    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    await this.audit({ actorId: input.adminId, action: 'listing.draft.reference_updated', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: draft.accountId, payload: { links: referenceSummary.links, itemIds: referenceSummary.itemIds, referencePriceMinor: referenceSummary.referencePriceMinor } });
+    return updated;
+  }
+
+  async updateDraft(input: { adminId: string; draftId: string; expectedGenerationVersion: number; patch: { title?: string; sellingPoints?: string[]; description?: string; priceMinor?: number; originalPriceMinor?: number; priceReason?: string; categoryCode?: string }; imagePatch?: { imageId: string; isCover?: boolean; sortOrder?: number }; requestId: string; traceId: string }): Promise<ListingDraftView> {
+    const draft = await this.requireDraft(input.adminId, input.draftId);
+    if (draft.status !== 'draft') throw new ServiceError(409, 'DRAFT_NOT_EDITABLE', '只有待确认的草稿可以编辑');
+    if (!Number.isSafeInteger(input.expectedGenerationVersion) || input.expectedGenerationVersion < 1) throw new ServiceError(422, 'VALIDATION_FAILED', 'expectedGenerationVersion must be a positive integer');
+    const patch = normalizeDraftPatch(input.patch);
+    let updated: ListingDraftRecord | undefined;
+    try {
+      updated = await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, expectedGenerationVersion: input.expectedGenerationVersion, patch: { ...patch, warnings: recomputeWarnings(draft, patch) } });
+    } catch (error) {
+      if (error instanceof Error && error.message === 'LISTING_DRAFT_VERSION_CONFLICT') throw new ServiceError(409, 'DRAFT_VERSION_CONFLICT', '草稿已被他人或新一轮生成修改，请刷新后重试');
+      throw error;
+    }
+    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    if (input.imagePatch) {
+      const image = await this.store.updateListingDraftImage({ adminId: input.adminId, draftId: draft.id, imageId: input.imagePatch.imageId, patch: { isCover: input.imagePatch.isCover, sortOrder: input.imagePatch.sortOrder } });
+      if (!image) throw new ServiceError(404, 'NOT_FOUND', 'listing draft image not found');
+      if (input.imagePatch.isCover) {
+        for (const other of await this.store.listListingDraftImages(input.adminId, draft.id)) {
+          if (other.id !== image.id && other.isCover) await this.store.updateListingDraftImage({ adminId: input.adminId, draftId: draft.id, imageId: other.id, patch: { isCover: false } });
+        }
+      }
+    }
+    await this.audit({ actorId: input.adminId, action: 'listing.draft.updated', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: draft.accountId, payload: { generationVersion: updated.generationVersion, fields: Object.keys(patch) } });
+    return { draft: updated, images: await this.store.listListingDraftImages(input.adminId, draft.id) };
+  }
+
+  async archiveDraft(input: { adminId: string; draftId: string; requestId: string; traceId: string }): Promise<ListingDraftRecord> {
+    const draft = await this.requireDraft(input.adminId, input.draftId);
+    if (draft.status !== 'generating' && draft.status !== 'draft' && draft.status !== 'failed') throw new ServiceError(409, 'DRAFT_NOT_ARCHIVABLE', '当前状态的草稿不能归档');
+    const updated = await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { status: 'archived' } });
+    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    await this.audit({ actorId: input.adminId, action: 'listing.draft.archived', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: draft.accountId, payload: { fromStatus: draft.status } });
+    return updated;
+  }
+
+  async getDraft(input: { adminId: string; draftId: string }): Promise<ListingDraftView> {
+    const draft = await this.requireDraft(input.adminId, input.draftId);
+    return { draft, images: await this.store.listListingDraftImages(input.adminId, draft.id) };
+  }
+
+  async listDrafts(adminId: string, query: ListingDraftListQuery): Promise<{ items: ListingDraftRecord[]; page: number; pageSize: number; total: number; totalPages: number }> {
+    if (query.accountId && (!UUID_PATTERN.test(query.accountId) || !(await this.store.hasAccountScope(adminId, query.accountId)))) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
+    return this.store.listListingDrafts(adminId, query);
+  }
+
+  async getDraftImageDataUrl(input: { adminId: string; draftId: string; imageId: string }): Promise<{ dataUrl: string; mimeType: string }> {
+    const draft = await this.requireDraft(input.adminId, input.draftId);
+    const images = await this.store.listListingDraftImages(input.adminId, draft.id);
+    const image = images.find((candidate) => candidate.id === input.imageId);
+    if (!image) throw new ServiceError(404, 'NOT_FOUND', 'listing draft image not found');
+    if (image.source === 'reference' || !image.storageKey) throw new ServiceError(409, 'REFERENCE_IMAGE_BLOCKED', '参考图不能查看为上架图');
+    const object = await this.objectStorage.getObject(image.storageKey);
+    if (!object) throw new ServiceError(502, 'LISTING_IMAGE_UNAVAILABLE', '草稿图片已丢失，请重新上传');
+    return { dataUrl: `data:${image.mimeType ?? 'image/jpeg'};base64,${Buffer.from(object.body).toString('base64')}`, mimeType: image.mimeType ?? 'image/jpeg' };
+  }
+
+  /**
+   * Human-confirmed publish (M1). The ONLY path from a draft to Xianyu.
+   * Guards run before any MTOP call; on any guard failure the draft goes
+   * back to 'draft' with the error recorded (nothing is half-published).
+   */
+  async publish(input: ListingDraftPublishInput): Promise<ListingDraftPublishResult> {
+    const draft = await this.requireDraft(input.adminId, input.draftId);
+    if (draft.status === 'published') {
+      throw new ServiceError(409, 'DRAFT_ALREADY_PUBLISHED', '该草稿已发布', { itemId: draft.externalProductRef, itemUrl: draft.externalProductRef ? `https://www.goofish.com/item?id=${encodeURIComponent(draft.externalProductRef)}` : undefined, productId: draft.publishProductId });
+    }
+    const claimed = await this.store.claimListingDraftForPublish(input.adminId, input.draftId);
+    if (!claimed) {
+      if (draft.status === 'publishing') throw new ServiceError(409, 'DRAFT_PUBLISHING', '该草稿正在发布中，请稍候再试');
+      throw new ServiceError(409, 'DRAFT_NOT_READY', `当前状态（${draft.status}）的草稿不能发布`);
+    }
+    const revert = async (errorCode: string, errorMessage: string) => {
+      await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { status: 'draft', errorCode, errorMessage } });
+    };
+    let published: { product: { id: string }; itemId: string; itemUrl: string };
+    let publishImages: Array<{ filename: string; contentType: string; data: Buffer }> = [];
+    try {
+      const images = await this.store.listListingDraftImages(input.adminId, draft.id);
+      const selected = input.imageIds ? images.filter((image) => input.imageIds!.includes(image.id)) : images;
+      if (input.imageIds && selected.length !== input.imageIds.length) throw new ServiceError(404, 'NOT_FOUND', 'listing draft image not found');
+      // D-12 hard block: a reference image can never enter a publish request.
+      if (selected.some((image) => image.source === 'reference')) throw new ServiceError(409, 'REFERENCE_IMAGE_BLOCKED', '参考图禁止上架：只能发布自有图或 AI 生成图');
+      const publishable = selected.filter((image) => image.source === 'own' || image.source === 'ai');
+      if (publishable.length < 1 || publishable.length > AUTO_LISTING_MAX_IMAGES) throw new ServiceError(422, 'VALIDATION_FAILED', '发布至少需要 1 张自有图或 AI 生成图（最多 9 张）');
+      if (!draft.title?.trim() || !draft.description?.trim() || !draft.priceMinor || draft.priceMinor <= 0) throw new ServiceError(422, 'VALIDATION_FAILED', '草稿标题、描述与价格不完整，无法发布');
+      // D-15: daily cap 10/account/day (UTC day).
+      const dayStart = new Date(this.now());
+      dayStart.setUTCHours(0, 0, 0, 0);
+      const publishedToday = await this.store.countListingDraftsPublishedSince(input.adminId, draft.accountId, dayStart.toISOString());
+      if (publishedToday >= AUTO_LISTING_DAILY_LIMIT) throw new ServiceError(409, 'DAILY_LIMIT_REACHED', `今日自动上架已达上限 ${AUTO_LISTING_DAILY_LIMIT} 件，请明天再发布`);
+      // D-15: publish interval >= 60s/account.
+      const lastPublishAt = await this.store.getLastListingPublishAt(input.adminId, draft.accountId);
+      if (lastPublishAt) {
+        const elapsedMs = this.now() - Date.parse(lastPublishAt);
+        if (elapsedMs < AUTO_LISTING_MIN_PUBLISH_INTERVAL_MS) {
+          const retryAfterSeconds = Math.ceil((AUTO_LISTING_MIN_PUBLISH_INTERVAL_MS - elapsedMs) / 1000);
+          throw new ServiceError(409, 'PUBLISH_TOO_SOON', `发布间隔不足 60 秒，请 ${retryAfterSeconds} 秒后再试`, { retryAfterSeconds });
+        }
+      }
+      // D-15: price deviation +-50% hard block (unless the human confirms).
+      const medianMinor = draft.referenceSummary?.medianMinor;
+      if (medianMinor !== undefined && priceDeviationRatio(draft.priceMinor, medianMinor) > AUTO_LISTING_PRICE_BLOCK_RATIO && !input.confirmPriceDeviation) {
+        throw new ServiceError(409, 'PRICE_DEVIATION_BLOCKED', `定价偏离参考价中位数超过 ±50%（${toMinorYuan(draft.priceMinor)} vs 参考 ${toMinorYuan(medianMinor)}），请确认价格无误后勾选二次确认再发布`, { priceMinor: draft.priceMinor, medianMinor });
+      }
+      // Load image bytes from object storage (own/ai only — reference rows have no storage key by the migration CHECK).
+      publishImages = [];
+      for (const image of publishable) {
+        const object = await this.objectStorage.getObject(image.storageKey!);
+        if (!object) throw new ServiceError(502, 'LISTING_IMAGE_UNAVAILABLE', '草稿图片已丢失，请重新上传');
+        publishImages.push({ filename: `auto-listing-${image.sortOrder + 1}`, contentType: image.mimeType ?? 'image/jpeg', data: Buffer.from(object.body) });
+      }
+      const prompt = draft.prompt;
+      // MTOP 429 pause (D-05, 30 min/account) is enforced inside
+      // XianyuMtopClient.callApi for the publish API; a paused account
+      // fails here with the circuit error and the draft stays editable.
+      published = await this.publisher.publish({
+        adminId: input.adminId,
+        accountId: draft.accountId,
+        title: draft.title,
+        description: draft.description,
+        categoryCode: input.categoryCode ?? draft.categoryCode,
+        priceMinor: draft.priceMinor,
+        originalPriceMinor: draft.originalPriceMinor,
+        postageMode: input.postageMode ?? parsePostageMode(prompt.postageMode),
+        postageMinor: input.postageMinor ?? prompt.postageMinor,
+        location: parseLocationLabel(prompt.location),
+        specOverrides: input.specOverrides,
+        images: publishImages,
+        requestId: input.requestId,
+        traceId: input.traceId,
+      });
+    } catch (error) {
+      // Nothing reached Xianyu before publisher.publish(); if publish()
+      // itself threw, the draft goes back to editable 'draft'.
+      await revert(error instanceof ServiceError ? error.code : 'XIANYU_PUBLISH_FAILED', error instanceof Error ? error.message : '发布失败');
+      throw error;
+    }
+    // Publish succeeded on Xianyu: record it. This update runs outside the
+    // revert above — a published item must never be rolled back to 'draft'.
+    const publishedAt = new Date(this.now()).toISOString();
+    const updated = await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { status: 'published', publishProductId: published.product.id, externalProductRef: published.itemId, publishedAt, errorCode: null, errorMessage: null } });
+    if (!updated) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    await this.audit({ actorId: input.adminId, action: 'listing.draft.published', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: draft.accountId, payload: { productId: published.product.id, itemId: published.itemId, itemUrl: published.itemUrl, priceMinor: draft.priceMinor, imageCount: publishImages.length, generationVersion: draft.generationVersion } });
+    return { draft: updated, productId: published.product.id, itemId: published.itemId, itemUrl: published.itemUrl, priceMinor: draft.priceMinor, imageCount: publishImages.length };
+  }
+
+  private async requireDraft(adminId: string, draftId: string): Promise<ListingDraftRecord> {
+    if (!UUID_PATTERN.test(draftId)) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    const draft = await this.store.getListingDraft(adminId, draftId);
+    if (!draft) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    return draft;
+  }
+}
+
+function normalizePrompt(input: ListingDraftGenerateInput): ListingPrompt {
+  if (!UUID_PATTERN.test(input.accountId)) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required');
+  const promptText = input.promptText.trim();
+  if (!promptText) throw new ServiceError(422, 'VALIDATION_FAILED', '商品提示不能为空');
+  if (promptText.length > 1000) throw new ServiceError(422, 'VALIDATION_FAILED', '商品提示不能超过 1000 字');
+  if (input.imageMode !== 'own' && input.imageMode !== 'ai' && input.imageMode !== 'mixed') throw new ServiceError(422, 'VALIDATION_FAILED', 'imageMode must be own, ai or mixed');
+  if (input.images && input.images.length > AUTO_LISTING_MAX_IMAGES) throw new ServiceError(422, 'VALIDATION_FAILED', '自有图最多 9 张');
+  if (input.referenceLinks && input.referenceLinks.length > 3) throw new ServiceError(422, 'VALIDATION_FAILED', '参考链接最多 3 条');
+  for (const link of input.referenceLinks ?? []) {
+    if (!parseGoofishItemId(link)) throw new ServiceError(422, 'VALIDATION_FAILED', `参考链接不是有效的闲鱼商品链接：${link.slice(0, 80)}`);
+  }
+  if (input.referencePriceMinor !== undefined && (!Number.isSafeInteger(input.referencePriceMinor) || input.referencePriceMinor <= 0)) throw new ServiceError(422, 'VALIDATION_FAILED', '参考价必须是大于 0 的整数分');
+  if (input.priceRangeMinMinor !== undefined && (!Number.isSafeInteger(input.priceRangeMinMinor) || input.priceRangeMinMinor <= 0)) throw new ServiceError(422, 'VALIDATION_FAILED', '价格区间下限必须是大于 0 的整数分');
+  if (input.priceRangeMaxMinor !== undefined && (!Number.isSafeInteger(input.priceRangeMaxMinor) || input.priceRangeMaxMinor <= 0)) throw new ServiceError(422, 'VALIDATION_FAILED', '价格区间上限必须是大于 0 的整数分');
+  if (input.priceRangeMinMinor !== undefined && input.priceRangeMaxMinor !== undefined && input.priceRangeMinMinor > input.priceRangeMaxMinor) throw new ServiceError(422, 'VALIDATION_FAILED', '价格区间下限不能大于上限');
+  if (input.stock !== undefined && (!Number.isSafeInteger(input.stock) || input.stock < 1)) throw new ServiceError(422, 'VALIDATION_FAILED', '库存必须是大于 0 的整数');
+  if (input.postageMinor !== undefined && (!Number.isSafeInteger(input.postageMinor) || input.postageMinor < 0)) throw new ServiceError(422, 'VALIDATION_FAILED', '邮费必须是大于等于 0 的整数分');
+  return {
+    promptText,
+    ...(input.name?.trim() ? { name: input.name.trim().slice(0, 100) } : {}),
+    ...(input.categoryHint?.trim() ? { categoryHint: input.categoryHint.trim().slice(0, 100) } : {}),
+    ...(input.condition?.trim() ? { condition: input.condition.trim().slice(0, 50) } : {}),
+    ...(input.sellingPoints?.length ? { sellingPoints: input.sellingPoints.map((point) => point.trim()).filter(Boolean).slice(0, 10) } : {}),
+    ...(input.priceRangeMinMinor !== undefined ? { priceRangeMinMinor: input.priceRangeMinMinor } : {}),
+    ...(input.priceRangeMaxMinor !== undefined ? { priceRangeMaxMinor: input.priceRangeMaxMinor } : {}),
+    ...(input.stock !== undefined ? { stock: input.stock } : {}),
+    ...(input.postageMode?.trim() ? { postageMode: input.postageMode.trim() } : {}),
+    ...(input.postageMinor !== undefined ? { postageMinor: input.postageMinor } : {}),
+    ...(input.location?.trim() ? { location: input.location.trim().slice(0, 200) } : {}),
+    imageMode: input.imageMode,
+    ...(input.referenceLinks?.length ? { referenceLinks: input.referenceLinks } : {}),
+    ...(input.referencePriceMinor !== undefined ? { referencePriceMinor: input.referencePriceMinor } : {}),
+  };
+}
+
+function normalizeDraftPatch(patch: { title?: string; sellingPoints?: string[]; description?: string; priceMinor?: number; originalPriceMinor?: number; priceReason?: string; categoryCode?: string }): Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode'>> {
+  const out: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode'>> = {};
+  if (patch.title !== undefined) {
+    const title = patch.title.trim();
+    if (!title || title.length > 30) throw new ServiceError(422, 'VALIDATION_FAILED', '标题须在 1–30 字之间');
+    out.title = sanitizeListingCopy(title).text;
+  }
+  if (patch.sellingPoints !== undefined) {
+    if (!Array.isArray(patch.sellingPoints) || patch.sellingPoints.length > 10) throw new ServiceError(422, 'VALIDATION_FAILED', '卖点最多 10 条');
+    out.sellingPoints = patch.sellingPoints.map((point) => sanitizeListingCopy(String(point).trim()).text).filter(Boolean);
+  }
+  if (patch.description !== undefined) {
+    const description = patch.description.trim();
+    if (!description || description.length > 2000) throw new ServiceError(422, 'VALIDATION_FAILED', '描述须在 1–2000 字之间');
+    out.description = sanitizeListingCopy(description).text;
+  }
+  if (patch.priceMinor !== undefined) {
+    if (!Number.isSafeInteger(patch.priceMinor) || patch.priceMinor <= 0) throw new ServiceError(422, 'VALIDATION_FAILED', '价格必须是大于 0 的整数分');
+    out.priceMinor = patch.priceMinor;
+  }
+  if (patch.originalPriceMinor !== undefined) {
+    if (!Number.isSafeInteger(patch.originalPriceMinor) || patch.originalPriceMinor < 0) throw new ServiceError(422, 'VALIDATION_FAILED', '原价必须是大于等于 0 的整数分');
+    out.originalPriceMinor = patch.originalPriceMinor;
+  }
+  if (patch.priceReason !== undefined) out.priceReason = patch.priceReason.trim().slice(0, 500) || undefined;
+  if (patch.categoryCode !== undefined) out.categoryCode = patch.categoryCode.trim() || undefined;
+  return out;
+}
+
+function recomputeWarnings(draft: ListingDraftRecord, patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode'>>): string[] {
+  const kept = draft.warnings.filter((warning) => !warning.startsWith('定价偏离参考价'));
+  const priceMinor = patch.priceMinor ?? draft.priceMinor;
+  kept.push(...priceDeviationWarnings(priceMinor, draft.referenceSummary?.medianMinor));
+  return kept;
+}
+
+function parsePostageMode(value: string | undefined): 'free' | 'distance' | 'fixed' | 'none' {
+  if (value === 'distance' || value === 'fixed' || value === 'none') return value;
+  return 'free';
+}
+
+function parseLocationLabel(value: string | undefined): { area?: string } | undefined {
+  if (!value?.trim()) return undefined;
+  return { area: value.trim() };
+}
+
+export function mapListingStoreError(error: unknown): Error {
+  const code = error instanceof Error ? error.message : String(error);
+  if (code === 'ACCOUNT_SCOPE_FORBIDDEN') return new ServiceError(403, 'FORBIDDEN', 'account scope required');
+  if (code === 'LISTING_DRAFT_VERSION_CONFLICT') return new ServiceError(409, 'DRAFT_VERSION_CONFLICT', '草稿已被他人或新一轮生成修改，请刷新后重试');
+  if (code === 'LISTING_DRAFT_NOT_FOUND') return new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+  if (error instanceof ServiceError) return error;
+  throw error instanceof Error ? error : new Error(String(error));
+}

@@ -188,8 +188,95 @@ export interface ProductRecord {
   assets?: ProductAssetRecord[];
 }
 
-export interface XianyuProductItem {
-  externalProductRef: string;
+/** Stage 5 M1 (AUTO_LISTING_DESIGN §5): one generation = one draft row. */
+export type ListingDraftStatus = 'generating' | 'draft' | 'ready' | 'publishing' | 'published' | 'failed' | 'archived';
+export type ListingDraftImageSource = 'own' | 'ai' | 'reference';
+
+export interface ListingPrompt {
+  promptText: string;
+  name?: string;
+  categoryHint?: string;
+  condition?: string;
+  sellingPoints?: string[];
+  priceRangeMinMinor?: number;
+  priceRangeMaxMinor?: number;
+  stock?: number;
+  postageMode?: string;
+  postageMinor?: number;
+  location?: string;
+  imageMode: 'own' | 'ai' | 'mixed';
+  /** D-13 downgrade: manual reference links + manual reference price (no live search). */
+  referenceLinks?: string[];
+  referencePriceMinor?: number;
+}
+
+export interface ListingReferenceSummary {
+  /** 'manual' in M1 (D-13); a live provider would add its own source label here. */
+  source: 'manual';
+  links: string[];
+  itemIds: string[];
+  referencePriceMinor?: number;
+  medianMinor?: number;
+  count: number;
+  capturedAt: string;
+}
+
+export interface ListingDraftRecord {
+  id: string;
+  adminId: string;
+  accountId: string;
+  prompt: ListingPrompt;
+  title?: string;
+  sellingPoints?: string[];
+  description?: string;
+  priceMinor?: number;
+  originalPriceMinor?: number;
+  priceReason?: string;
+  categoryCode?: string;
+  referenceSummary?: ListingReferenceSummary;
+  warnings: string[];
+  status: ListingDraftStatus;
+  publishProductId?: string;
+  externalProductRef?: string;
+  publishedAt?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  generationVersion: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ListingDraftImageRecord {
+  id: string;
+  draftId: string;
+  storageKey?: string;
+  source: ListingDraftImageSource;
+  isCover: boolean;
+  sourceUrl?: string;
+  sourceSeller?: string;
+  generationPrompt?: string;
+  checksum?: string;
+  mimeType?: string;
+  sortOrder: number;
+  createdAt: string;
+}
+
+export interface ListingDraftListQuery {
+  accountId?: string;
+  status?: ListingDraftStatus;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface ListingDraftListResult {
+  items: ListingDraftRecord[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface XianyuProductItem {  externalProductRef: string;
   /** All stable item id candidates seen in the list card. */
   externalProductRefs?: string[];
   title: string;
@@ -1809,4 +1896,22 @@ export interface Store {
   countSharedTailscaleExitNodes(adminId: string, accountId: string, exitNodeIp: string): Promise<number>;
   upsertAccountProxy(input: UpsertAccountProxyInput): Promise<AccountProxyRecord>;
   recordAccountProxyCheck(input: RecordAccountProxyCheckInput): Promise<AccountProxyRecord | undefined>;
+  /** Stage 5 M1: auto-listing drafts (migration 086). All methods enforce the admin's account scope; get/list return undefined/empty outside scope. */
+  createListingDraft(input: { adminId: string; accountId: string; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord>;
+  getListingDraft(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined>;
+  listListingDrafts(adminId: string, query: ListingDraftListQuery): Promise<ListingDraftListResult>;
+  /** Drafts still waiting for generation, oldest first, for the worker. */
+  listGeneratingListingDrafts(limit: number): Promise<ListingDraftRecord[]>;
+  /** Atomically lease one 'generating' draft to a worker (claimed_at fencing, leaseMs). Returns false when already claimed or not generating. */
+  claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<boolean>;
+  updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null } }): Promise<ListingDraftRecord | undefined>;
+  /** Atomically move a 'draft' (or 'ready') draft to 'publishing'. Returns false when the draft is in any other status — this is the double-publish guard. */
+  claimListingDraftForPublish(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined>;
+  addListingDraftImage(input: { adminId: string; draftId: string; storageKey?: string; source: ListingDraftImageSource; isCover?: boolean; sourceUrl?: string; sourceSeller?: string; generationPrompt?: string; checksum?: string; mimeType?: string; sortOrder?: number }): Promise<ListingDraftImageRecord>;
+  listListingDraftImages(adminId: string, draftId: string): Promise<ListingDraftImageRecord[]>;
+  updateListingDraftImage(input: { adminId: string; draftId: string; imageId: string; patch: { isCover?: boolean; sortOrder?: number } }): Promise<ListingDraftImageRecord | undefined>;
+  /** Published-draft count for one account since dayStart (ISO), for the D-15 daily cap. */
+  countListingDraftsPublishedSince(adminId: string, accountId: string, dayStart: string): Promise<number>;
+  /** published_at of the most recent published draft for one account, for the ≥60s publish interval. */
+  getLastListingPublishAt(adminId: string, accountId: string): Promise<string | undefined>;
 }

@@ -7,6 +7,7 @@ import { RECORD_RETENTION_DAYS } from './record-retention-policy.js';
 import { ProductAutomationOrderRefreshWorker } from './product-automation-order-worker.js';
 import { ProductAutomationReminderWorker } from './product-automation-reminder-worker.js';
 import { AccountRiskAlertWorker } from './account-risk-alert-worker.js';
+import { AutoListingGenerationWorker } from './auto-listing-worker.js';
 
 const config = loadConfig();
 try {
@@ -55,6 +56,12 @@ const productAutomationOrderRefreshWorker = new ProductAutomationOrderRefreshWor
   onError: (error) => console.error('product automation order refresh worker poll failed', error),
 });
 const accountRiskAlertWorker = new AccountRiskAlertWorker(runtime.store, (error) => console.error('account risk alert worker poll failed', error));
+const autoListingGenerationWorker = new AutoListingGenerationWorker(runtime.store, runtime.autoListing, {
+  enabled: process.env.AUTO_LISTING_GENERATION_WORKER_ENABLED?.trim().toLowerCase() !== 'false',
+  pollMs: positiveNumber(process.env.AUTO_LISTING_GENERATION_WORKER_POLL_MS, 10_000),
+  batchSize: positiveNumber(process.env.AUTO_LISTING_GENERATION_WORKER_BATCH_SIZE, 5),
+  onError: (error) => console.error('auto listing generation worker poll failed', error),
+});
 console.log(`xianyu-agent-worker started; redis=${config.redisUrl ?? 'not_configured'} workerId=${workerId} repairMode=${runtime.autoReplyRepair.currentMode} recordRetentionDays=${RECORD_RETENTION_DAYS} recordCleanupPollMs=${recordCleanupPollMs} recordCleanupBatchSize=${recordCleanupBatchSize} outcomeReviewWorker=${outcomeReviewWorker ? 'enabled' : 'disabled'} productAutomationOrderRefreshWorker=${productAutomationOrderRefreshWorker ? 'enabled' : 'disabled'} productAutomationReminderWorker=${productAutomationReminderWorker ? 'enabled' : 'disabled'}`);
 worker.start();
 recordRetentionWorker.start();
@@ -63,6 +70,7 @@ productAutomationOrderRefreshWorker.start();
 runtime.paymentEventWorker.start();
 accountRiskAlertWorker.start();
 productAutomationReminderWorker.start();
+autoListingGenerationWorker.start();
 const shutdown = (signal: string) => {
   void (async () => {
     await outcomeReviewWorker?.stop();
@@ -71,6 +79,7 @@ const shutdown = (signal: string) => {
     await runtime.paymentEventWorker.stop();
     await accountRiskAlertWorker.stop();
     await productAutomationReminderWorker.stop();
+    await autoListingGenerationWorker.stop();
     await worker.stop();
     await runtime.modelProviderRuntime.close();
     await runtime.accountProxy.close();

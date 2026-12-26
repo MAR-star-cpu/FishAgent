@@ -14,6 +14,8 @@ import { ProductKnowledgeBaseModal } from './ProductKnowledgeBaseModal';
 import { XianyuDetailDrawer } from './XianyuDetailDrawer';
 import { buildAccountsReauthorizePath } from '../../accounts/reauthorize-intent';
 import { createMockProductAutomationApi, type ProductAutomationApi } from '../../product-automation/api';
+import { createMockAutoListingApi, type AutoListingApi } from '../auto-listing/api';
+import { AutoListingWizard } from '../auto-listing/AutoListingWizard';
 import { useProductAutomationController } from '../../product-automation/controller';
 import { AutomationDrawer } from '../../product-automation/components/AutomationDrawer';
 import { BatchAutomationDialog } from '../../product-automation/components/BatchAutomationDialog';
@@ -25,7 +27,7 @@ import './products.css';
 import '../../coupons/components/coupons.css';
 import '../../product-automation/product-automation.css';
 
-export interface ProductsPageProps { api?: ProductsApi; accountsApi?: AccountsApi; automationApi?: ProductAutomationApi; }
+export interface ProductsPageProps { api?: ProductsApi; accountsApi?: AccountsApi; automationApi?: ProductAutomationApi; autoListingApi?: AutoListingApi; }
 
 export function ProductsPage(props: ProductsPageProps) {
   const { currentAccountId, accountsLoading, accountsError } = useAccountContext();
@@ -33,9 +35,10 @@ export function ProductsPage(props: ProductsPageProps) {
   return <AccountProductsPage key={currentAccountId} {...props} accountId={currentAccountId} />;
 }
 
-function AccountProductsPage({ api: providedApi, automationApi: providedAutomationApi, accountId }: ProductsPageProps & { accountId: string }) {
+function AccountProductsPage({ api: providedApi, automationApi: providedAutomationApi, autoListingApi: providedAutoListingApi, accountId }: ProductsPageProps & { accountId: string }) {
   const api = useMemo(() => resolveRuntimeApi(providedApi, createMockProductsApi, 'PRODUCTS_API_NOT_PROVIDED'), [providedApi]);
   const automationApi = useMemo(() => resolveRuntimeApi(providedAutomationApi, createMockProductAutomationApi, 'PRODUCT_AUTOMATION_API_NOT_PROVIDED'), [providedAutomationApi]);
+  const autoListingApi = useMemo(() => resolveRuntimeApi(providedAutoListingApi, createMockAutoListingApi, 'AUTO_LISTING_API_NOT_PROVIDED'), [providedAutoListingApi]);
   const { currentAccount, accountsLoading, accountsError } = useAccountContext();
   const currentAccountId = accountId;
   const scopedAccountId = accountId;
@@ -51,6 +54,7 @@ function AccountProductsPage({ api: providedApi, automationApi: providedAutomati
   const [syncToast, setSyncToast] = useState<string | null>(null);
   const [autoReplyPendingId, setAutoReplyPendingId] = useState<string | undefined>();
   const [recycleBin, setRecycleBin] = useState(false);
+  const [autoListingOpen, setAutoListingOpen] = useState(false);
   const [managePendingId, setManagePendingId] = useState<string | undefined>();
   const [manageNotice, setManageNotice] = useState<string | null>(null);
   const [automationSummaries, setAutomationSummaries] = useState<Record<string, { label: string; detail: string; tone: 'ok' | 'warn' | 'muted' }>>({});
@@ -181,7 +185,7 @@ function AccountProductsPage({ api: providedApi, automationApi: providedAutomati
   return (
     <section className="page-stack products-domain" data-products-domain>
       <article className="card panel products-panel">
-        <ProductToolbar currentAccount={currentAccount} contextLoading={accountsLoading} contextError={accountsError} contextMissing={contextMissing} filters={controller.filters} phase={listPhase} syncing={controller.mutation.phase === 'saving'} selectedCount={selectedProductIds.length} onKeywordChange={controller.setKeyword} onStatusChange={(status) => controller.setFilters((previous) => ({ ...previous, status, page: 1 }))} onRefresh={recycleBin ? controller.loadDeleted : controller.reload} onSync={() => { if (currentAccountId) void controller.syncFromXianyu(currentAccountId); }} onCreate={() => { if (!currentAccountId) return; openProductEditor({ mode: 'create' }); }} onChooseAccount={() => { window.history.pushState({}, '', buildAccountsReauthorizePath()); window.dispatchEvent(new PopStateEvent('popstate')); }} onBatchConfigure={openBatchAutomation} onOpenRecycleBin={recycleBin ? exitRecycleBin : openRecycleBin} recycleBin={recycleBin} />
+        <ProductToolbar currentAccount={currentAccount} contextLoading={accountsLoading} contextError={accountsError} contextMissing={contextMissing} filters={controller.filters} phase={listPhase} syncing={controller.mutation.phase === 'saving'} selectedCount={selectedProductIds.length} onKeywordChange={controller.setKeyword} onStatusChange={(status) => controller.setFilters((previous) => ({ ...previous, status, page: 1 }))} onRefresh={recycleBin ? controller.loadDeleted : controller.reload} onSync={() => { if (currentAccountId) void controller.syncFromXianyu(currentAccountId); }} onCreate={() => { if (!currentAccountId) return; openProductEditor({ mode: 'create' }); }} onChooseAccount={() => { window.history.pushState({}, '', buildAccountsReauthorizePath()); window.dispatchEvent(new PopStateEvent('popstate')); }} onBatchConfigure={openBatchAutomation} onOpenRecycleBin={recycleBin ? exitRecycleBin : openRecycleBin} onOpenAutoListing={() => setAutoListingOpen(true)} recycleBin={recycleBin} />
         {recycleBin && <div className="products-recycle-bin-banner" role="status">回收站：这里只放本地删除的商品，闲鱼上的商品不受影响。恢复后回到原来的状态。</div>}
         {listPhase === 'success' && pageData && <ProductTable products={products} page={pageData.page} totalPages={pageData.totalPages} total={pageData.total} sortBy={controller.filters.sortBy ?? 'xianyuOrder'} sortOrder={controller.filters.sortOrder ?? 'asc'} onSortChange={(sortBy, sortOrder) => controller.setFilters((previous) => ({ ...previous, sortBy, sortOrder, page: 1 }))} onPageChange={(page) => controller.setFilters((previous) => ({ ...previous, page }))} onOpen={openProduct} onOpenXianyuDetail={openXianyuDetail} onOpenKnowledgeBase={openKnowledgeBase} selectedIds={selectedProductIds} onToggleSelected={(productId) => setSelectedProductIds((previous) => previous.includes(productId) ? previous.filter((id) => id !== productId) : [...previous, productId])} onToggleAll={(checked) => setSelectedProductIds(checked ? products.map((product) => product.id) : [])} onOpenAutomation={(productId) => { setAutomationNotice(null); openAutomation(productId); }} automationSummary={(product) => automationSummaries[product.id] ?? { label: '读取中...', detail: '正在读取规则', tone: 'muted' }} onToggleAutoReply={(product, enabled) => { setAutoReplyPendingId(product.id); void controller.setAutoReplyEnabled(product, enabled).finally(() => setAutoReplyPendingId((current) => current === product.id ? undefined : current)); }} autoReplyPendingId={autoReplyPendingId} onArchive={(product) => runManageAction(product, 'archive')} onDelete={(product) => runManageAction(product, 'delete')} onRestore={(product) => runManageAction(product, recycleBin ? 'restoreDeleted' : 'restore')} actionPendingId={managePendingId} recycleBin={recycleBin} />}
         <ProductListStateView phase={listPhase} error={listError} onRetry={recycleBin ? controller.loadDeleted : controller.reload} accountSelectionRequired={contextMissing} />
@@ -190,6 +194,7 @@ function AccountProductsPage({ api: providedApi, automationApi: providedAutomati
       {knowledgeBaseProductId && products.find((product) => product.id === knowledgeBaseProductId) && <ProductKnowledgeBaseModal product={products.find((product) => product.id === knowledgeBaseProductId)!} saving={controller.mutation.phase === 'saving'} error={controller.mutation.error} onClose={() => { setKnowledgeBaseProductId(undefined); controller.clearMutation(); }} onSave={async (knowledgeBase) => Boolean(await controller.updateKnowledgeBase(products.find((product) => product.id === knowledgeBaseProductId)!, knowledgeBase))} onGenerateFromConversations={(product) => controller.generateKnowledgeBaseFromConversations(product)} onOptimizeKnowledgeBase={(product) => controller.optimizeKnowledgeBase(product)} />}
       <XianyuDetailDrawer state={controller.xianyuDetail} onClose={controller.closeXianyuDetail} onRetry={() => controller.xianyuDetail.productId && controller.openXianyuDetail(controller.xianyuDetail.productId)} onSync={() => controller.xianyuDetail.productId && controller.syncXianyuDetail(controller.xianyuDetail.productId)} onChooseAccount={() => { window.history.pushState({}, '', buildAccountsReauthorizePath(currentAccountId)); window.dispatchEvent(new PopStateEvent('popstate')); }} />
       {drawer && <ProductDrawer mode={drawer.mode} accountId={currentAccountId} product={drawer.product} error={controller.mutation.error} saving={controller.mutation.phase === 'saving'} onClose={() => setDrawer(null)} onCreate={async (values) => Boolean(await controller.createDraft(values))} onUpdate={async (productId, patch, configVersion) => Boolean(await controller.updateDraft(productId, patch, configVersion))} onPublish={controller.publishProduct} previewProduct={controller.previewProduct} optimizeDescription={async (input) => controller.optimizeDescription({ accountId: currentAccountId ?? '', ...input })} />}
+      {autoListingOpen && <AutoListingWizard api={autoListingApi} accountId={currentAccountId} onClose={() => setAutoListingOpen(false)} onPublished={() => { setAutoListingOpen(false); void controller.reload(); }} />}
       {automationNotice && <Toast message={automationNotice} tone="success" onDismiss={() => setAutomationNotice(null)} />}
       {manageNotice && <Toast message={manageNotice} tone="success" onDismiss={() => setManageNotice(null)} />}
       {automationErrorToast && <Toast message={automationErrorToast} tone="error" onDismiss={() => setAutomationErrorToast(null)} />}

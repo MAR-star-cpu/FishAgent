@@ -62,6 +62,7 @@ import { conversationRefreshMode, messageRefreshMode } from './messages-loading-
 import { CouponAssetService } from './coupon-assets.js';
 import { ProductPublishService } from './product-publish.js';
 import { ProductKnowledgeBaseService } from './product-knowledge-base.js';
+import { ListingDraftService } from './auto-listing.js';
 import { classifyXianyuFailure } from './xianyu-account-health.js';
 import { PiSkillManager, PiSkillError } from './pi-skills.js';
 import { PaymentEventWorker } from './payment-event-worker.js';
@@ -92,6 +93,8 @@ export interface AppRuntime {
   products: ProductService;
   productPublisher: ProductPublishService;
   productKnowledgeBase: ProductKnowledgeBaseService;
+  /** Stage 5 M1: auto-listing drafts (prompt -> draft -> human confirm -> publish). */
+  autoListing: ListingDraftService;
   productAutomation: ProductAutomationService;
   productAutomationTrigger: ProductAutomationTrigger;
   productAutomationWorker: ProductAutomationWorker;
@@ -566,6 +569,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   };
   const productPublisher = new ProductPublishService(xianyu, products, resolveAccountModelClient, productAudit);
   const productKnowledgeBase = new ProductKnowledgeBaseService(store, products, resolveAccountModelClient, productAudit);
+  const autoListing = new ListingDraftService(store, products, productPublisher, resolveAccountModelClient, productAudit, objectStorage);
   const xianyuItemDetail = new XianyuItemDetailService(store, xianyu, objectStorage, async (input) => {
     const auditId = createId();
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
@@ -714,7 +718,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
   );
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
   const runtime: AppRuntime = {
-    config, store, auth, invites, accounts, accountProxy, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm, rateLimiter,
+    config, store, auth, invites, accounts, accountProxy, coupons, orders, orderDelivery, products, productPublisher, productKnowledgeBase, autoListing, productAutomation, productAutomationTrigger, productAutomationWorker, paymentEventWorker, productSync, credentials, apiKeyCredentials, openaiSettings, modelProviderRuntime, dashboard, messages, autoReply, autoReplyRepair, autoReplyAgentSettings, autoReplyActivity, redisRealtime, verificationRecoveryBridge, imOwnerServer, workspace, piSkills, workspaceCommands, workspaceRuntime, qrLogin, xianyu, xianyuItemDetail, objectStorage, xianyuIm, rateLimiter,
     server, verification, verificationRealtime, verificationBrowser, passwordLogin, passwordRelogin,
     async listen() {
       await verification?.coordinator.start();
@@ -2024,6 +2028,109 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
       return success(ctx, optimized);
     });
   }
+  // Stage 5 M1: auto-listing drafts (AUTO_LISTING_DESIGN §6.1). M1 never
+  // auto-publishes; publish() only runs from the draft page after a human
+  // confirms. regenerate-image is M2 and is deliberately not routed here.
+  const autoListingMatch = ctx.path.match(/^\/api\/v1\/products\/auto-listing\/([^/]+)$/);
+  const autoListingActionMatch = ctx.path.match(/^\/api\/v1\/products\/auto-listing\/([^/]+)\/(reference-search|regenerate-copy|publish|archive)$/);
+  const autoListingImageMatch = ctx.path.match(/^\/api\/v1\/products\/auto-listing\/([^/]+)\/images\/([^/]+)$/);
+  if (ctx.path === '/api/v1/products/auto-listing/generate' && ctx.method === 'POST') {
+    const accountId = optionalString(ctx.body.accountId);
+    return mutation(runtime, ctx, authContext, accountId, async () => {
+      if (!accountId) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required');
+      const created = await runtime.autoListing.generate({
+        adminId: authContext.admin.id,
+        accountId,
+        promptText: String(ctx.body.promptText ?? ''),
+        name: optionalString(ctx.body.name),
+        categoryHint: optionalString(ctx.body.categoryHint),
+        condition: optionalString(ctx.body.condition),
+        sellingPoints: parseStringArray(ctx.body.sellingPoints),
+        priceRangeMinMinor: parseOptionalPublishMinor(ctx.body.priceRangeMinMinor),
+        priceRangeMaxMinor: parseOptionalPublishMinor(ctx.body.priceRangeMaxMinor),
+        stock: parseOptionalInt(ctx.body.stock),
+        postageMode: optionalString(ctx.body.postageMode),
+        postageMinor: parseOptionalPublishMinor(ctx.body.postageMinor),
+        location: optionalString(ctx.body.location),
+        imageMode: String(ctx.body.imageMode ?? 'own') as 'own' | 'ai' | 'mixed',
+        referenceLinks: parseStringArray(ctx.body.referenceLinks),
+        referencePriceMinor: parseOptionalPublishMinor(ctx.body.referencePriceMinor),
+        images: parseListingImages(ctx.body.images),
+        requestId: ctx.requestId,
+        traceId: ctx.traceId,
+      });
+      return success(ctx, toListingDraftView(created), 201);
+    });
+  }
+  if (ctx.path === '/api/v1/products/auto-listing' && ctx.method === 'GET') {
+    const result = await runtime.autoListing.listDrafts(authContext.admin.id, parseListingDraftListQuery(ctx.query));
+    return { statusCode: 200, body: success(ctx, result).body };
+  }
+  if (autoListingImageMatch && ctx.method === 'GET') {
+    const image = await runtime.autoListing.getDraftImageDataUrl({ adminId: authContext.admin.id, draftId: decodeURIComponent(autoListingImageMatch[1]), imageId: decodeURIComponent(autoListingImageMatch[2]) });
+    return { statusCode: 200, body: success(ctx, image).body };
+  }
+  if (autoListingMatch && ctx.method === 'GET') {
+    const view = await runtime.autoListing.getDraft({ adminId: authContext.admin.id, draftId: decodeURIComponent(autoListingMatch[1]) });
+    return { statusCode: 200, body: success(ctx, toListingDraftView(view)).body };
+  }
+  if (autoListingMatch && ctx.method === 'PATCH') {
+    const draftId = decodeURIComponent(autoListingMatch[1]);
+    return mutation(runtime, ctx, authContext, undefined, async () => {
+      const view = await runtime.autoListing.updateDraft({
+        adminId: authContext.admin.id,
+        draftId,
+        expectedGenerationVersion: Number(ctx.body.expectedGenerationVersion),
+        patch: {
+          ...(ctx.body.title !== undefined ? { title: String(ctx.body.title) } : {}),
+          ...(ctx.body.sellingPoints !== undefined ? { sellingPoints: parseStringArray(ctx.body.sellingPoints) ?? [] } : {}),
+          ...(ctx.body.description !== undefined ? { description: String(ctx.body.description) } : {}),
+          ...(ctx.body.priceMinor !== undefined ? { priceMinor: parsePublishMinor(ctx.body.priceMinor) } : {}),
+          ...(ctx.body.originalPriceMinor !== undefined ? { originalPriceMinor: parsePublishMinor(ctx.body.originalPriceMinor) } : {}),
+          ...(ctx.body.priceReason !== undefined ? { priceReason: String(ctx.body.priceReason) } : {}),
+          ...(ctx.body.categoryCode !== undefined ? { categoryCode: String(ctx.body.categoryCode) } : {}),
+        },
+        ...(ctx.body.imagePatch ? { imagePatch: { imageId: String((ctx.body.imagePatch as Record<string, unknown>).imageId ?? ''), ...((ctx.body.imagePatch as Record<string, unknown>).isCover !== undefined ? { isCover: Boolean((ctx.body.imagePatch as Record<string, unknown>).isCover) } : {}), ...((ctx.body.imagePatch as Record<string, unknown>).sortOrder !== undefined ? { sortOrder: Number((ctx.body.imagePatch as Record<string, unknown>).sortOrder) } : {}) } } : {}),
+        requestId: ctx.requestId,
+        traceId: ctx.traceId,
+      });
+      return success(ctx, toListingDraftView(view));
+    });
+  }
+  if (autoListingActionMatch && ctx.method === 'POST') {
+    const draftId = decodeURIComponent(autoListingActionMatch[1]);
+    const action = autoListingActionMatch[2];
+    const accountId = optionalString(ctx.body.accountId);
+    return mutation(runtime, ctx, authContext, accountId, async () => {
+      if (action === 'reference-search') {
+        await runtime.autoListing.updateReference({ adminId: authContext.admin.id, draftId, links: parseStringArray(ctx.body.links) ?? [], referencePriceMinor: parseOptionalPublishMinor(ctx.body.referencePriceMinor), requestId: ctx.requestId, traceId: ctx.traceId });
+        const view = await runtime.autoListing.getDraft({ adminId: authContext.admin.id, draftId });
+        return success(ctx, toListingDraftView(view));
+      }
+      if (action === 'regenerate-copy') {
+        const updated = await runtime.autoListing.regenerateCopy({ adminId: authContext.admin.id, draftId, requestId: ctx.requestId, traceId: ctx.traceId });
+        return success(ctx, toListingDraftView({ draft: updated, images: [] }));
+      }
+      if (action === 'archive') {
+        const updated = await runtime.autoListing.archiveDraft({ adminId: authContext.admin.id, draftId, requestId: ctx.requestId, traceId: ctx.traceId });
+        return success(ctx, toListingDraftView({ draft: updated, images: [] }));
+      }
+      const result = await runtime.autoListing.publish({
+        adminId: authContext.admin.id,
+        draftId,
+        imageIds: parseStringArray(ctx.body.imageIds),
+        confirmPriceDeviation: ctx.body.confirmPriceDeviation === true || ctx.body.confirmPriceDeviation === 'true',
+        categoryCode: optionalString(ctx.body.categoryCode),
+        specOverrides: parsePublishSpecOverrides(ctx.body.specOverrides),
+        postageMode: ctx.body.postageMode === undefined ? undefined : parsePublishPostageMode(ctx.body.postageMode),
+        postageMinor: parseOptionalPublishMinor(ctx.body.postageMinor),
+        location: optionalString(ctx.body.location),
+        requestId: ctx.requestId,
+        traceId: ctx.traceId,
+      });
+      return success(ctx, result, 201);
+    });
+  }
   const productKnowledgeBaseActionMatch = ctx.path.match(/^\/api\/v1\/products\/([^/]+)\/knowledge-base\/(generate-from-conversations|optimize)$/);
   if (productKnowledgeBaseActionMatch && ctx.method === 'POST') {
     const productId = decodeURIComponent(productKnowledgeBaseActionMatch[1]);
@@ -2397,6 +2504,57 @@ function parsePublishLocation(value: unknown): import('./product-publish.js').Pr
     if (!label) return undefined;
     return locationFromLabel(label);
   }
+}
+
+function parseStringArray(value: unknown): string[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (Array.isArray(parsed)) return parsed.map((item) => String(item ?? '').trim()).filter(Boolean);
+    } catch { /* fall through to single-value handling */ }
+    return [value.trim()].filter(Boolean);
+  }
+  if (Array.isArray(value)) return value.map((item) => String(item ?? '').trim()).filter(Boolean);
+  return undefined;
+}
+
+function parseOptionalInt(value: unknown): number | undefined {
+  if (value === undefined || value === null || String(value).trim() === '') return undefined;
+  const parsed = Number(String(value).trim());
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+/** Stage 5 M1: draft images arrive as data URLs (same shape as coupon assets). */
+function parseListingImages(value: unknown): Array<{ filename: string; contentType: string; dataBase64: string }> {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): Array<{ filename: string; contentType: string; dataBase64: string }> => {
+    if (!item || typeof item !== 'object') return [];
+    const record = item as Record<string, unknown>;
+    const dataUrl = typeof record.dataUrl === 'string' ? record.dataUrl : '';
+    const match = /^data:(image\/(?:jpeg|jpg|png|gif|webp));base64,([a-z0-9+/=\s]+)$/i.exec(dataUrl);
+    if (!match) return [];
+    return [{ filename: typeof record.filename === 'string' && record.filename.trim() ? record.filename.trim() : 'image', contentType: match[1].toLowerCase(), dataBase64: match[2] }];
+  });
+}
+
+function parseListingDraftListQuery(query: Record<string, string>): import('./domain.js').ListingDraftListQuery {
+  const page = query.page === undefined ? undefined : Number(query.page);
+  const pageSize = query.pageSize === undefined ? undefined : Number(query.pageSize);
+  return {
+    accountId: optionalString(query.accountId),
+    status: optionalString(query.status) as import('./domain.js').ListingDraftListQuery['status'],
+    page: page === undefined || Number.isNaN(page) ? page : Math.trunc(page),
+    pageSize: pageSize === undefined || Number.isNaN(pageSize) ? pageSize : Math.trunc(pageSize),
+  };
+}
+
+function toListingDraftView(view: { draft: import('./domain.js').ListingDraftRecord; images: import('./domain.js').ListingDraftImageRecord[] }): Record<string, unknown> {
+  const { draft, images } = view;
+  return {
+    ...draft,
+    images: images.map((image) => ({ id: image.id, source: image.source, isCover: image.isCover, sourceUrl: image.sourceUrl, sourceSeller: image.sourceSeller, checksum: image.checksum, mimeType: image.mimeType, sortOrder: image.sortOrder, createdAt: image.createdAt })),
+  };
 }
 
 function locationFromLabel(label: string): import('./product-publish.js').ProductPublishLocationInput {

@@ -8,7 +8,7 @@ import { beginPostgresCredentialLogin, writePostgresCredential, type ExplicitCre
 import type { AccountVerificationRisk, CredentialRefreshUpdate, VerificationRecoveryRequest } from './domain.js';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import type { AccountProxyCheckStatus, AccountProxyMode, AccountProxyProtocol, AccountProxyRecord } from './account-proxy-policy.js';
-import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AgentSessionRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, ConversationTradeRole, ConversationTradeRoleSource, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAssetRecord, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductAutoReplyGate, ProductPatch, ProductRecord, ProductSkuInput, ProductSkuPatch, ProductSkuRecord, ProductStatus, RecordAccountProxyCheckInput, RunEventRecord, RunRecord, RunStatus, SessionRecord, StepRecord, StepStatus, Store, UpsertAccountProxyInput, WorkspaceConfirmationRecord, WorkspaceMessageRecord, WorkspaceMessageType, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord } from './domain.js';
+import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AgentSessionRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationDeletedReason, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, ConversationTradeRole, ConversationTradeRoleSource, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAssetRecord, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductAutoReplyGate, ProductPatch, ProductRecord, ProductSkuInput, ProductSkuPatch, ProductSkuRecord, ProductStatus, RecordAccountProxyCheckInput, RunEventRecord, RunRecord, RunStatus, SessionRecord, StepRecord, StepStatus, Store, UpsertAccountProxyInput, WorkspaceConfirmationRecord, WorkspaceMessageRecord, WorkspaceMessageType, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord, ListingDraftImageRecord, ListingDraftListQuery, ListingDraftListResult, ListingDraftRecord, ListingPrompt, ListingReferenceSummary } from './domain.js';
 import { autoReplyStageForStatus } from './domain.js';
 import { projectAutoReplyRun } from './auto-reply-activity-projection.js';
 import { createId, digestJson } from './security.js';
@@ -1450,6 +1450,189 @@ export class PostgresStore implements Store {
     if (!(await this.hasAccountScope(adminId, accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     await this.pool.query("update products.products set xianyu_list_rank=null where account_id=$1 and source='xianyu'", [accountId]);
   }
+
+  // Stage 5 M1: auto-listing drafts (migration 086).
+  private toListingDraft(row: Row): ListingDraftRecord {
+    const prompt = (row.prompt ?? {}) as Record<string, unknown>;
+    const reference = row.reference_summary as Record<string, unknown> | null;
+    const warnings = Array.isArray(row.warnings) ? row.warnings.map((value) => String(value)) : [];
+    return {
+      id: String(row.id),
+      adminId: String(row.admin_id),
+      accountId: String(row.account_id),
+      prompt: prompt as unknown as ListingPrompt,
+      title: row.title ? String(row.title) : undefined,
+      sellingPoints: Array.isArray(row.selling_points) ? row.selling_points.map((value) => String(value)) : undefined,
+      description: row.description ? String(row.description) : undefined,
+      priceMinor: row.price_minor === null || row.price_minor === undefined ? undefined : Number(row.price_minor),
+      originalPriceMinor: row.original_price_minor === null || row.original_price_minor === undefined ? undefined : Number(row.original_price_minor),
+      priceReason: row.price_reason ? String(row.price_reason) : undefined,
+      categoryCode: row.category_code ? String(row.category_code) : undefined,
+      referenceSummary: reference ? (reference as unknown as ListingReferenceSummary) : undefined,
+      warnings,
+      status: String(row.status) as ListingDraftRecord['status'],
+      publishProductId: row.publish_product_id ? String(row.publish_product_id) : undefined,
+      externalProductRef: row.external_product_ref ? String(row.external_product_ref) : undefined,
+      publishedAt: row.published_at ? new Date(String(row.published_at)).toISOString() : undefined,
+      errorCode: row.error_code ? String(row.error_code) : undefined,
+      errorMessage: row.error_message ? String(row.error_message) : undefined,
+      generationVersion: Number(row.generation_version ?? 1),
+      createdAt: new Date(String(row.created_at)).toISOString(),
+      updatedAt: new Date(String(row.updated_at)).toISOString(),
+    };
+  }
+
+  private toListingDraftImage(row: Row): ListingDraftImageRecord {
+    return {
+      id: String(row.id),
+      draftId: String(row.draft_id),
+      storageKey: row.storage_key ? String(row.storage_key) : undefined,
+      source: String(row.source) as ListingDraftImageRecord['source'],
+      isCover: Boolean(row.is_cover),
+      sourceUrl: row.source_url ? String(row.source_url) : undefined,
+      sourceSeller: row.source_seller ? String(row.source_seller) : undefined,
+      generationPrompt: row.generation_prompt ? String(row.generation_prompt) : undefined,
+      checksum: row.checksum ? String(row.checksum) : undefined,
+      mimeType: row.mime_type ? String(row.mime_type) : undefined,
+      sortOrder: Number(row.sort_order ?? 0),
+      createdAt: new Date(String(row.created_at)).toISOString(),
+    };
+  }
+
+  private async listingDraftScopeCheck(adminId: string, draftId: string): Promise<{ accountId: string } | undefined> {
+    const current = await this.pool.query('select admin_id, account_id from products.listing_drafts where id=$1', [draftId]);
+    if (!current.rows[0]) return undefined;
+    if (String(current.rows[0].admin_id) !== adminId) return undefined;
+    return { accountId: String(current.rows[0].account_id) };
+  }
+
+  async createListingDraft(input: { adminId: string; accountId: string; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord> {
+    if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+    const id = createId();
+    await this.pool.query('insert into products.listing_drafts (id,admin_id,account_id,prompt,reference_summary) values ($1,$2,$3,$4::jsonb,$5::jsonb)', [id, input.adminId, input.accountId, JSON.stringify(input.prompt), input.referenceSummary ? JSON.stringify(input.referenceSummary) : null]);
+    const draft = await this.getListingDraft(input.adminId, id);
+    if (!draft) throw new Error('LISTING_DRAFT_CREATE_READBACK_FAILED');
+    return draft;
+  }
+
+  async getListingDraft(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined> {
+    const result = await this.pool.query('select * from products.listing_drafts where id=$1 and admin_id=$2', [draftId, adminId]);
+    if (!result.rows[0]) return undefined;
+    return this.toListingDraft(result.rows[0] as Row);
+  }
+
+  async listListingDrafts(adminId: string, query: ListingDraftListQuery): Promise<ListingDraftListResult> {
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 20;
+    const params: unknown[] = [adminId];
+    const conditions = ['admin_id=$1'];
+    if (query.accountId) { params.push(query.accountId); conditions.push(`account_id=$${params.length}`); }
+    if (query.status) { params.push(query.status); conditions.push(`status=$${params.length}`); }
+    const where = conditions.join(' AND ');
+    const count = await this.pool.query(`select count(*)::int as count from products.listing_drafts where ${where}`, params);
+    const total = Number(count.rows[0]?.count ?? 0);
+    const limitIndex = params.length + 1;
+    const offsetIndex = params.length + 2;
+    const rows = await this.pool.query(`select * from products.listing_drafts where ${where} order by created_at desc, id desc limit $${limitIndex} offset $${offsetIndex}`, [...params, pageSize, (page - 1) * pageSize]);
+    return { items: rows.rows.map((row) => this.toListingDraft(row as Row)), page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) };
+  }
+
+  async listGeneratingListingDrafts(limit: number): Promise<ListingDraftRecord[]> {
+    const rows = await this.pool.query(`select * from products.listing_drafts where status='generating' order by created_at asc, id asc limit $1`, [Math.max(1, limit)]);
+    return rows.rows.map((row) => this.toListingDraft(row as Row));
+  }
+
+  async claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<boolean> {
+    const result = await this.pool.query(`update products.listing_drafts set claimed_at=now(), updated_at=now() where id=$1 and status='generating' and (claimed_at is null or claimed_at < now() - ($2 || ' milliseconds')::interval)`, [draftId, String(Math.max(0, leaseMs))]);
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null } }): Promise<ListingDraftRecord | undefined> {
+    const scope = await this.listingDraftScopeCheck(input.adminId, input.draftId);
+    if (!scope) return undefined;
+    const patch = input.patch;
+    const fields: string[] = [];
+    const values: unknown[] = [input.draftId];
+    const add = (column: string, value: unknown) => { values.push(value); fields.push(`${column}=$${values.length}`); };
+    const addJson = (column: string, value: unknown) => { values.push(value === undefined ? null : JSON.stringify(value)); fields.push(`${column}=$${values.length}::jsonb`); };
+    if (patch.title !== undefined) add('title', patch.title);
+    if (patch.sellingPoints !== undefined) addJson('selling_points', patch.sellingPoints);
+    if (patch.description !== undefined) add('description', patch.description);
+    if (patch.priceMinor !== undefined) add('price_minor', patch.priceMinor);
+    if (patch.originalPriceMinor !== undefined) add('original_price_minor', patch.originalPriceMinor);
+    if (patch.priceReason !== undefined) add('price_reason', patch.priceReason);
+    if (patch.categoryCode !== undefined) add('category_code', patch.categoryCode);
+    if (patch.referenceSummary !== undefined) addJson('reference_summary', patch.referenceSummary);
+    if (patch.warnings !== undefined) addJson('warnings', patch.warnings);
+    if (patch.status !== undefined) add('status', patch.status);
+    if (patch.publishProductId !== undefined) add('publish_product_id', patch.publishProductId);
+    if (patch.externalProductRef !== undefined) add('external_product_ref', patch.externalProductRef);
+    if (patch.publishedAt !== undefined) add('published_at', patch.publishedAt);
+    if (patch.errorCode !== undefined) add('error_code', patch.errorCode);
+    if (patch.errorMessage !== undefined) add('error_message', patch.errorMessage);
+    if (patch.generationVersion !== undefined) add('generation_version', patch.generationVersion);
+    if (patch.claimedAt !== undefined) add('claimed_at', patch.claimedAt);
+    if (fields.length === 0) return this.getListingDraft(input.adminId, input.draftId);
+    fields.push('updated_at=now()');
+    const versionCondition = input.expectedGenerationVersion !== undefined ? ` and generation_version=$${values.length + 1}` : '';
+    if (input.expectedGenerationVersion !== undefined) values.push(input.expectedGenerationVersion);
+    const result = await this.pool.query(`update products.listing_drafts set ${fields.join(', ')} where id=$1${versionCondition} returning *`, values);
+    if (!result.rows[0]) {
+      if (input.expectedGenerationVersion !== undefined) throw new Error('LISTING_DRAFT_VERSION_CONFLICT');
+      return undefined;
+    }
+    return this.toListingDraft(result.rows[0] as Row);
+  }
+
+  async claimListingDraftForPublish(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined> {
+    const result = await this.pool.query(`update products.listing_drafts set status='publishing', updated_at=now() where id=$1 and admin_id=$2 and status in ('draft','ready') returning *`, [draftId, adminId]);
+    if (!result.rows[0]) return undefined;
+    return this.toListingDraft(result.rows[0] as Row);
+  }
+
+  async addListingDraftImage(input: { adminId: string; draftId: string; storageKey?: string; source: ListingDraftImageRecord['source']; isCover?: boolean; sourceUrl?: string; sourceSeller?: string; generationPrompt?: string; checksum?: string; mimeType?: string; sortOrder?: number }): Promise<ListingDraftImageRecord> {
+    const scope = await this.listingDraftScopeCheck(input.adminId, input.draftId);
+    if (!scope) throw new Error('LISTING_DRAFT_NOT_FOUND');
+    const id = createId();
+    const result = await this.pool.query('insert into products.listing_draft_images (id,draft_id,storage_key,source,is_cover,source_url,source_seller,generation_prompt,checksum,mime_type,sort_order) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning *', [id, input.draftId, input.storageKey ?? null, input.source, input.isCover ?? false, input.sourceUrl ?? null, input.sourceSeller ?? null, input.generationPrompt ?? null, input.checksum ?? null, input.mimeType ?? null, input.sortOrder ?? 0]);
+    return this.toListingDraftImage(result.rows[0] as Row);
+  }
+
+  async listListingDraftImages(adminId: string, draftId: string): Promise<ListingDraftImageRecord[]> {
+    const scope = await this.listingDraftScopeCheck(adminId, draftId);
+    if (!scope) return [];
+    const rows = await this.pool.query('select * from products.listing_draft_images where draft_id=$1 order by sort_order asc, created_at asc, id asc', [draftId]);
+    return rows.rows.map((row) => this.toListingDraftImage(row as Row));
+  }
+
+  async updateListingDraftImage(input: { adminId: string; draftId: string; imageId: string; patch: { isCover?: boolean; sortOrder?: number } }): Promise<ListingDraftImageRecord | undefined> {
+    const scope = await this.listingDraftScopeCheck(input.adminId, input.draftId);
+    if (!scope) return undefined;
+    const fields: string[] = [];
+    const values: unknown[] = [input.imageId, input.draftId];
+    const add = (column: string, value: unknown) => { values.push(value); fields.push(`${column}=$${values.length}`); };
+    if (input.patch.isCover !== undefined) add('is_cover', input.patch.isCover);
+    if (input.patch.sortOrder !== undefined) add('sort_order', input.patch.sortOrder);
+    if (fields.length === 0) {
+      const current = await this.pool.query('select * from products.listing_draft_images where id=$1 and draft_id=$2', [input.imageId, input.draftId]);
+      return current.rows[0] ? this.toListingDraftImage(current.rows[0] as Row) : undefined;
+    }
+    const result = await this.pool.query(`update products.listing_draft_images set ${fields.join(', ')} where id=$1 and draft_id=$2 returning *`, values);
+    if (!result.rows[0]) return undefined;
+    return this.toListingDraftImage(result.rows[0] as Row);
+  }
+
+  async countListingDraftsPublishedSince(adminId: string, accountId: string, dayStart: string): Promise<number> {
+    const result = await this.pool.query(`select count(*)::int as count from products.listing_drafts where admin_id=$1 and account_id=$2 and status='published' and published_at >= $3`, [adminId, accountId, dayStart]);
+    return Number(result.rows[0]?.count ?? 0);
+  }
+
+  async getLastListingPublishAt(adminId: string, accountId: string): Promise<string | undefined> {
+    const result = await this.pool.query(`select max(published_at) as last_at from products.listing_drafts where admin_id=$1 and account_id=$2 and status='published'`, [adminId, accountId]);
+    const value = result.rows[0]?.last_at;
+    return value ? new Date(String(value)).toISOString() : undefined;
+  }
+
   async listCouponBatches(adminId: string, query: CouponBatchListQuery): Promise<CouponBatchListResult> {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;

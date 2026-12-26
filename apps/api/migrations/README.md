@@ -77,6 +77,12 @@
 - SQL 全部幂等（`IF NOT EXISTS`），重放第二遍不报错；应用代码在列缺失时按未删除/未归档/无规格处理，但归档、删除与 SKU 写入依赖新列——先跑迁移再发新版。
 - 回滚：只回退应用到旧版（无归档/删除/SKU 管理），保留新增列用于审计；已归档商品恢复为 `archived_from_status`、已删除商品保留 `deleted_at` 标记，不做硬删除。同步永不复活软删除商品（`skipped_deleted`），回滚后该保护随应用版本一同回退，须先确认回收站为空或接受同步可能重新带回已删商品。
 
+## 086 自动上架草稿（阶段 5 M1，D-12/D-13/D-15）
+
+- `086_auto_listing.sql`：新建 `products.listing_drafts`（一次生成一行：提示词原样存档、可编辑的标题/卖点/描述/价格、参考摘要、警告、状态机 `generating/draft/ready/publishing/published/failed/archived`、发布回填、生成版本号、worker 认领 `claimed_at`）与 `products.listing_draft_images`（`source` 限定 `own/ai/reference`；`own/ai` 的行必须有 `storage_key`，`reference` 行永远没有可用于发布的 storage key——CHECK 约束与应用层硬拦截双保险）。
+- SQL 全部幂等（`IF NOT EXISTS`），重放第二遍不报错；M1 不创建 `reference` 图片行（D-13 降级：参考检索为手动粘贴链接 + 手动参考价，见 `docs/operations/reference-search-spike-stage5.md`），但表结构已把硬拦截做死。
+- 回滚：只回退应用到旧版（无自动上架），保留两张表用于审计；已发布的商品不受影响（商品行在 `products.products` 里，草稿只做回填）。
+
 ## 029 coupon batch sequence 迁移纪律
 
 - Apply：先执行 `029_coupon_batch_sequence.sql`，再发布读取 `sequence_id` 的 API；迁移会创建全局 sequence、回填旧批次、校准下一值并建立唯一约束。
