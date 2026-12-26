@@ -68,7 +68,7 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgres://xianyu:${POSTGRES_PASSWORD}@postgres:5432/xianyu_agent
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       AUTO_REPLY_SEND_MODE: ${AUTO_REPLY_SEND_MODE:-live}
       XIANYU_SYSTEM_USERS_FILE: /app/runtime-config/xianyu-system-users.json
       REDIS_URL: redis://redis:6379
@@ -124,7 +124,7 @@ services:
       XIANYU_IM_OWNER_URL: http://api:8080
       AUTO_REPLY_SEND_MODE: ${AUTO_REPLY_SEND_MODE:-live}
       XIANYU_SYSTEM_USERS_FILE: /app/runtime-config/xianyu-system-users.json
-      DATABASE_URL: postgres://xianyu:${POSTGRES_PASSWORD}@postgres:5432/xianyu_agent
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       REDIS_URL: redis://redis:6379
       TAILSCALE_GATEWAY_URL: http://tailscale-gateway:18090
       TAILSCALE_GATEWAY_TOKEN: ${TAILSCALE_GATEWAY_TOKEN:-xianyu_tailscale_gateway_internal}

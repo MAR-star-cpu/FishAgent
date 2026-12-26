@@ -73,7 +73,9 @@
     "compose:ps": "docker compose ps",
     "db:migrate": "npm --workspace apps/api run migrate",
     "knowledge-base:init": "npm --workspace apps/api run knowledge-base:init",
-    "test:docker-dependencies": "node --test scripts/docker-dependencies.test.mjs"
+    "test:docker-dependencies": "node --test scripts/docker-dependencies.test.mjs",
+    "test:log-redaction": "node scripts/log-redaction-scan.mjs",
+    "test:stage8": "node --test scripts/log-redaction-scan.test.mjs scripts/env-example-coverage.test.mjs scripts/compose-prod-config.test.mjs"
   },
   "devDependencies": {
     "cross-env": "10.1.0"

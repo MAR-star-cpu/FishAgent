@@ -48,10 +48,13 @@ try {
     order by m.created_at asc,m.id asc`, params);
 
   const candidates = candidateResult.rows;
+  // Log redaction (stage 8): message body text must never reach stdout/logs.
+  // Only the length is recorded so the repair run stays auditable without
+  // leaking buyer message content.
   const preview = candidates.map((row) => ({
     externalConversationRef: String(row.external_conversation_ref),
     externalMessageRef: String(row.external_message_ref),
-    bodyText: String(row.body_text ?? ''),
+    bodyTextLength: String(row.body_text ?? '').length,
     inboxStatus: row.inbox_status ? String(row.inbox_status) : undefined,
     runStatus: row.run_status ? String(row.run_status) : undefined,
     runDecision: row.run_decision ? String(row.run_decision) : undefined,

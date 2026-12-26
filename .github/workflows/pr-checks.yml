@@ -61,5 +61,8 @@ jobs:
           npm run test:dev-compose
           npm run test:docker-dependencies
 
+      - name: Run stage 8 gates (log redaction, env coverage, prod compose)
+        run: npm run test:stage8
+
       - name: Build API and Web
         run: npm run build
