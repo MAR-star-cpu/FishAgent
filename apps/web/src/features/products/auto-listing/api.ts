@@ -13,6 +13,7 @@ export interface AutoListingApi {
   getDraftImage(draftId: string, imageId: string): Promise<{ dataUrl: string; mimeType: string }>;
   updateReference(draftId: string, input: { links: string[]; referencePriceMinor?: number }, options?: { idempotencyKey?: string }): Promise<ListingDraftVM>;
   regenerateCopy(draftId: string, options?: { idempotencyKey?: string }): Promise<ListingDraftVM>;
+  regenerateImage(draftId: string, imageId?: string, options?: { idempotencyKey?: string }): Promise<ListingDraftVM>;
   updateDraft(draftId: string, patch: ListingDraftPatch, options: { expectedGenerationVersion: number; idempotencyKey?: string }): Promise<ListingDraftVM>;
   publish(draftId: string, input?: ListingDraftPublishInput, options?: { idempotencyKey?: string }): Promise<ListingDraftPublishResult>;
   archive(draftId: string, options?: { idempotencyKey?: string }): Promise<ListingDraftVM>;
@@ -84,6 +85,7 @@ function toDraftVM(payload: ListingDraftPayload): ListingDraftVM {
     errorCode: typeof payload.errorCode === 'string' ? payload.errorCode : undefined,
     errorMessage: typeof payload.errorMessage === 'string' ? payload.errorMessage : undefined,
     generationVersion: typeof payload.generationVersion === 'number' ? payload.generationVersion : 1,
+    imageGenerationCount: typeof payload.imageGenerationCount === 'number' ? payload.imageGenerationCount : 0,
     createdAt: String(payload.createdAt ?? ''),
     updatedAt: String(payload.updatedAt ?? ''),
     images: (Array.isArray(payload.images) ? payload.images : []).map((image) => ({
@@ -122,6 +124,22 @@ export function toAutoListingError(error: unknown): AutoListingError {
   switch (code) {
     case 'MODEL_PROVIDER_NOT_CONFIGURED':
       return { code, status, retryable: false, message: '未配置模型 Provider，请先在设置页配置当前账号的模型后再生成草稿。', details };
+    case 'IMAGE_PROVIDER_NOT_CONFIGURED':
+      return { code, status, retryable: false, message: '未配置图片模型，请先配置或上传自己的图片（设置 → 图片模型）。', details };
+    case 'IMAGE_PROVIDER_AUTH_FAILED':
+      return { code, status, retryable: false, message: '图片模型鉴权失败，请检查设置页的图片模型 API Key 是否正确。', details };
+    case 'IMAGE_PROVIDER_QUOTA_EXCEEDED':
+      return { code, status, retryable: true, message: '图片模型配额不足或请求过于频繁，请稍后再试，或上传自己的图片。', details };
+    case 'IMAGE_PROVIDER_TIMEOUT':
+      return { code, status, retryable: true, message: '图片模型超时无响应，请重试，或上传自己的图片。', details };
+    case 'IMAGE_PROVIDER_EMPTY':
+      return { code, status, retryable: true, message: '图片模型未返回图片，请重试，或上传自己的图片。', details };
+    case 'IMAGE_PROVIDER_FAILED':
+      return { code, status, retryable: true, message: '图片模型调用失败，请重试，或上传自己的图片。', details };
+    case 'IMAGE_BUDGET_EXCEEDED':
+      return { code, status, retryable: false, message: '单草稿生图已达上限 6 张（含重试），请上传自己的图片或归档后重新生成草稿。', details };
+    case 'IMAGE_NOT_REGENERABLE':
+      return { code, status, retryable: false, message: '只有 AI 生成图可以重新生成，自有图请重新上传。', details };
     case 'REFERENCE_IMAGE_BLOCKED':
       return { code, status, retryable: false, message: '参考图禁止上架：只能发布自有图或 AI 生成图。', details };
     case 'PRICE_DEVIATION_BLOCKED':
@@ -185,6 +203,11 @@ export function createAutoListingApi(transport: AutoListingApiTransport): AutoLi
       const payload = await post<ListingDraftPayload | ApiEnvelope<ListingDraftPayload>>(`${base}/${encodeURIComponent(draftId)}/regenerate-copy`, undefined, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('auto-listing-regenerate') } });
       return toDraftVM(unwrapEnvelope(payload));
     },
+    async regenerateImage(draftId, imageId, options = {}) {
+      const post = requireTransportMethod(transport, 'post');
+      const payload = await post<ListingDraftPayload | ApiEnvelope<ListingDraftPayload>>(`${base}/${encodeURIComponent(draftId)}/regenerate-image`, imageId ? { imageId } : {}, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('auto-listing-regenerate-image') } });
+      return toDraftVM(unwrapEnvelope(payload));
+    },
     async updateDraft(draftId, patch, options) {
       const patchRequest = requireTransportMethod(transport, 'patch');
       const payload = await patchRequest<ListingDraftPayload | ApiEnvelope<ListingDraftPayload>>(`${base}/${encodeURIComponent(draftId)}`, { ...patch, expectedGenerationVersion: options.expectedGenerationVersion }, { headers: { 'Idempotency-Key': options.idempotencyKey ?? idempotencyKey('auto-listing-update') } });
@@ -230,6 +253,7 @@ export function createMockAutoListingApi(seed: ListingDraftVM[] = []): AutoListi
         warnings: input.imageMode !== 'own' ? ['AI 生图为 M2 功能，当前草稿仅支持自有图；请上传实拍图后再发布'] : [],
         status: 'draft',
         generationVersion: 1,
+        imageGenerationCount: 0,
         createdAt: now(),
         updatedAt: now(),
         images: (input.images ?? []).map((image, index) => ({ id: `img-mock-${counter}-${index}`, source: 'own' as const, isCover: index === 0, mimeType: image.contentType, sortOrder: index, createdAt: now(), dataUrl: image.dataUrl })),
@@ -264,6 +288,23 @@ export function createMockAutoListingApi(seed: ListingDraftVM[] = []): AutoListi
       if (!draft) throw Object.assign(new Error('草稿不存在'), { status: 404, payload: { error: { code: 'NOT_FOUND' } } });
       draft.status = 'draft';
       draft.generationVersion += 1;
+      draft.updatedAt = now();
+      return structuredClone(draft);
+    },
+    async regenerateImage(draftId, imageId) {
+      const draft = drafts.get(draftId);
+      if (!draft) throw Object.assign(new Error('草稿不存在'), { status: 404, payload: { error: { code: 'NOT_FOUND' } } });
+      if (draft.status !== 'draft') throw Object.assign(new Error('只有待确认的草稿可以重新生成图片'), { status: 409, payload: { error: { code: 'DRAFT_NOT_REGENERABLE' } } });
+      if (draft.imageGenerationCount >= 6) throw Object.assign(new Error('单草稿生图已达上限 6 张'), { status: 409, payload: { error: { code: 'IMAGE_BUDGET_EXCEEDED' } } });
+      draft.imageGenerationCount += 1;
+      if (imageId) {
+        const image = draft.images.find((candidate) => candidate.id === imageId);
+        if (!image) throw Object.assign(new Error('图片不存在'), { status: 404, payload: { error: { code: 'NOT_FOUND' } } });
+        if (image.source !== 'ai') throw Object.assign(new Error('只有 AI 生成图可以重新生成'), { status: 409, payload: { error: { code: 'IMAGE_NOT_REGENERABLE' } } });
+        image.checksum = `mock-regenerated-${draft.imageGenerationCount}`;
+      } else {
+        draft.images.push({ id: `img-mock-regen-${draft.imageGenerationCount}`, source: 'ai', isCover: draft.images.length === 0, mimeType: 'image/png', sortOrder: draft.images.length, createdAt: now(), dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' });
+      }
       draft.updatedAt = now();
       return structuredClone(draft);
     },

@@ -1101,7 +1101,7 @@ export class MemoryStore implements Store {
   async createListingDraft(input: { adminId: string; accountId: string; prompt: ListingPrompt; referenceSummary?: ListingReferenceSummary }): Promise<ListingDraftRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const now = new Date().toISOString();
-    const draft: ListingDraftRecord = { id: createId(), adminId: input.adminId, accountId: input.accountId, prompt: structuredClone(input.prompt), referenceSummary: input.referenceSummary ? structuredClone(input.referenceSummary) : undefined, warnings: [], status: 'generating', generationVersion: 1, createdAt: now, updatedAt: now };
+    const draft: ListingDraftRecord = { id: createId(), adminId: input.adminId, accountId: input.accountId, prompt: structuredClone(input.prompt), referenceSummary: input.referenceSummary ? structuredClone(input.referenceSummary) : undefined, warnings: [], status: 'generating', generationVersion: 1, imageGenerationCount: 0, createdAt: now, updatedAt: now };
     this.listingDrafts.set(draft.id, draft);
     return this.listingDraftView(draft);
   }
@@ -1138,7 +1138,7 @@ export class MemoryStore implements Store {
     return true;
   }
 
-  async updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null } }): Promise<ListingDraftRecord | undefined> {
+  async updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null; imageGenerationCount?: number } }): Promise<ListingDraftRecord | undefined> {
     const draft = this.listingDrafts.get(input.draftId);
     if (!draft || draft.adminId !== input.adminId) return undefined;
     if (input.expectedGenerationVersion !== undefined && input.expectedGenerationVersion !== draft.generationVersion) throw new Error('LISTING_DRAFT_VERSION_CONFLICT');
@@ -1159,6 +1159,7 @@ export class MemoryStore implements Store {
     if (patch.errorCode !== undefined) draft.errorCode = patch.errorCode ?? undefined;
     if (patch.errorMessage !== undefined) draft.errorMessage = patch.errorMessage ?? undefined;
     if (patch.generationVersion !== undefined) draft.generationVersion = patch.generationVersion;
+    if (patch.imageGenerationCount !== undefined) draft.imageGenerationCount = Math.max(0, Math.trunc(patch.imageGenerationCount));
     if (patch.claimedAt !== undefined) {
       if (patch.claimedAt === null) this.listingDraftClaims.delete(input.draftId);
       else this.listingDraftClaims.set(input.draftId, patch.claimedAt);
@@ -1191,13 +1192,17 @@ export class MemoryStore implements Store {
     return [...this.listingDraftImages.values()].filter((image) => image.draftId === draftId).sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)).map((image) => ({ ...image }));
   }
 
-  async updateListingDraftImage(input: { adminId: string; draftId: string; imageId: string; patch: { isCover?: boolean; sortOrder?: number } }): Promise<ListingDraftImageRecord | undefined> {
+  async updateListingDraftImage(input: { adminId: string; draftId: string; imageId: string; patch: { isCover?: boolean; sortOrder?: number; storageKey?: string; checksum?: string; generationPrompt?: string; mimeType?: string } }): Promise<ListingDraftImageRecord | undefined> {
     const draft = this.listingDrafts.get(input.draftId);
     if (!draft || draft.adminId !== input.adminId) return undefined;
     const image = this.listingDraftImages.get(input.imageId);
     if (!image || image.draftId !== input.draftId) return undefined;
     if (input.patch.isCover !== undefined) image.isCover = input.patch.isCover;
     if (input.patch.sortOrder !== undefined) image.sortOrder = input.patch.sortOrder;
+    if (input.patch.storageKey !== undefined) image.storageKey = input.patch.storageKey;
+    if (input.patch.checksum !== undefined) image.checksum = input.patch.checksum;
+    if (input.patch.generationPrompt !== undefined) image.generationPrompt = input.patch.generationPrompt;
+    if (input.patch.mimeType !== undefined) image.mimeType = input.patch.mimeType;
     return { ...image };
   }
 
@@ -2365,13 +2370,19 @@ export class MemoryStore implements Store {
     if (!secretCiphertext) return undefined;
     return { ref, secretCiphertext };
   }
-  async createCredentialRef(input: { adminId: string; accountId: string; provider: string; alias: string; label?: string; secretCiphertext: string; fingerprint: string; metadata?: Record<string, string> }): Promise<CredentialRefRecord> {
+  async createCredentialRef(input: { adminId: string; accountId: string; provider: string; alias: string; label?: string; secretCiphertext: string; fingerprint: string; metadata?: Record<string, string>; purpose?: 'model_client' | 'image_model_client' }): Promise<CredentialRefRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+    const purpose = input.purpose ?? 'model_client';
     const role = input.metadata?.role === 'backup' ? 'backup' : 'primary';
-    const duplicate = [...this.credentialRefs.values()].find((row) => row.accountId === input.accountId && row.kind === 'api_key' && row.purpose === 'model_client' && row.status !== 'revoked' && (row.metadata.role === role || (!row.metadata.role && role === 'primary')));
+    // Stage 6 M2: the one-per-role duplicate rule only applies to text
+    // model_client configs; an image_model_client ref is one per account
+    // (alias 'image') and must never collide with primary/backup.
+    const duplicate = purpose === 'model_client'
+      ? [...this.credentialRefs.values()].find((row) => row.accountId === input.accountId && row.kind === 'api_key' && row.purpose === 'model_client' && row.status !== 'revoked' && (row.metadata.role === role || (!row.metadata.role && role === 'primary')))
+      : [...this.credentialRefs.values()].find((row) => row.accountId === input.accountId && row.kind === 'api_key' && row.purpose === 'image_model_client' && row.status !== 'revoked');
     if (duplicate) throw new Error('CREDENTIAL_ALREADY_EXISTS');
     const now = new Date().toISOString();
-    const row: CredentialRefRecord = { id: createId(), accountId: input.accountId, kind: 'api_key', purpose: 'model_client', label: input.label?.trim() || undefined, status: 'active', version: 1, provider: input.provider.trim(), alias: input.alias.trim(), fingerprint: input.fingerprint, metadata: { ...(input.metadata ?? {}) }, createdAt: now, updatedAt: now, lastRotatedAt: now, canReveal: false };
+    const row: CredentialRefRecord = { id: createId(), accountId: input.accountId, kind: 'api_key', purpose, label: input.label?.trim() || undefined, status: 'active', version: 1, provider: input.provider.trim(), alias: input.alias.trim(), fingerprint: input.fingerprint, metadata: { ...(input.metadata ?? {}) }, createdAt: now, updatedAt: now, lastRotatedAt: now, canReveal: false };
     this.credentialRefs.set(row.id, row);
     this.credentialRefSecrets.set(row.id, input.secretCiphertext);
     return { ...row, metadata: { ...row.metadata }, canReveal: false };

@@ -14,6 +14,7 @@ function seedDraft(): ListingDraftVM {
     warnings: [],
     status: 'draft',
     generationVersion: 1,
+    imageGenerationCount: 0,
     createdAt: '2026-12-26T00:00:00.000Z',
     updatedAt: '2026-12-26T00:00:00.000Z',
     images: [{ id: 'img-1', source: 'own', isCover: true, sortOrder: 0, createdAt: '2026-12-26T00:00:00.000Z' }],
@@ -34,6 +35,17 @@ describe('toAutoListingError', () => {
     const mapped = toAutoListingError({ status: 500, payload: { error: { code: 'MODEL_PROVIDER_NOT_CONFIGURED' } } });
     expect(mapped.retryable).toBe(false);
     expect(mapped.message).toContain('模型');
+  });
+
+  it('maps the stage 6 image codes to actionable messages', () => {
+    expect(toAutoListingError({ status: 409, payload: { error: { code: 'IMAGE_PROVIDER_NOT_CONFIGURED' } } }).message).toContain('未配置图片模型');
+    expect(toAutoListingError({ status: 409, payload: { error: { code: 'IMAGE_PROVIDER_NOT_CONFIGURED' } } }).retryable).toBe(false);
+    expect(toAutoListingError({ status: 502, payload: { error: { code: 'IMAGE_PROVIDER_AUTH_FAILED' } } }).message).toContain('API Key');
+    expect(toAutoListingError({ status: 502, payload: { error: { code: 'IMAGE_PROVIDER_QUOTA_EXCEEDED' } } }).message).toContain('配额不足');
+    expect(toAutoListingError({ status: 502, payload: { error: { code: 'IMAGE_PROVIDER_TIMEOUT' } } }).retryable).toBe(true);
+    expect(toAutoListingError({ status: 502, payload: { error: { code: 'IMAGE_PROVIDER_EMPTY' } } }).message).toContain('未返回图片');
+    expect(toAutoListingError({ status: 409, payload: { error: { code: 'IMAGE_BUDGET_EXCEEDED' } } }).message).toContain('6 张');
+    expect(toAutoListingError({ status: 409, payload: { error: { code: 'IMAGE_NOT_REGENERABLE' } } }).message).toContain('AI 生成图');
   });
 });
 
@@ -71,5 +83,32 @@ describe('createMockAutoListingApi', () => {
     const updated = await api.updateReference('draft-seed-1', { links: ['https://www.goofish.com/item?id=1082899415753'], referencePriceMinor: 149900 });
     expect(updated.referenceSummary?.source).toBe('manual');
     expect(updated.referenceSummary?.referencePriceMinor).toBe(149900);
+  });
+
+  it('regenerates one AI image in place and appends one without an imageId', async () => {
+    const aiDraft: ListingDraftVM = { ...seedDraft(), imageMode: 'ai', images: [
+      { id: 'img-ai-1', source: 'ai', isCover: true, checksum: 'aaa', sortOrder: 0, createdAt: '2026-12-26T00:00:00.000Z' },
+      { id: 'img-ai-2', source: 'ai', isCover: false, checksum: 'bbb', sortOrder: 1, createdAt: '2026-12-26T00:00:00.000Z' },
+    ] };
+    const api = createMockAutoListingApi([aiDraft]);
+    const replaced = await api.regenerateImage('draft-seed-1', 'img-ai-2');
+    expect(replaced.imageGenerationCount).toBe(1);
+    expect(replaced.images.find((image) => image.id === 'img-ai-2')?.checksum).not.toBe('bbb');
+    expect(replaced.images.find((image) => image.id === 'img-ai-1')?.checksum).toBe('aaa');
+    expect(replaced.title).toBe('耳机');
+    const appended = await api.regenerateImage('draft-seed-1');
+    expect(appended.images).toHaveLength(3);
+    expect(appended.images[2]?.source).toBe('ai');
+    expect(appended.imageGenerationCount).toBe(2);
+  });
+
+  it('refuses to regenerate an own image and enforces the 6-image budget', async () => {
+    const api = createMockAutoListingApi([seedDraft()]);
+    await expect(api.regenerateImage('draft-seed-1', 'img-1')).rejects.toMatchObject({ payload: { error: { code: 'IMAGE_NOT_REGENERABLE' } } });
+    const aiDraft: ListingDraftVM = { ...seedDraft(), imageMode: 'ai', imageGenerationCount: 6, images: [
+      { id: 'img-ai-1', source: 'ai', isCover: true, checksum: 'aaa', sortOrder: 0, createdAt: '2026-12-26T00:00:00.000Z' },
+    ] };
+    const capped = createMockAutoListingApi([aiDraft]);
+    await expect(capped.regenerateImage('draft-seed-1', 'img-ai-1')).rejects.toMatchObject({ payload: { error: { code: 'IMAGE_BUDGET_EXCEEDED' } } });
   });
 });

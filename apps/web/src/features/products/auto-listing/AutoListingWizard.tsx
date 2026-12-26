@@ -43,7 +43,7 @@ function readFilesAsDataUrls(files: FileList | File[]): Promise<Array<{ filename
 
 export function AutoListingWizard({ api, accountId, onClose, onPublished }: { api: AutoListingApi; accountId: string; onClose: () => void; onPublished?: (itemUrl: string) => void }) {
   const controller = useAutoListingController({ api, accountId });
-  const { draft, step, error, busy, publishResult, imageDataUrls } = controller;
+  const { draft, step, error, busy, regeneratingImageId, publishResult, imageDataUrls } = controller;
   useEscapeDismiss(true, onClose);
 
   const [promptText, setPromptText] = useState('');
@@ -53,7 +53,7 @@ export function AutoListingWizard({ api, accountId, onClose, onPublished }: { ap
   const [referenceLinks, setReferenceLinks] = useState('');
   const [referencePrice, setReferencePrice] = useState('');
   const [images, setImages] = useState<Array<{ filename: string; contentType: string; dataUrl: string }>>([]);
-  const [imageMode, setImageMode] = useState<'own' | 'mixed'>('own');
+  const [imageMode, setImageMode] = useState<'own' | 'ai' | 'mixed'>('own');
   const [formError, setFormError] = useState<string | undefined>();
   const [title, setTitle] = useState('');
   const [sellingPoints, setSellingPoints] = useState('');
@@ -132,7 +132,7 @@ export function AutoListingWizard({ api, accountId, onClose, onPublished }: { ap
 
   async function handlePublish() {
     if (!draft) return;
-    if (publishableImages.length < 1) { setFormError('发布至少需要 1 张自有图或 AI 生成图，请先上传实拍图。'); return; }
+    if (publishableImages.length < 1) { setFormError('发布至少需要 1 张自有图或 AI 生成图，请先上传实拍图或生成 AI 图。'); return; }
     if (priceDeviationBlocked && !confirmPriceDeviation) { setFormError('定价偏离参考价超过 ±50%，请勾选二次确认后再发布。'); return; }
     setFormError(undefined);
     try {
@@ -148,7 +148,7 @@ export function AutoListingWizard({ api, accountId, onClose, onPublished }: { ap
       <div className="auto-listing-head">
         <div>
           <h2>自动上架</h2>
-          <p>一句话生成草稿，人工确认后一键发布。M1 绝不自动发布；参考图只作比价，永不上架。</p>
+          <p>一句话生成草稿，人工确认后一键发布。绝不自动发布；参考图只作比价，永不上架。</p>
         </div>
         <Button variant="ghost" type="button" data-testid="auto-listing-close" onClick={onClose}>关闭</Button>
       </div>
@@ -195,10 +195,11 @@ export function AutoListingWizard({ api, accountId, onClose, onPublished }: { ap
           </div>}
           <span className="ui-field-hint">没图也能生成草稿，但发布前必须有图。二手、带瑕疵的商品请用实拍图，不要用 AI 图掩盖瑕疵。</span>
         </div>
-        <SelectField label="图片模式" value={imageMode} onChange={(event) => setImageMode(event.target.value as 'own' | 'mixed')} options={[
+        <SelectField label="图片模式" value={imageMode} onChange={(event) => setImageMode(event.target.value as 'own' | 'ai' | 'mixed')} options={[
           { value: 'own', label: '自有图' },
+          { value: 'ai', label: 'AI 生成图' },
           { value: 'mixed', label: '混合（自有图 + AI 图）' },
-        ]} hint="AI 生图是 M2 功能，当前版本仅支持自有图；选“混合”时草稿会提示你补传实拍图。" />
+        ]} hint="AI 图由云端图片模型生成（设置 → 图片模型），仅适用于全新、标准化的商品；二手、带瑕疵的商品请用实拍图。未配置图片模型时，生成后会提示去设置页配置，也可直接上传实拍图。" />
         <TextAreaField label="类似商品链接（手动参考，最多 3 条）" value={referenceLinks} onChange={(event) => setReferenceLinks(event.target.value)} rows={2} placeholder={'每行一条，例如：https://www.goofish.com/item?id=1082899415753'} hint="没有可用的闲鱼搜索接口（见参考检索 spike），请手动粘贴类似商品链接；只取标题与价格作参考，图不会被拿来上架。" />
         <InputField label="参考价（元）" type="number" min="0" step="0.01" inputMode="decimal" value={referencePrice} onChange={(event) => setReferencePrice(event.target.value)} placeholder="类似商品的中位价，留空则定价无对照" hint="定价偏离参考价 ±30% 警告、±50% 发布时硬拦（须二次确认）。" />
         <div className="auto-listing-actions">
@@ -207,13 +208,14 @@ export function AutoListingWizard({ api, accountId, onClose, onPublished }: { ap
       </section>}
 
       {step === 'generating' && <section className="auto-listing-panel" aria-label="生成中">
-        <p>正在生成草稿…文案、定价与参考摘要并行生成，图片沿用你上传的自有图。</p>
+        <p>正在生成草稿…文案、定价与参考摘要并行生成{draft?.imageMode !== 'own' ? '，AI 图片随后生成' : '，图片沿用你上传的自有图'}。</p>
         <ul className="auto-listing-progress">
           <li>文案生成：{draft?.status === 'generating' ? '进行中…' : '完成'}</li>
           <li>定价建议：{draft?.status === 'generating' ? '进行中…' : '完成'}</li>
           <li>市场参考：{draft?.referenceSummary ? '完成（手动参考）' : '等待参考价'}</li>
+          <li>AI 图片：{draft?.imageMode === 'own' ? '不生成（自有图模式）' : draft?.status === 'generating' ? '生成中…' : '完成'}</li>
         </ul>
-        <p className="ui-field-hint">生成失败会自动进入失败态，不会给你半截草稿；可点“重新生成文案”只重生成文案，不重生成图。</p>
+        <p className="ui-field-hint">文案生成失败会进入失败态，不出半截草稿；单张 AI 图失败不阻塞整单，可在确认页重试或上传实拍图。</p>
         <div className="auto-listing-actions">
           <Button variant="ghost" type="button" onClick={() => void controller.regenerateCopy()} disabled={busy}>重新生成文案</Button>
         </div>
@@ -224,6 +226,14 @@ export function AutoListingWizard({ api, accountId, onClose, onPublished }: { ap
         <div className="auto-listing-actions">
           <Button variant="primary" type="button" onClick={() => void controller.regenerateCopy()} disabled={busy}>重新生成文案</Button>
           <Button variant="ghost" type="button" onClick={controller.reset}>重新写提示</Button>
+        </div>
+      </section>}
+
+      {step === 'archived' && <section className="auto-listing-panel" aria-label="草稿已归档">
+        <p>草稿已归档，不会再发布；可在草稿列表中查看。</p>
+        <div className="auto-listing-actions">
+          <Button variant="primary" type="button" onClick={controller.reset}>再来一件</Button>
+          <Button variant="ghost" type="button" onClick={onClose}>返回商品目录</Button>
         </div>
       </section>}
 
@@ -248,18 +258,24 @@ export function AutoListingWizard({ api, accountId, onClose, onPublished }: { ap
         </div>}
         <div className="auto-listing-field">
           <span className="ui-field-label">商品图（{publishableImages.length} 张可发布）</span>
-          {publishableImages.length === 0 && <p className="auto-listing-error" role="alert">还没有可发布的图：请回到第一步上传自有实拍图。</p>}
+          {publishableImages.length === 0 && <p className="auto-listing-error" role="alert">还没有可发布的图：请回到第一步上传自有实拍图，或点“生成一张 AI 图”。</p>}
           <div className="auto-listing-thumbs">
             {publishableImages.map((image) => {
               const dataUrl = image.dataUrl ?? imageDataUrls[image.id];
+              const regeneratingThis = regeneratingImageId === image.id;
               return <figure key={image.id}>
                 {dataUrl ? <img src={dataUrl} alt={image.isCover ? '主图' : '商品图'} /> : <span className="auto-listing-thumb-placeholder">图片加载中…</span>}
-                <figcaption>{image.isCover ? '主图' : '详情图'}</figcaption>
+                <figcaption>{image.isCover ? '主图' : '详情图'}{image.source === 'ai' ? ' · AI 生成' : ''}</figcaption>
+                {image.source === 'ai' && <button type="button" onClick={() => void controller.regenerateImage(image.id)} disabled={busy || regeneratingImageId !== undefined}>{regeneratingThis ? '重新生成中…' : '重新生成'}</button>}
                 {!image.isCover && <button type="button" onClick={() => void controller.saveDraft({ imagePatch: { imageId: image.id, isCover: true } })}>设为主图</button>}
               </figure>;
             })}
           </div>
           {coverImage && <p className="ui-field-hint">主图为第 {publishableImages.indexOf(coverImage) + 1} 张；发布时图片按此顺序上传。</p>}
+          {draft.imageMode !== 'own' && <p className="ui-field-hint">本草稿已生成 AI 图 {draft.imageGenerationCount} / 6 张（含重试）；AI 图仅适用于全新、标准化的商品，发布前请逐张核对。</p>}
+          {draft.imageMode !== 'own' && publishableImages.length < 9 && draft.imageGenerationCount < 6 && <div className="auto-listing-actions">
+            <Button variant="ghost" type="button" onClick={() => void controller.regenerateImage()} disabled={busy || regeneratingImageId !== undefined}>{regeneratingImageId === '__append__' ? '生成中…' : '生成一张 AI 图'}</Button>
+          </div>}
         </div>
         {priceDeviationBlocked && <label className="auto-listing-confirm">
           <input type="checkbox" checked={confirmPriceDeviation} onChange={(event) => setConfirmPriceDeviation(event.target.checked)} />

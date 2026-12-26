@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { toAutoListingError, type AutoListingApi, type AutoListingError } from './api';
 import type { ListingDraftGenerateInput, ListingDraftPatch, ListingDraftPublishInput, ListingDraftPublishResult, ListingDraftVM } from './types';
 
-export type AutoListingStep = 'prompt' | 'generating' | 'review' | 'published' | 'failed';
+export type AutoListingStep = 'prompt' | 'generating' | 'review' | 'published' | 'failed' | 'archived';
 
 /** Pure step mapping from a draft's server status (unit-tested). */
 export function autoListingStepForDraft(draft: ListingDraftVM | undefined): AutoListingStep {
@@ -10,6 +10,9 @@ export function autoListingStepForDraft(draft: ListingDraftVM | undefined): Auto
   if (draft.status === 'generating' || draft.status === 'publishing') return 'generating';
   if (draft.status === 'draft' || draft.status === 'ready') return 'review';
   if (draft.status === 'published') return 'published';
+  // Stage 6 M2 (N-2 fix): an archived draft is its own step — it used to
+  // fall through to 'failed' and show "草稿生成失败：未知错误".
+  if (draft.status === 'archived') return 'archived';
   return 'failed';
 }
 
@@ -26,6 +29,7 @@ export function useAutoListingController({ api, accountId, pollMs = 2000 }: UseA
   const [busy, setBusy] = useState(false);
   const [publishResult, setPublishResult] = useState<ListingDraftPublishResult | undefined>();
   const [imageDataUrls, setImageDataUrls] = useState<Record<string, string>>({});
+  const [regeneratingImageId, setRegeneratingImageId] = useState<string | undefined>();
   const draftRef = useRef<ListingDraftVM | undefined>(undefined);
   draftRef.current = draft;
 
@@ -103,6 +107,36 @@ export function useAutoListingController({ api, accountId, pollMs = 2000 }: UseA
     }
   }, [api, applyDraft]);
 
+  /**
+   * Stage 6 M2: regenerate one AI image (imageId) or append one AI image
+   * (no imageId — the retry path when the initial generation failed).
+   * Only that image's preview is reloaded; other images, copy and price
+   * are untouched. While one image regenerates, its button is disabled.
+   */
+  const regenerateImage = useCallback(async (imageId?: string) => {
+    const current = draftRef.current;
+    if (!current) return undefined;
+    setRegeneratingImageId(imageId ?? '__append__');
+    setError(undefined);
+    try {
+      const updated = await api.regenerateImage(current.id, imageId);
+      if (imageId) {
+        setImageDataUrls((previous) => {
+          const next = { ...previous };
+          delete next[imageId];
+          return next;
+        });
+      }
+      applyDraft(updated);
+      return updated;
+    } catch (caught) {
+      setError(toAutoListingError(caught));
+      return undefined;
+    } finally {
+      setRegeneratingImageId(undefined);
+    }
+  }, [api, applyDraft]);
+
   const saveDraft = useCallback(async (patch: ListingDraftPatch) => {
     const current = draftRef.current;
     if (!current) return undefined;
@@ -165,6 +199,7 @@ export function useAutoListingController({ api, accountId, pollMs = 2000 }: UseA
     const current = draftRef.current;
     if (!current) return;
     setBusy(true);
+    setError(undefined);
     try {
       applyDraft(await api.archive(current.id));
     } catch (caught) {
@@ -187,10 +222,12 @@ export function useAutoListingController({ api, accountId, pollMs = 2000 }: UseA
     step,
     error,
     busy,
+    regeneratingImageId,
     publishResult,
     imageDataUrls,
     generate,
     regenerateCopy,
+    regenerateImage,
     saveDraft,
     updateReference,
     publish,

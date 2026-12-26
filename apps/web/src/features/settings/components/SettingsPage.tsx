@@ -3,6 +3,7 @@ import { Form } from '../../../shared/ui/Form';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { chooseFirstAvailableAccountId, useAccountContext } from '../../../app/account-context';
 import { createCredentialApi, createMockAutoReplyAgentSettingsApi, createMockCredentialApi, createMockOpenAISettingsApi, type AutoReplyAgentSettingsApi, type CredentialApi, type OpenAISettingsApi, type InviteApi } from '../api';
+import { createMockImageProviderSettingsApi, type ImageProviderSettingsApi } from '../image-provider-api';
 import { resolveRuntimeApi } from '../../../api/runtime';
 import { useAutoReplyAgentSettingsController } from '../agent-settings-controller';
 import { AutoReplyAgentPanel } from './AutoReplyAgentPanel';
@@ -12,6 +13,7 @@ import { AccountProxyPanel } from './AccountProxyPanel';
 import { useCredentialController } from '../controller';
 import type { CredentialRefVM } from '../types';
 import { OpenAISettingsPanel } from './OpenAISettingsPanel';
+import { ImageProviderPanel } from './ImageProviderPanel';
 import type { ModelProviderApi } from '../model-provider-api';
 import type { ProviderModelsVM } from '../model-provider-api';
 import { Button } from '../../../shared/ui/Button';
@@ -28,11 +30,12 @@ const tabs: Array<{ id: TabKey; label: string; mobileLabel: string; meta: string
   { id: 'invites', label: '邀请码管理', mobileLabel: '邀请码', meta: 'Admin Only' },
 ];
 
-export function SettingsPage({ adminRole, inviteApi, api: providedApi, agentApi: providedAgentApi, openaiApi: providedOpenaiApi, modelApi: providedModelApi, proxyApi: providedProxyApi }: { adminRole?: string; inviteApi: InviteApi; api?: CredentialApi; agentApi?: AutoReplyAgentSettingsApi; openaiApi?: OpenAISettingsApi; modelApi?: ModelProviderApi; proxyApi?: AccountProxyApi }) {
+export function SettingsPage({ adminRole, inviteApi, api: providedApi, agentApi: providedAgentApi, openaiApi: providedOpenaiApi, imageProviderApi: providedImageProviderApi, modelApi: providedModelApi, proxyApi: providedProxyApi }: { adminRole?: string; inviteApi: InviteApi; api?: CredentialApi; agentApi?: AutoReplyAgentSettingsApi; openaiApi?: OpenAISettingsApi; imageProviderApi?: ImageProviderSettingsApi; modelApi?: ModelProviderApi; proxyApi?: AccountProxyApi }) {
   const { accounts, accountsLoading, accountsError, currentAccountId, setCurrentAccountId, refreshAccounts } = useAccountContext();
   const api = useMemo(() => providedApi ?? createCredentialApiFromRuntime(), [providedApi]);
   const agentApi = useMemo(() => resolveRuntimeApi(providedAgentApi, createMockAutoReplyAgentSettingsApi, 'AUTO_REPLY_AGENT_API_NOT_PROVIDED'), [providedAgentApi]);
   const openaiApi = useMemo(() => resolveRuntimeApi(providedOpenaiApi, createMockOpenAISettingsApi, 'OPENAI_SETTINGS_API_NOT_PROVIDED'), [providedOpenaiApi]);
+  const imageProviderApi = useMemo(() => resolveRuntimeApi(providedImageProviderApi, createMockImageProviderSettingsApi, 'IMAGE_PROVIDER_SETTINGS_API_NOT_PROVIDED'), [providedImageProviderApi]);
   const modelApi = useMemo(() => providedModelApi ?? createEmptyModelProviderApi(), [providedModelApi]);
   const proxyApi = useMemo(() => resolveRuntimeApi(providedProxyApi, createMockAccountProxyApi, 'ACCOUNT_PROXY_API_NOT_PROVIDED'), [providedProxyApi]);
   const [activeTab, setActiveTab] = useState<TabKey>('autoReply');
@@ -98,7 +101,10 @@ export function SettingsPage({ adminRole, inviteApi, api: providedApi, agentApi:
                 ? <AutoReplyAgentPanel key={currentAccountId ?? ''} controller={agentController} accountName={selectedAccount?.displayName} accountId={currentAccountId} />
                 : activeTab === 'proxy'
                   ? <AccountProxyPanel key={currentAccountId ?? ''} controller={proxyController} accountName={selectedAccount?.displayName} accountId={currentAccountId} onSaved={() => { void refreshAccounts(); }} />
-                  : <OpenAISettingsPanel key={currentAccountId ?? ''} accountId={currentAccountId ?? ''} accountName={selectedAccount?.displayName} api={openaiApi} modelApi={modelApi} accountsLoading={accountsLoading} accountsError={accountsError} />}
+                  : <div>
+                    <OpenAISettingsPanel key={currentAccountId ?? ''} accountId={currentAccountId ?? ''} accountName={selectedAccount?.displayName} api={openaiApi} modelApi={modelApi} accountsLoading={accountsLoading} accountsError={accountsError} />
+                    <ImageProviderPanel key={`image-${currentAccountId ?? ''}`} accountId={currentAccountId ?? ''} accountName={selectedAccount?.displayName} api={imageProviderApi} />
+                  </div>}
         </div>
       </div>
       {editor && <CredentialEditor mode={editor} accountId={currentAccountId ?? ''} credential={selectedCredential} onClose={() => { setEditor(null); setSelectedCredential(undefined); }} onCreate={controller.create} onUpdate={controller.update} onRotate={controller.rotate} />}

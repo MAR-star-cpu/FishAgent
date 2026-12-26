@@ -83,6 +83,12 @@
 - SQL 全部幂等（`IF NOT EXISTS`），重放第二遍不报错；M1 不创建 `reference` 图片行（D-13 降级：参考检索为手动粘贴链接 + 手动参考价，见 `docs/operations/reference-search-spike-stage5.md`），但表结构已把硬拦截做死。
 - 回滚：只回退应用到旧版（无自动上架），保留两张表用于审计；已发布的商品不受影响（商品行在 `products.products` 里，草稿只做回填）。
 
+## 087 图片模型配置与生图预算（阶段 6 M2，D-11/D-12）
+
+- `087_image_provider_and_listing_images.sql`：放宽 `accounts.credential_refs` 的 purpose CHECK 为 `('model_client', 'image_model_client')`（drop 后重建，幂等），图片模型配置复用同一套加密凭证库（ApiKeyCredentialService + credential-crypto，不另造密钥管理）；为 `products.listing_drafts` 增加 `image_generation_count integer NOT NULL DEFAULT 0`，每次生图尝试（初次生成 + 重新生成，成功失败都计）都消耗预算，单草稿上限 6 张。
+- SQL 全部幂等（`IF NOT EXISTS` / `DROP CONSTRAINT IF EXISTS`），重放第二遍不报错；每账号仅一个生效图片配置由 `ImageProviderSettingsService` 在应用层保证（024 已去掉 `(account_id, kind, purpose)` 唯一约束，服务层做一账号一配置检查）。
+- 回滚：只回退应用到旧版（无 AI 生图，草稿仍可走自有图片发布），保留 `image_generation_count` 列与放宽后的 purpose 约束用于审计；已生成的 AI 图行（`source='ai'`）保留在 `listing_draft_images`，发布守卫不变（reference 图仍硬拦 409）。
+
 ## 029 coupon batch sequence 迁移纪律
 
 - Apply：先执行 `029_coupon_batch_sequence.sql`，再发布读取 `sequence_id` 的 API；迁移会创建全局 sequence、回填旧批次、校准下一值并建立唯一约束。

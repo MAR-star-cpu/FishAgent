@@ -47,11 +47,11 @@ export class ApiKeyCredentialService {
     }
   }
 
-  async create(input: { adminId: string; accountId: string; provider: string; alias: string; label?: string; apiKey: string; metadata?: Record<string, string>; requestId: string; traceId: string }): Promise<CredentialRefView> {
+  async create(input: { adminId: string; accountId: string; provider: string; alias: string; label?: string; apiKey: string; metadata?: Record<string, string>; purpose?: 'model_client' | 'image_model_client'; requestId: string; traceId: string }): Promise<CredentialRefView> {
     this.validateKeyInput(input);
     const fingerprint = credentialFingerprint(input.apiKey);
     try {
-      const ref = await this.store.createCredentialRef({ ...input, secretCiphertext: encryptCredentialValue(input.apiKey, this.encryptionKey), fingerprint });
+      const ref = await this.store.createCredentialRef({ ...input, purpose: input.purpose ?? 'model_client', secretCiphertext: encryptCredentialValue(input.apiKey, this.encryptionKey), fingerprint });
       if (ref.purpose === 'model_client') await this.store.bumpModelProviderConfigGeneration({ adminId: input.adminId, accountId: ref.accountId });
       await this.audit({ actorId: input.adminId, action: 'credential_ref.created', targetRef: ref.id, requestId: input.requestId, traceId: input.traceId, payload: { provider: ref.provider, alias: ref.alias, kind: ref.kind, purpose: ref.purpose, fingerprint: ref.fingerprint }, accountId: ref.accountId });
       return ref;

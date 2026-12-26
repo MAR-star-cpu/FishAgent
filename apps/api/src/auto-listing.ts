@@ -5,14 +5,29 @@ import type { ObjectStorage } from './object-storage.js';
 import { normalizeProductCatalogSearchText } from './auto-reply-product-search.js';
 import type { ProductPublishService, ProductPublishSpecOverride } from './product-publish.js';
 import { ProductService, ServiceError } from './services.js';
+import {
+  IMAGE_GENERATION_INITIAL_COUNT,
+  IMAGE_GENERATION_MAX_IMAGES_PER_DRAFT,
+  ImageGenerationError,
+  buildImagePrompts,
+  generateImage,
+  imageGenerationChecksum,
+  isNonNewCondition,
+  type GeneratedImage,
+  type ImageGenerationRequest,
+} from './image-generation.js';
+import type { ImageProviderResolvedConfig } from './image-provider-settings.js';
 
 /**
  * Stage 5 M1 — auto-listing drafts (OVERALL_PLAN stage 5, AUTO_LISTING_DESIGN).
+ * Stage 6 M2 adds AI image generation (D-11/D-12): OpenAI-compatible
+ * `images/generations` via the per-account image provider config; images land
+ * in object storage as source='ai' rows and publish through the same guards.
  *
  * Flow: prompt -> async draft (copy + pricing + own images in parallel,
  * reference retrieval read-only/manual) -> draft page (editable) ->
  * "confirm & publish" calls the existing ProductPublishService.publish().
- * M1 NEVER auto-publishes: publish() only runs after a human confirms.
+ * M1/M2 NEVER auto-publish: publish() only runs after a human confirms.
  *
  * Guards (D-12/D-15, reusing stage 1 D-05, not rebuilt):
  * - source='reference' images are hard-blocked from publish (409).
@@ -22,6 +37,9 @@ import { ProductService, ServiceError } from './services.js';
  * - MTOP 429 pause (30 min/account) is enforced inside
  *   XianyuMtopClient.callApi for the publish API (D-05); this service
  *   does not re-implement it.
+ * - AI images: per-draft generation budget 6 attempts (initial + retries);
+ *   a failed generation never blocks the draft — copy stays, the failure is
+ *   a warning, and the human retries one image or uploads their own photo.
  */
 
 export const AUTO_LISTING_DAILY_LIMIT = 10;
@@ -32,6 +50,9 @@ export const AUTO_LISTING_MAX_IMAGES = 9;
 export const AUTO_LISTING_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const AUTO_LISTING_GENERATION_LEASE_MS = 5 * 60_000;
 export const AUTO_LISTING_GENERATION_TIMEOUT_MS = 120_000;
+/** Stage 6 M2: per-draft AI image budget (attempts, initial + retries). */
+export const AUTO_LISTING_IMAGE_BUDGET = IMAGE_GENERATION_MAX_IMAGES_PER_DRAFT;
+export const AUTO_LISTING_IMAGE_INITIAL_COUNT = IMAGE_GENERATION_INITIAL_COUNT;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const GOOFISH_ITEM_PATTERN = /goofish\.com\/item\?[^#]*\bid=(\d+)/i;
@@ -195,6 +216,8 @@ export class ListingDraftService {
     private readonly audit: (input: { actorId: string; action: string; targetRef?: string; requestId: string; traceId: string; payload: unknown; accountId?: string }) => Promise<string>,
     private readonly objectStorage: ObjectStorage,
     private readonly now: () => number = Date.now,
+    private readonly resolveImageProvider: (adminId: string, accountId: string) => Promise<ImageProviderResolvedConfig | undefined> = async () => undefined,
+    private readonly generateImageFn: (input: ImageGenerationRequest) => Promise<GeneratedImage> = generateImage,
   ) {}
 
   async generate(input: ListingDraftGenerateInput): Promise<ListingDraftView> {
@@ -274,7 +297,10 @@ export class ListingDraftService {
     if (duplicateTitle) warnings.push(`标题与已有商品“${duplicateTitle}”重复，请修改后发布，避免重复铺货`);
     // Price deviation vs the manual reference median.
     warnings.push(...priceDeviationWarnings(priceMinor, draft.referenceSummary?.medianMinor));
-    if (prompt.imageMode !== 'own') warnings.push('AI 生图为 M2 功能，当前草稿仅支持自有图；请上传实拍图后再发布');
+    // Stage 6 M2: AI images (only when the draft asked for them). A failed
+    // image never blocks the draft — copy stays, the failure is a warning,
+    // and the human retries one image or uploads their own photo.
+    await this.generateDraftImages(draft, title, generated, warnings);
     if (!draft.referenceSummary) warnings.push('未填参考价，定价无市场对照；建议粘贴 1–3 条类似商品链接并填写参考价');
     const updated = await this.store.updateListingDraft({
       adminId: draft.adminId,
@@ -313,7 +339,7 @@ export class ListingDraftService {
     const messages = [
       {
         role: 'system' as const,
-        content: '你是闲鱼商品文案编辑。只输出 JSON，不要解释过程。\n铁律：\n1. 只写用户提供的事实，不虚构品牌、型号、参数、成色、配件、保修与发货时效；不确定的写“以实物为准”或留空，不许编。\n2. 标题 ≤30 字，不堆砌关键词，不用“全网最低/第一/正品保证”等绝对化用语。\n3. 描述 ≤2000 字，分段：商品概况 / 成色与瑕疵（有瑕疵必须写）/ 配件清单 / 适用场景 / 发货与售后。\n4. 价格建议必须给出来源（用户区间 / 参考价中位数），偏离参考价中位数 ±30% 以上要在 priceReason 里说明。\n5. 输出 JSON 字段：title, sellingPoints(3-5条), description, priceMinor(整数分), originalPriceMinor?, priceReason。',
+        content: '你是闲鱼商品文案编辑。只输出 JSON，不要解释过程。\n铁律：\n1. 只写用户提供的事实，不虚构品牌、型号、参数、成色、配件、保修与发货时效；不确定的写“以实物为准”或留空，不许编。\n2. 标题 ≤30 字，不堆砌关键词，不用“全网最低/第一/正品保证”等绝对化用语。\n3. 描述 ≤2000 字，分段：商品概况 / 成色与瑕疵（有瑕疵必须写）/ 配件清单 / 适用场景 / 发货与售后。\n4. 价格建议必须给出来源（用户区间 / 参考价中位数），偏离参考价中位数 ±30% 以上要在 priceReason 里说明。\n5. 输出 JSON 字段：title, sellingPoints(3-5条), description, priceMinor(整数分), originalPriceMinor?, priceReason, imagePrompts[](给生图用的英文提示词，主图+细节图各一条，最多 3 条；只描述商品本身与拍摄方式，不编品牌参数)。',
       },
       { role: 'user' as const, content: userPrompt },
     ];
@@ -328,6 +354,110 @@ export class ListingDraftService {
       if (parsed && typeof parsed.title === 'string' && typeof parsed.description === 'string') return parsed;
     }
     return undefined;
+  }
+
+  /**
+   * Stage 6 M2: generate the draft's AI images after the copy is ready.
+   * Runs only when imageMode is 'ai'/'mixed' and no AI image exists yet
+   * (a copy-regen must not duplicate images). Every attempt consumes one
+   * unit of the per-draft budget of 6, successful or not; a failed image
+   * only adds a warning — the draft still lands in 'draft' with its copy,
+   * and the human retries or uploads their own photo. No image provider
+   * configured is a warning too, never a failed draft.
+   */
+  private async generateDraftImages(draft: ListingDraftRecord, title: string, generated: Record<string, unknown>, warnings: string[]): Promise<void> {
+    const prompt = draft.prompt;
+    if (prompt.imageMode === 'own') return;
+    // D-12 honesty: AI images are only for new, standardised goods.
+    if (isNonNewCondition(prompt.condition)) warnings.push('该商品为二手/非全新，建议用实拍图；AI 图不得用于掩盖瑕疵，发布前请逐张核对');
+    const existing = await this.store.listListingDraftImages(draft.adminId, draft.id);
+    if (existing.some((image) => image.source === 'ai')) return;
+    const remainingBudget = AUTO_LISTING_IMAGE_BUDGET - draft.imageGenerationCount;
+    if (remainingBudget <= 0) {
+      warnings.push(`单草稿生图已达上限 ${AUTO_LISTING_IMAGE_BUDGET} 张（含重试），请上传自己的图片`);
+      return;
+    }
+    const provider = await this.resolveImageProvider(draft.adminId, draft.accountId);
+    if (!provider) {
+      warnings.push('未配置图片模型，请先配置或上传自己的图片（设置 → 图片模型）');
+      return;
+    }
+    const prompts = buildImagePrompts({ ...draft, title }, generated, Math.min(AUTO_LISTING_IMAGE_INITIAL_COUNT, remainingBudget));
+    let attempts = 0;
+    let succeeded = 0;
+    for (let index = 0; index < prompts.length; index++) {
+      attempts += 1;
+      await this.store.updateListingDraft({ adminId: draft.adminId, draftId: draft.id, patch: { imageGenerationCount: draft.imageGenerationCount + attempts } });
+      try {
+        const image = await this.generateImageFn({ config: { baseUrl: provider.baseUrl, apiKey: provider.apiKey, model: provider.model, timeoutMs: provider.timeoutMs }, prompt: prompts[index]! });
+        await this.storeAiImage(draft, image, prompts[index]!, existing.length + succeeded);
+        succeeded += 1;
+      } catch (error) {
+        warnings.push(`第 ${index + 1} 张 AI 图生成失败（${imageFailureMessage(error)}），可点“生成 AI 图”重试，或上传自己的图片`);
+      }
+    }
+    if (succeeded === 0) warnings.push('AI 图一张也没生成成功，草稿文案与定价不受影响；可稍后重试，或上传自己的图片后发布');
+  }
+
+  private async storeAiImage(draft: ListingDraftRecord, image: GeneratedImage, generationPrompt: string, sortOrder: number): Promise<ListingDraftImageRecord> {
+    const checksum = imageGenerationChecksum(image.data);
+    const extension = image.mimeType === 'image/jpeg' ? 'jpg' : image.mimeType.split('/')[1] ?? 'png';
+    const storageKey = `auto-listing/${draft.id}/ai-${sortOrder}-${checksum.slice(0, 12)}.${extension}`;
+    await this.objectStorage.putObject({ key: storageKey, body: image.data, contentType: image.mimeType });
+    return this.store.addListingDraftImage({ adminId: draft.adminId, draftId: draft.id, storageKey, source: 'ai', isCover: sortOrder === 0, checksum, mimeType: image.mimeType, generationPrompt, sortOrder });
+  }
+
+  /**
+   * Stage 6 M2: regenerate one AI image, or append one AI image when no
+   * imageId is given (the retry path for a failed initial generation).
+   * Only that image row is replaced — other images and the copy are
+   * untouched. The old object bytes stay in storage unreferenced (there is
+   * no single-object delete; a retention sweep can clean unreferenced
+   * keys). A failed regeneration leaves the old image in place.
+   */
+  async regenerateImage(input: { adminId: string; draftId: string; imageId?: string; requestId: string; traceId: string }): Promise<ListingDraftView> {
+    const draft = await this.requireDraft(input.adminId, input.draftId);
+    if (draft.status !== 'draft') throw new ServiceError(409, 'DRAFT_NOT_REGENERABLE', '只有待确认的草稿可以重新生成图片');
+    if (draft.imageGenerationCount >= AUTO_LISTING_IMAGE_BUDGET) throw new ServiceError(409, 'IMAGE_BUDGET_EXCEEDED', `单草稿生图已达上限 ${AUTO_LISTING_IMAGE_BUDGET} 张（含重试），请上传自己的图片或归档后重新生成草稿`);
+    const images = await this.store.listListingDraftImages(input.adminId, draft.id);
+    let target: ListingDraftImageRecord | undefined;
+    let promptText: string;
+    let sortOrder: number;
+    if (input.imageId) {
+      target = images.find((image) => image.id === input.imageId);
+      if (!target) throw new ServiceError(404, 'NOT_FOUND', 'listing draft image not found');
+      if (target.source !== 'ai') throw new ServiceError(409, 'IMAGE_NOT_REGENERABLE', '只有 AI 生成图可以重新生成，自有图请重新上传');
+      promptText = target.generationPrompt?.trim() || buildImagePrompts(draft, {}, 1)[0]!;
+      sortOrder = target.sortOrder;
+    } else {
+      if (images.length >= AUTO_LISTING_MAX_IMAGES) throw new ServiceError(422, 'VALIDATION_FAILED', '草稿图片已达 9 张上限');
+      promptText = buildImagePrompts(draft, {}, 1)[0]!;
+      sortOrder = images.length === 0 ? 0 : Math.max(...images.map((image) => image.sortOrder)) + 1;
+    }
+    const provider = await this.resolveImageProvider(input.adminId, draft.accountId);
+    if (!provider) throw new ServiceError(409, 'IMAGE_PROVIDER_NOT_CONFIGURED', '未配置图片模型，请先配置或上传自己的图片（设置 → 图片模型）');
+    // The attempt consumes budget even when it fails (design §7.2, "含重试").
+    const counted = await this.store.updateListingDraft({ adminId: input.adminId, draftId: draft.id, patch: { imageGenerationCount: draft.imageGenerationCount + 1 } });
+    if (!counted) throw new ServiceError(404, 'NOT_FOUND', 'listing draft not found');
+    let generated: GeneratedImage;
+    try {
+      generated = await this.generateImageFn({ config: { baseUrl: provider.baseUrl, apiKey: provider.apiKey, model: provider.model, timeoutMs: provider.timeoutMs }, prompt: promptText });
+    } catch (error) {
+      if (error instanceof ImageGenerationError) throw new ServiceError(502, error.code, error.message);
+      throw new ServiceError(502, 'IMAGE_PROVIDER_FAILED', error instanceof Error ? error.message : '图片模型调用失败');
+    }
+    if (target) {
+      const checksum = imageGenerationChecksum(generated.data);
+      const extension = generated.mimeType === 'image/jpeg' ? 'jpg' : generated.mimeType.split('/')[1] ?? 'png';
+      const storageKey = `auto-listing/${draft.id}/ai-${target.sortOrder}-${checksum.slice(0, 12)}.${extension}`;
+      await this.objectStorage.putObject({ key: storageKey, body: generated.data, contentType: generated.mimeType });
+      await this.store.updateListingDraftImage({ adminId: input.adminId, draftId: draft.id, imageId: target.id, patch: { storageKey, checksum, generationPrompt: promptText, mimeType: generated.mimeType } });
+    } else {
+      await this.storeAiImage(draft, generated, promptText, sortOrder);
+    }
+    await this.audit({ actorId: input.adminId, action: 'listing.draft.image_regenerated', targetRef: draft.id, requestId: input.requestId, traceId: input.traceId, accountId: draft.accountId, payload: { imageId: target?.id, replaced: Boolean(target), imageGenerationCount: draft.imageGenerationCount + 1 } });
+    const fresh = await this.requireDraft(input.adminId, draft.id);
+    return { draft: fresh, images: await this.store.listListingDraftImages(input.adminId, draft.id) };
   }
 
   private async findGeneratingDraft(draftId: string): Promise<ListingDraftRecord | undefined> {
@@ -611,6 +741,12 @@ function parsePostageMode(value: string | undefined): 'free' | 'distance' | 'fix
 function parseLocationLabel(value: string | undefined): { area?: string } | undefined {
   if (!value?.trim()) return undefined;
   return { area: value.trim() };
+}
+
+/** Human-readable reason for a failed image attempt (warning text, never a secret). */
+function imageFailureMessage(error: unknown): string {
+  if (error instanceof ImageGenerationError) return error.message;
+  return error instanceof Error ? error.message : '未知错误';
 }
 
 export function mapListingStoreError(error: unknown): Error {

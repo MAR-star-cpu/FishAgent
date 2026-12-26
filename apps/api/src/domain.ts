@@ -242,6 +242,8 @@ export interface ListingDraftRecord {
   errorCode?: string;
   errorMessage?: string;
   generationVersion: number;
+  /** Stage 6 M2: every image-generation attempt (initial + regenerate), successful or not. Cap is 6/draft (AUTO_LISTING_DESIGN §7.2, "含重试"). */
+  imageGenerationCount: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -1436,7 +1438,7 @@ export interface CredentialRefRecord {
   id: string;
   accountId: string;
   kind: 'api_key';
-  purpose: 'model_client';
+  purpose: 'model_client' | 'image_model_client';
   label?: string;
   status: CredentialRefStatus;
   version: number;
@@ -1699,7 +1701,7 @@ export interface Store {
   listCredentialRefs(adminId: string, accountId: string): Promise<CredentialRefRecord[]>;
   getCredentialRef(adminId: string, credentialId: string): Promise<CredentialRefRecord | undefined>;
   getCredentialRefSecret(adminId: string, credentialId: string): Promise<CredentialRefSecretRecord | undefined>;
-  createCredentialRef(input: { adminId: string; accountId: string; provider: string; alias: string; label?: string; secretCiphertext: string; fingerprint: string; metadata?: Record<string, string> }): Promise<CredentialRefRecord>;
+  createCredentialRef(input: { adminId: string; accountId: string; provider: string; alias: string; label?: string; secretCiphertext: string; fingerprint: string; metadata?: Record<string, string>; purpose?: 'model_client' | 'image_model_client' }): Promise<CredentialRefRecord>;
   updateCredentialRef(input: { adminId: string; credentialId: string; expectedVersion: number; provider?: string; alias?: string; label?: string; metadata?: Record<string, string> }): Promise<CredentialRefRecord | undefined>;
   rotateCredentialRef(input: { adminId: string; credentialId: string; expectedVersion: number; secretCiphertext: string; fingerprint: string }): Promise<CredentialRefRecord | undefined>;
   /** Re-encrypts an existing credential secret in place (key migration only). Bumps key_version/version, never changes the secret itself. */
@@ -1904,12 +1906,12 @@ export interface Store {
   listGeneratingListingDrafts(limit: number): Promise<ListingDraftRecord[]>;
   /** Atomically lease one 'generating' draft to a worker (claimed_at fencing, leaseMs). Returns false when already claimed or not generating. */
   claimListingDraftForGeneration(draftId: string, leaseMs: number): Promise<boolean>;
-  updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null } }): Promise<ListingDraftRecord | undefined>;
+  updateListingDraft(input: { adminId: string; draftId: string; expectedGenerationVersion?: number; patch: Partial<Pick<ListingDraftRecord, 'title' | 'sellingPoints' | 'description' | 'priceMinor' | 'originalPriceMinor' | 'priceReason' | 'categoryCode' | 'referenceSummary' | 'warnings' | 'status' | 'publishProductId' | 'externalProductRef'>> & { publishedAt?: string | null; errorCode?: string | null; errorMessage?: string | null; generationVersion?: number; claimedAt?: string | null; imageGenerationCount?: number } }): Promise<ListingDraftRecord | undefined>;
   /** Atomically move a 'draft' (or 'ready') draft to 'publishing'. Returns false when the draft is in any other status — this is the double-publish guard. */
   claimListingDraftForPublish(adminId: string, draftId: string): Promise<ListingDraftRecord | undefined>;
   addListingDraftImage(input: { adminId: string; draftId: string; storageKey?: string; source: ListingDraftImageSource; isCover?: boolean; sourceUrl?: string; sourceSeller?: string; generationPrompt?: string; checksum?: string; mimeType?: string; sortOrder?: number }): Promise<ListingDraftImageRecord>;
   listListingDraftImages(adminId: string, draftId: string): Promise<ListingDraftImageRecord[]>;
-  updateListingDraftImage(input: { adminId: string; draftId: string; imageId: string; patch: { isCover?: boolean; sortOrder?: number } }): Promise<ListingDraftImageRecord | undefined>;
+  updateListingDraftImage(input: { adminId: string; draftId: string; imageId: string; patch: { isCover?: boolean; sortOrder?: number; storageKey?: string; checksum?: string; generationPrompt?: string; mimeType?: string } }): Promise<ListingDraftImageRecord | undefined>;
   /** Published-draft count for one account since dayStart (ISO), for the D-15 daily cap. */
   countListingDraftsPublishedSince(adminId: string, accountId: string, dayStart: string): Promise<number>;
   /** published_at of the most recent published draft for one account, for the ≥60s publish interval. */

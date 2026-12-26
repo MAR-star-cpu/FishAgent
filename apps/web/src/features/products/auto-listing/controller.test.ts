@@ -11,6 +11,7 @@ function draftWith(status: ListingDraftVM['status']): ListingDraftVM {
     warnings: [],
     status,
     generationVersion: 1,
+    imageGenerationCount: 0,
     createdAt: '2026-12-26T00:00:00.000Z',
     updatedAt: '2026-12-26T00:00:00.000Z',
     images: [],
@@ -26,6 +27,7 @@ describe('autoListingStepForDraft', () => {
     expect(autoListingStepForDraft(draftWith('ready'))).toBe('review');
     expect(autoListingStepForDraft(draftWith('published'))).toBe('published');
     expect(autoListingStepForDraft(draftWith('failed'))).toBe('failed');
-    expect(autoListingStepForDraft(draftWith('archived'))).toBe('failed');
+    // N-2 (stage 6 fix): archived is its own step, not the failure panel.
+    expect(autoListingStepForDraft(draftWith('archived'))).toBe('archived');
   });
 });
