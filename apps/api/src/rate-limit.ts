@@ -66,119 +66,149 @@ export interface RateLimitResult {
   auditThresholdReached: boolean;
 }
 
+/** Shared counters use a fixed wall-clock window across API processes. */
 export interface RateLimitStore {
-  increment(key: string, windowMs: number): Promise<{ count: number; hits: number }>;
+  increment(key: string, windowMs: number, windowId: number, minimum: number): Promise<number>;
   close?(): Promise<void>;
 }
 
-/** In-process fallback store. Counts reset per window; never shared across processes. */
-export class MemoryRateLimitStore implements RateLimitStore {
-  private readonly windows = new Map<string, { count: number; hits: number; resetAt: number }>();
+interface Counter {
+  issued: number;
+  sharedOffset: number;
+  resetAt: number;
+}
 
-  async increment(key: string, windowMs: number): Promise<{ count: number; hits: number }> {
-    const now = Date.now();
-    const entry = this.windows.get(key);
-    if (!entry || entry.resetAt <= now) {
-      const fresh = { count: 1, hits: 0, resetAt: now + windowMs };
-      this.windows.set(key, fresh);
-      return { count: 1, hits: 0 };
+/** Keep the latest known count locally so an outage cannot reset this process's budget. */
+export class MemoryRateLimitStore {
+  private readonly windows = new Map<string, Counter>();
+  private nextSweep = 0;
+
+  reserve(key: string, windowMs: number, now: number, shared: boolean): Counter {
+    if (now >= this.nextSweep) {
+      for (const [id, entry] of this.windows) if (entry.resetAt <= now) this.windows.delete(id);
+      this.nextSweep = now + windowMs;
     }
-    entry.count += 1;
-    return { count: entry.count, hits: entry.hits };
-  }
-
-  /** Test/support hook: record a hit for audit-threshold accounting. */
-  noteHit(key: string): void {
-    const entry = this.windows.get(key);
-    if (entry) entry.hits += 1;
+    let entry = this.windows.get(key);
+    if (!entry || entry.resetAt <= now) {
+      const resetAt = shared ? (Math.floor(now / windowMs) + 1) * windowMs : now + windowMs;
+      entry = { issued: 0, sharedOffset: 0, resetAt };
+      this.windows.set(key, entry);
+    }
+    entry.issued += 1;
+    return entry;
   }
 }
 
-/** Redis store: INCR + first-write EXPIRE, one key per tier/key/window. */
+// Publish the locally observed lower bound after a fallback without replaying a
+// possibly acknowledged increment. Value and expiry must change atomically.
+const INCREMENT_WINDOW = `
+  local previous = tonumber(redis.call('GET', KEYS[1]) or '0')
+  local count = math.max(previous + 1, tonumber(ARGV[1]))
+  redis.call('SET', KEYS[1], count, 'PX', ARGV[2])
+  return count
+`;
+
 export class RedisRateLimitStore implements RateLimitStore {
   private readonly redis: Redis;
-  private readonly prefix: string;
+  private connecting?: Promise<void>;
+  private closed = false;
 
-  constructor(redisUrl: string, prefix = 'xianyu:rate-limit:v1') {
-    this.prefix = prefix;
+  constructor(redisUrl: string, private readonly prefix = 'xianyu:rate-limit:v1') {
     this.redis = new Redis(redisUrl, {
       lazyConnect: true,
       connectTimeout: 1_000,
+      commandTimeout: 1_000,
       enableReadyCheck: true,
       enableOfflineQueue: false,
-      maxRetriesPerRequest: 1,
+      autoResendUnfulfilledCommands: false,
+      maxRetriesPerRequest: 0,
       retryStrategy: (attempt: number) => Math.min(1_000, Math.max(100, attempt * 100)),
     });
     this.redis.on('error', () => { /* surfaced by increment() fallback */ });
   }
 
-  async increment(key: string, windowMs: number): Promise<{ count: number; hits: number }> {
-    const windowId = Math.floor(Date.now() / windowMs);
-    const redisKey = `${this.prefix}:${windowId}:${key}`;
-    const count = await this.redis.incr(redisKey);
-    if (count === 1) await this.redis.pexpire(redisKey, windowMs);
-    const hits = Number(await this.redis.get(`${redisKey}:hits`) ?? 0);
-    return { count, hits };
+  private async ready(): Promise<void> {
+    if (this.closed) throw new Error('RATE_LIMIT_STORE_CLOSED');
+    if (this.redis.status === 'ready') return;
+    // Share the cold-start handshake. During reconnect ioredis owns the retry
+    // timer, and new requests use local counters until the client is ready.
+    if (!this.connecting && (this.redis.status === 'wait' || this.redis.status === 'end')) {
+      // TCP can connect while Redis is still loading its dataset. Bound the
+      // entire handshake, not just the TCP connection or an individual INFO.
+      let timeout: NodeJS.Timeout;
+      const deadline = new Promise<never>((_resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error('RATE_LIMIT_READY_TIMEOUT')), 1_000);
+      });
+      this.connecting = Promise.race([this.redis.connect(), deadline]).finally(() => {
+        clearTimeout(timeout);
+        this.connecting = undefined;
+      });
+    }
+    if (!this.connecting) throw new Error('RATE_LIMIT_STORE_RECONNECTING');
+    await this.connecting;
   }
 
-  async noteHit(key: string): Promise<void> {
-    const windowId = Math.floor(Date.now() / 60_000);
-    const redisKey = `${this.prefix}:${windowId}:${key}:hits`;
-    const count = await this.redis.incr(redisKey);
-    if (count === 1) await this.redis.pexpire(redisKey, 60_000);
+  async increment(key: string, windowMs: number, windowId: number, minimum: number): Promise<number> {
+    await this.ready();
+    const redisKey = `${this.prefix}:${windowId}:${key}`;
+    const count = await this.redis.eval(INCREMENT_WINDOW, 1, redisKey, minimum, windowMs);
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < minimum) {
+      throw new Error('RATE_LIMIT_COUNTER_INVALID');
+    }
+    return count;
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     this.redis.disconnect();
   }
 }
 
 export class RateLimiter {
   private readonly memory = new MemoryRateLimitStore();
-  private redisFailed = false;
   private warnedDegraded = false;
 
-  constructor(private readonly redisStore?: RedisRateLimitStore, private readonly onDegraded?: (error: unknown) => void) {}
+  constructor(private readonly redisStore?: RateLimitStore, private readonly onDegraded?: (error: unknown) => void) {}
 
   async check(tier: RateLimitTier, key: string): Promise<RateLimitResult> {
     const { limit, windowMs } = RATE_LIMITS[tier];
     const namespaced = `${tier}:${key}`;
-    let count = 0;
-    let hits = 0;
-    if (this.redisStore && !this.redisFailed) {
+    const now = Date.now();
+    const local = this.memory.reserve(namespaced, windowMs, now, Boolean(this.redisStore));
+    // Each request retains its own sequence even when replies arrive out of order.
+    const sequence = local.issued;
+    let count = local.sharedOffset + sequence;
+    if (this.redisStore) {
       try {
-        ({ count, hits } = await this.redisStore.increment(namespaced, windowMs));
-      } catch (error) {
-        this.redisFailed = true;
+        count = await this.redisStore.increment(namespaced, windowMs, Math.floor(now / windowMs), count);
+        // A count of 5 for local request 1 means local request 2 has a floor
+        // of 6, even if it already started. Old windows have their own object.
+        local.sharedOffset = Math.max(local.sharedOffset, count - sequence);
+        if (this.warnedDegraded) console.info(JSON.stringify({ component: 'rate-limit', event: 'redis_recovered' }));
+        this.warnedDegraded = false;
+      } catch {
+        count = local.sharedOffset + sequence;
         if (!this.warnedDegraded) {
           this.warnedDegraded = true;
-          this.onDegraded?.(error);
-          console.warn(JSON.stringify({ component: 'rate-limit', event: 'redis_degraded_fallback_memory', errorCode: error instanceof Error ? error.message : String(error) }));
+          this.onDegraded?.(new Error('RATE_LIMIT_STORE_UNAVAILABLE'));
+          console.warn(JSON.stringify({ component: 'rate-limit', event: 'redis_degraded_fallback_memory' }));
         }
       }
     }
-    if (!this.redisStore || this.redisFailed) {
-      ({ count, hits } = await this.memory.increment(namespaced, windowMs));
-    }
-    const allowed = count <= limit;
-    if (!allowed) {
-      const newHits = hits + 1;
-      if (this.redisStore && !this.redisFailed) {
-        try { await this.redisStore.noteHit(namespaced); } catch { /* audit accounting is best effort */ }
-      } else {
-        this.memory.noteHit(namespaced);
+    if (count > limit) {
+      const hits = count - limit;
+      if (hits >= 3) {
+        const keyHash = createHash('sha256').update(namespaced).digest('hex').slice(0, 16);
+        console.warn(JSON.stringify({ component: 'rate-limit', event: 'rate_limit_audit', tier, keyHash, hits, limit }));
       }
-      const retryAfterSeconds = Math.max(1, Math.ceil(windowMs / 1000));
-      if (newHits >= 3) {
-        console.warn(JSON.stringify({ component: 'rate-limit', event: 'rate_limit_audit', tier, key: namespaced, hits: newHits, limit }));
-      }
-      return { allowed: false, limit, remaining: 0, retryAfterSeconds, auditThresholdReached: newHits >= 3 };
+      const retryAfterSeconds = Math.max(1, Math.ceil((local.resetAt - now) / 1000));
+      return { allowed: false, limit, remaining: 0, retryAfterSeconds, auditThresholdReached: hits >= 3 };
     }
     return { allowed: true, limit, remaining: limit - count, retryAfterSeconds: 0, auditThresholdReached: false };
   }
 
   async close(): Promise<void> {
-    await this.redisStore?.close();
+    await this.redisStore?.close?.();
   }
 }
 
