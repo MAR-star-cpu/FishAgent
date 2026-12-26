@@ -1,3 +1,4 @@
+import { sha256 } from './security.js';
 import { randomUUID } from 'node:crypto';
 import type { MessageArchiveRecord, MessageRecord, Store } from './domain.js';
 import type { ObjectStorage } from './object-storage.js';
@@ -14,14 +15,11 @@ import { MESSAGE_RETENTION_DAYS, messageRetentionCutoff, messageRetentionDays } 
  *
  * - A failed object write skips that message (error recorded, no delete,
  *   retried next round).
- * - A failed archive-row write skips the delete for the whole batch (the
- *   object bytes are orphaned in storage — harmless, and a retention sweep
- *   can clean unreferenced keys, same as the AI-image note in
- *   auto-listing.ts).
- * - The archive row is UNIQUE on message_id, so a crash between the row
- *   write and the delete re-archives nothing on the next round: the object
- *   is overwritten under the same key, the row insert is a no-op, and the
- *   message is still deleted.
+ * - A failed index write rolls back the delete for that message. Object
+ *   keys include the payload digest so concurrent uploads of changed rows
+ *   cannot replace a committed archive. Unreferenced objects can be swept.
+ * - A restore starts a new retention window. Live references from the
+ *   inbox and auto-reply ledger keep the message in the live table.
  *
  * Rules (written down because the task explicitly asked):
  * - Soft-deleted messages follow the SAME 180-day rule (created_at, not
@@ -51,7 +49,7 @@ export interface MessageRetentionArchiveResult {
   errors: string[];
 }
 
-type RetentionStore = Pick<Store, 'listExpiredMessages' | 'recordMessageArchives' | 'deleteMessagesByIds' | 'listMessageArchives' | 'getMessageArchive' | 'restoreMessageArchive' | 'hasAccountScope'>;
+type RetentionStore = Pick<Store, 'listExpiredMessages' | 'archiveMessageIfUnchanged' | 'listMessageArchives' | 'getMessageArchive' | 'restoreMessageArchive' | 'hasAccountScope'>;
 
 export class MessageRetentionService {
   private readonly retentionDays: number;
@@ -74,46 +72,36 @@ export class MessageRetentionService {
     const cutoff = messageRetentionCutoff(now, this.retentionDays);
     const result: MessageRetentionArchiveResult = { cutoff, retentionDays: this.retentionDays, archived: 0, deleted: 0, errors: [] };
     const archiveDate = now.slice(0, 10);
+    const excludeIds: string[] = [];
     for (let batch = 0; batch < this.maxBatches; batch++) {
-      const messages = await this.store.listExpiredMessages({ createdBefore: cutoff, limit: this.batchSize });
+      const messages = await this.store.listExpiredMessages({ createdBefore: cutoff, limit: this.batchSize, excludeIds });
       if (messages.length === 0) break;
-      const rows: MessageArchiveRecord[] = [];
-      const archivableIds: string[] = [];
       for (const message of messages) {
-        const storageKey = `message-retention/${message.accountId}/${archiveDate}/${message.id}.json`;
+        const json = JSON.stringify(message);
+        const storageKey = `message-retention/${message.accountId}/${archiveDate}/${message.id}-${sha256(json)}.json`;
         try {
-          await this.objectStorage.putObject({ key: storageKey, body: Buffer.from(JSON.stringify(message)), contentType: 'application/json' });
+          await this.objectStorage.putObject({ key: storageKey, body: Buffer.from(json), contentType: 'application/json' });
         } catch (error) {
           result.errors.push(`archive_failed:${message.id}:${shortError(error)}`);
+          excludeIds.push(message.id);
           continue;
         }
-        rows.push({
-          id: randomUUID(),
-          messageId: message.id,
-          accountId: message.accountId,
-          conversationId: message.conversationId,
-          externalMessageRef: message.externalMessageRef,
-          storageKey,
-          payload: message,
-          ...(message.deletedAt ? { deletedAt: message.deletedAt } : {}),
-          ...(message.deletedReason ? { deletedReason: message.deletedReason } : {}),
-          archivedAt: now,
-          createdAt: message.createdAt,
-        });
-        archivableIds.push(message.id);
+        const row: MessageArchiveRecord = {
+          id: randomUUID(), messageId: message.id, accountId: message.accountId, conversationId: message.conversationId,
+          externalMessageRef: message.externalMessageRef, storageKey, payload: message,
+          deletedAt: message.deletedAt, deletedReason: message.deletedReason, archivedAt: now, createdAt: message.createdAt,
+        };
+        try {
+          if (await this.store.archiveMessageIfUnchanged(row, cutoff)) {
+            result.archived += 1;
+            result.deleted += 1;
+          } else excludeIds.push(message.id);
+        } catch (error) {
+          result.errors.push(`archive_record_failed:${message.id}:${shortError(error)}`);
+          excludeIds.push(message.id);
+        }
       }
-      if (archivableIds.length === 0) break;
-      try {
-        result.archived += await this.store.recordMessageArchives(rows);
-      } catch (error) {
-        result.errors.push(`archive_record_failed:${shortError(error)}`);
-        continue;
-      }
-      try {
-        result.deleted += await this.store.deleteMessagesByIds(archivableIds);
-      } catch (error) {
-        result.errors.push(`archive_delete_failed:${shortError(error)}`);
-      }
+      if (messages.length < this.batchSize) break;
     }
     return result;
   }
@@ -128,6 +116,7 @@ export class MessageRetentionService {
 }
 
 export function shortError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.replace(/[^A-Za-z0-9_:\-.]/g, '_').slice(0, 120) || 'UNKNOWN';
+  const code = (error as { code?: unknown } | null)?.code;
+  const label = typeof code === 'string' ? code : error instanceof Error ? error.message : '';
+  return /^[A-Z][A-Z0-9_]{2,63}$/.test(label) ? label : 'UNKNOWN';
 }

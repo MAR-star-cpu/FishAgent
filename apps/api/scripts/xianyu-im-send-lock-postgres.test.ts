@@ -6,7 +6,7 @@ import type { XianyuImClient } from '../src/xianyu-im.js';
 import type { MessageService } from '../src/messages.js';
 import type { XianyuMtopClient } from '../src/xianyu-mtop.js';
 
-const databaseUrl = 'postgres://xianyu:xianyu_dev_only@127.0.0.1:5432/xianyu_agent';
+const databaseUrl = process.env.FISH_FIX_TEST_DATABASE_URL ?? 'postgres://xianyu:xianyu_dev_only@127.0.0.1:5432/xianyu_agent';
 
 function historyMessage(id: string, text: string, createdAt: number) {
   return { message: { messageId: id, senderUserId: 'seller@goofish', createAt: createdAt,

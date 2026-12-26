@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { accountArtifactKey } from './object-storage.js';
 import { isRecoverableAutomationSkip, isRecoverableManualRetryFailure, RECOVERABLE_AUTOMATION_SKIP_REASONS, RECOVERABLE_MANUAL_RETRY_REASONS } from './product-automation-execution-policy.js';
 import { cleanupRecordTable, writeAuditEvent, writeInboundQuarantine } from './record-retention-postgres.js';
@@ -1821,36 +1822,75 @@ export class PostgresStore implements Store {
     };
   }
 
-  async softDeleteMessagesNotInSince(adminId: string, conversationId: string, externalRefsKept: string[], since: string, reason: ConversationDeletedReason): Promise<number> {
-    const conversation = await this.getConversation(adminId, conversationId);
-    if (!conversation) return 0;
-    const result = await this.pool.query("update messages.messages set deleted_at=now(),deleted_reason=$4 where conversation_id=$1 and deleted_at is null and external_message_ref is not null and created_at >= $3::timestamptz and not (external_message_ref = any($2::text[]))", [conversationId, externalRefsKept, since, reason]);
+  async softDeleteMessagesNotInSince(adminId: string, conversationId: string, externalRefsKept: string[], since: string, reason: ConversationDeletedReason, window: { before: string; expectedVersion: number }): Promise<number> {
+    if (!externalRefsKept.length || !(Date.parse(since) < Date.parse(window.before))) return 0;
+    const result = await this.pool.query(`with current_conversation as (
+      select c.id from messages.conversations c
+      where c.id=$1 and c.deleted_at is null and c.version=$6 and c.missing_count=0
+        and exists (select 1 from auth.account_scopes s where s.account_id=c.account_id and s.admin_id=$7
+                    and s.status='active' and (s.expires_at is null or s.expires_at>now())) for update
+    ) update messages.messages m set deleted_at=now(),deleted_reason=$4
+      from current_conversation c where m.conversation_id=c.id and m.deleted_at is null
+        and m.external_message_ref is not null and not (m.risk_flags ? 'source_timestamp_invalid')
+        and m.created_at > $3::timestamptz and m.created_at < $5::timestamptz
+        and not (m.external_message_ref = any($2::text[]))
+        and not exists (select 1 from messages.message_external_ref_aliases a
+                         where a.message_id=m.id and a.external_message_ref=any($2::text[]))`,
+      [conversationId, externalRefsKept, since, reason, window.before, window.expectedVersion, adminId]);
     return result.rowCount ?? 0;
   }
 
-  async listExpiredMessages(input: { createdBefore: string; limit?: number }): Promise<MessageRecord[]> {
-    const limit = Math.max(1, Math.min(1000, Math.trunc(input.limit ?? 100)));
-    const result = await this.pool.query('select * from messages.messages where created_at < $1::timestamptz order by created_at asc, id asc limit $2', [input.createdBefore, limit]);
-    return result.rows.map((row) => this.toMessage(row as Row));
+  private archivePayload(row: Row): MessageArchiveRecord['payload'] {
+    return { ...this.toMessage(row), externalMessageRefAliases: row.aliases as string[] };
   }
 
-  async recordMessageArchives(rows: MessageArchiveRecord[]): Promise<number> {
-    let inserted = 0;
-    for (const row of rows) {
-      const result = await this.pool.query(`insert into messages.message_archives
+  async listExpiredMessages(input: { createdBefore: string; limit?: number; excludeIds?: string[] }): Promise<MessageArchiveRecord['payload'][]> {
+    const limit = Math.max(1, Math.min(1000, Math.trunc(input.limit ?? 100)));
+    const result = await this.pool.query(`select m.*,
+        array(select a.external_message_ref from messages.message_external_ref_aliases a where a.message_id=m.id order by a.external_message_ref) aliases
+      from messages.messages m where m.created_at < $1::timestamptz and not (m.id=any($3::uuid[]))
+        and not exists (select 1 from messages.message_archives a where a.message_id=m.id and a.restored_at >= $1::timestamptz)
+        and not exists (select 1 from messages.auto_reply_runs r where r.inbound_message_id=m.id or r.outbound_message_id=m.id)
+        and not exists (select 1 from messages.auto_reply_inbound_inbox i where i.inbound_message_id=m.id)
+      order by m.created_at, m.id limit $2`, [input.createdBefore, limit, input.excludeIds ?? []]);
+    return result.rows.map((row) => this.archivePayload(row as Row));
+  }
+
+  async archiveMessageIfUnchanged(row: MessageArchiveRecord, createdBefore: string): Promise<boolean> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      // Serialise with late alias enrichment before taking a fresh snapshot.
+      await client.query('select id from messages.conversations where id=$1 and account_id=$2 for update', [row.conversationId, row.accountId]);
+      const source = await client.query(`select m.*,
+          array(select a.external_message_ref from messages.message_external_ref_aliases a where a.message_id=m.id order by a.external_message_ref) aliases
+        from messages.messages m where m.id=$1 and m.account_id=$2 and m.conversation_id=$3 and m.created_at < $4 for update`,
+        [row.messageId, row.accountId, row.conversationId, createdBefore]);
+      if (!source.rows[0] || !isDeepStrictEqual(this.archivePayload(source.rows[0]), row.payload)) {
+        await client.query('rollback');
+        return false;
+      }
+      const index = await client.query(`insert into messages.message_archives
         (id,message_id,account_id,conversation_id,external_message_ref,storage_key,payload,deleted_at,deleted_reason,archived_at,created_at)
         values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::timestamptz,$9,$10::timestamptz,$11::timestamptz)
-        on conflict (message_id) do nothing`,
-      [row.id, row.messageId, row.accountId, row.conversationId, row.externalMessageRef ?? null, row.storageKey, JSON.stringify(row.payload), row.deletedAt ?? null, row.deletedReason ?? null, row.archivedAt, row.createdAt]);
-      inserted += result.rowCount ?? 0;
-    }
-    return inserted;
-  }
-
-  async deleteMessagesByIds(ids: string[]): Promise<number> {
-    if (ids.length === 0) return 0;
-    const result = await this.pool.query('delete from messages.messages where id = any($1::uuid[])', [ids]);
-    return result.rowCount ?? 0;
+        on conflict (message_id) do update set storage_key=excluded.storage_key,payload=excluded.payload,
+          external_message_ref=excluded.external_message_ref,deleted_at=excluded.deleted_at,deleted_reason=excluded.deleted_reason,
+          archived_at=excluded.archived_at,restored_at=null
+        where message_archives.account_id=excluded.account_id and message_archives.conversation_id=excluded.conversation_id
+          and (message_archives.restored_at is null or message_archives.restored_at < $12::timestamptz)`,
+        [row.id, row.messageId, row.accountId, row.conversationId, row.externalMessageRef ?? null, row.storageKey,
+          JSON.stringify(row.payload), row.deletedAt ?? null, row.deletedReason ?? null, row.archivedAt, row.createdAt, createdBefore]);
+      if (!index.rowCount) { await client.query('rollback'); return false; }
+      const deleted = await client.query('delete from messages.messages where id=$1', [row.messageId]);
+      if (deleted.rowCount !== 1) throw new Error('ARCHIVE_SOURCE_CHANGED');
+      await client.query('commit');
+      return true;
+    } catch (error) {
+      await client.query('rollback');
+      // An inbox or reply reference may have arrived during the upload.
+      if ((error as { code?: string }).code === '23503') return false;
+      throw error;
+    } finally { client.release(); }
   }
 
   async listMessageArchives(adminId: string, input: { accountId?: string; limit?: number }): Promise<MessageArchiveRecord[]> {
@@ -1868,25 +1908,43 @@ export class PostgresStore implements Store {
   }
 
   async restoreMessageArchive(adminId: string, archiveId: string): Promise<MessageRecord | undefined> {
-    const archive = await this.getMessageArchive(adminId, archiveId);
-    if (!archive) return undefined;
-    const existing = await this.pool.query('select id from messages.messages where id=$1', [archive.messageId]);
-    if (existing.rows[0]) return undefined;
-    const message = archive.payload;
+    const client = await this.pool.connect();
     try {
-      await this.pool.query(`insert into messages.messages
+      await client.query('begin');
+      const locked = await client.query(`select a.* from messages.message_archives a
+        join messages.conversations c on c.id=a.conversation_id and c.account_id=a.account_id
+        where a.id=$1 and a.restored_at is null and exists (select 1 from auth.account_scopes s
+          where s.account_id=a.account_id and s.admin_id=$2 and s.status='active'
+            and (s.expires_at is null or s.expires_at>now())) for update of c,a`, [archiveId, adminId]);
+      if (!locked.rows[0]) { await client.query('rollback'); return undefined; }
+      const archive = this.toMessageArchive(locked.rows[0]);
+      const message = archive.payload;
+      const aliases = [...new Set(message.externalMessageRefAliases ?? [])].filter((ref) => ref && ref !== message.externalMessageRef);
+      if (archive.messageId !== message.id || archive.accountId !== message.accountId || archive.conversationId !== message.conversationId
+        || archive.externalMessageRef !== message.externalMessageRef) { await client.query('rollback'); return undefined; }
+      const refs = [message.externalMessageRef, ...aliases].filter(Boolean);
+      const existing = await client.query(`select 1 from messages.messages where id=$1 or (account_id=$2 and external_message_ref=any($3::text[]))
+        union all select 1 from messages.message_external_ref_aliases where account_id=$2 and external_message_ref=any($3::text[]) limit 1`,
+        [message.id, message.accountId, refs]);
+      if (existing.rows[0]) { await client.query('rollback'); return undefined; }
+      const restored = await client.query(`insert into messages.messages
         (id,conversation_id,account_id,direction,sender_role,body_type,body_text,body_ref,redaction_state,status,read_status,read_at,deleted_at,deleted_reason,external_message_ref,source,order_ref,product_ref,risk_flags,handling_mode,created_at)
-        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
-      [message.id, message.conversationId, message.accountId, message.direction, message.senderRole, message.bodyType, message.bodyText ?? null, message.bodyRef ?? null, message.redactionState, message.status, message.readStatus, message.readAt ?? null, message.deletedAt ?? null, message.deletedReason ?? null, message.externalMessageRef ?? null, message.source ?? null, message.orderRef ?? null, message.productRef ?? null, message.riskFlags ?? [], message.handlingMode, message.createdAt]);
+        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20,$21) returning *`,
+        [message.id, message.conversationId, message.accountId, message.direction, message.senderRole, message.bodyType,
+          message.bodyText ?? null, message.bodyRef ?? null, message.redactionState, message.status, message.readStatus,
+          message.readAt ?? null, message.deletedAt ?? null, message.deletedReason ?? null, message.externalMessageRef ?? null,
+          message.source ?? null, message.orderRef ?? null, message.productRef ?? null, JSON.stringify(message.riskFlags ?? []), message.handlingMode, message.createdAt]);
+      if (aliases.length) await client.query(`insert into messages.message_external_ref_aliases (account_id,conversation_id,message_id,external_message_ref)
+        select $1,$2,$3,ref from unnest($4::text[]) ref`, [message.accountId, message.conversationId, message.id, aliases]);
+      await client.query('update messages.message_archives set restored_at=now() where id=$1', [archive.id]);
+      await client.query('update messages.conversations set version=version+1 where id=$1', [message.conversationId]);
+      await client.query('commit');
+      return this.toMessage(restored.rows[0]);
     } catch (error) {
-      // A live message already holds this (conversation_id, external_message_ref)
-      // — e.g. the message was re-imported after archival. Never duplicate it.
+      await client.query('rollback');
       if ((error as { code?: string }).code === '23505') return undefined;
       throw error;
-    }
-    await this.pool.query('update messages.message_archives set restored_at=now() where id=$1', [archive.id]);
-    const restored = await this.pool.query('select * from messages.messages where id=$1', [archive.messageId]);
-    return restored.rows[0] ? this.toMessage(restored.rows[0] as Row) : undefined;
+    } finally { client.release(); }
   }
 
   async listCouponBatches(adminId: string, query: CouponBatchListQuery): Promise<CouponBatchListResult> {
@@ -2297,18 +2355,6 @@ export class PostgresStore implements Store {
     return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
   }
 
-  /** Same scope check as getConversation, but also returns soft-deleted rows: message import/restore needs to see them. Never used for API reads. */
-  private async getConversationIncludingDeleted(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
-    const result = await this.pool.query("select c.* from messages.conversations c where c.id=$1 and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))", [conversationId, adminId]);
-    return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
-  }
-
-  /** Clear the soft-delete markers of a conversation (a new message arrived). Returns false when the row was not soft-deleted. */
-  private async restoreConversation(adminId: string, conversationId: string): Promise<boolean> {
-    const result = await this.pool.query("update messages.conversations c set deleted_at=null,deleted_reason=null,missing_since=null,missing_count=0,version=c.version+1,updated_at=now() where c.id=$1 and c.deleted_at is not null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))", [conversationId, adminId]);
-    return (result.rowCount ?? 0) > 0;
-  }
-
   async markConversationRead(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
     const result = await this.pool.query("update messages.conversations c set unread_count=0, version=c.version+1 where c.id=$1 and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning c.*", [conversationId, adminId]);
     return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
@@ -2323,15 +2369,19 @@ export class PostgresStore implements Store {
     return this.toConversationEvent(eventResult.rows[0]);
   }
 
-  async softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined> {
+  async softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason, expectedVersion?: number): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined> {
     const client = await this.pool.connect();
     try {
       await client.query('begin');
       const found = await client.query("select c.* from messages.conversations c where c.id=$1 and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) for update", [conversationId, adminId]);
       if (!found.rows[0]) { await client.query('rollback'); return undefined; }
+      if (reason === 'remote_missing' && (Number(found.rows[0].version) !== expectedVersion || !Number(found.rows[0].manual_missing_count))) {
+        await client.query('rollback');
+        return undefined;
+      }
       // Only the conversation row is soft-deleted. Its messages stay intact so
       // a later inbound message restores the full history with it.
-      const updated = await client.query("update messages.conversations set deleted_at=now(),deleted_reason=$2,missing_since=null,missing_count=0,version=version+1,updated_at=now() where id=$1 returning *", [conversationId, reason]);
+      const updated = await client.query("update messages.conversations set deleted_at=now(),deleted_reason=$2,missing_since=null,missing_count=0,manual_missing_since=null,manual_missing_count=0,version=version+1,updated_at=now() where id=$1 returning *", [conversationId, reason]);
       const conversation = this.toConversation(updated.rows[0]);
       const event = await this.appendConversationEvent(client, conversation, 'chat.conversation.deleted', `soft-delete:${conversation.id}`);
       await client.query('commit');
@@ -2366,7 +2416,7 @@ export class PostgresStore implements Store {
       await client.query('begin');
       const found = await client.query("select c.* from messages.conversations c where c.id=$1 and c.deleted_at is not null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) for update", [conversationId, adminId]);
       if (!found.rows[0]) { await client.query('rollback'); return undefined; }
-      const updated = await client.query("update messages.conversations set deleted_at=null,deleted_reason=null,missing_since=null,missing_count=0,version=version+1,updated_at=now() where id=$1 returning *", [conversationId]);
+      const updated = await client.query("update messages.conversations set deleted_at=null,deleted_reason=null,missing_since=null,missing_count=0,manual_missing_since=null,manual_missing_count=0,version=version+1,updated_at=now() where id=$1 returning *", [conversationId]);
       const conversation = this.toConversation(updated.rows[0]);
       const event = await this.appendConversationEvent(client, conversation, 'chat.conversation.restored', `manual-restore:${conversation.id}`);
       await client.query('commit');
@@ -2374,19 +2424,26 @@ export class PostgresStore implements Store {
     } catch (error) { await client.query('rollback'); throw error; } finally { client.release(); }
   }
 
-  async markConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
-    const result = await this.pool.query("update messages.conversations c set missing_count=c.missing_count+1,missing_since=coalesce(c.missing_since,now()),updated_at=now() where c.id=$1 and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning c.*", [conversationId, adminId]);
+  async markConversationMissing(adminId: string, conversationId: string, expectedVersion: number, manual: boolean): Promise<ConversationRecord | undefined> {
+    const result = await this.pool.query(`update messages.conversations c
+      set missing_count=c.missing_count+1,missing_since=coalesce(c.missing_since,now()),
+        manual_missing_count=c.manual_missing_count + case when $4::boolean then 1 else 0 end,
+        manual_missing_since=case when $4 then coalesce(c.manual_missing_since,now()) else c.manual_missing_since end,
+        version=c.version+1,updated_at=now()
+      where c.id=$1 and c.version=$3 and c.deleted_at is null and exists (select 1 from auth.account_scopes scope
+        where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active'
+        and (scope.expires_at is null or scope.expires_at>now())) returning c.*`, [conversationId, adminId, expectedVersion, manual]);
     return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
   }
 
-  async clearConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
-    const result = await this.pool.query("update messages.conversations c set missing_since=null,missing_count=0 where c.id=$1 and c.deleted_at is null and (c.missing_since is not null or c.missing_count<>0) and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning c.*", [conversationId, adminId]);
+  async clearConversationMissing(adminId: string, conversationId: string, expectedVersion: number): Promise<ConversationRecord | undefined> {
+    const result = await this.pool.query("update messages.conversations c set missing_since=null,missing_count=0,manual_missing_since=null,manual_missing_count=0,version=c.version+1 where c.id=$1 and c.version=$3 and c.deleted_at is null and (c.missing_since is not null or c.missing_count<>0) and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) returning c.*", [conversationId, adminId, expectedVersion]);
     return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
   }
 
-  async listConversationExternalRefs(adminId: string, accountId: string): Promise<Array<{ conversationId: string; externalConversationRef: string; missingSince?: string; missingCount: number }>> {
-    const result = await this.pool.query("select c.id,c.external_conversation_ref,c.missing_since,c.missing_count from messages.conversations c where c.account_id=$2 and c.external_conversation_ref is not null and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) order by c.updated_at desc", [adminId, accountId]);
-    return result.rows.map((row) => ({ conversationId: String(row.id), externalConversationRef: String(row.external_conversation_ref), missingSince: iso(row.missing_since), missingCount: Number(row.missing_count ?? 0) }));
+  async listConversationExternalRefs(adminId: string, accountId: string): Promise<Array<{ conversationId: string; externalConversationRef: string; version: number; missingSince?: string; missingCount: number }>> {
+    const result = await this.pool.query("select c.id,c.external_conversation_ref,c.version,c.missing_since,c.missing_count from messages.conversations c where c.account_id=$2 and c.external_conversation_ref is not null and c.deleted_at is null and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now())) order by c.updated_at desc", [adminId, accountId]);
+    return result.rows.map((row) => ({ conversationId: String(row.id), externalConversationRef: String(row.external_conversation_ref), version: Number(row.version), missingSince: iso(row.missing_since), missingCount: Number(row.missing_count ?? 0) }));
   }
 
   async softDeleteMessagesNotIn(adminId: string, conversationId: string, externalRefsKept: string[], reason: ConversationDeletedReason): Promise<number> {
@@ -2446,7 +2503,7 @@ export class PostgresStore implements Store {
         unread_count=coalesce(excluded.unread_count,messages.conversations.unread_count),
         last_message_preview=case when excluded.last_message_at is not null and (messages.conversations.last_message_at is null or excluded.last_message_at>=messages.conversations.last_message_at) then coalesce(excluded.last_message_preview,messages.conversations.last_message_preview) else messages.conversations.last_message_preview end,
         last_message_at=case when excluded.last_message_at is not null and (messages.conversations.last_message_at is null or excluded.last_message_at>=messages.conversations.last_message_at) then excluded.last_message_at else messages.conversations.last_message_at end,
-        missing_since=null,missing_count=0,
+        missing_since=null,missing_count=0,manual_missing_since=null,manual_missing_count=0,
         deleted_at=case when messages.conversations.deleted_reason='remote_missing' then null else messages.conversations.deleted_at end,
         deleted_reason=case when messages.conversations.deleted_reason='remote_missing' then null else messages.conversations.deleted_reason end,
         version=messages.conversations.version+1,
@@ -2563,18 +2620,44 @@ export class PostgresStore implements Store {
     return result.rows[0] ? this.toMessage(result.rows[0]) : undefined;
   }
 
-  async reconcileExternalMessage(input: { adminId: string; conversationId: string; externalMessageRef: string; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; source?: MessageRecord['source']; riskFlags?: string[]; traceId?: string }): Promise<{ message: MessageRecord; event?: ConversationEventRecord } | undefined> {
-    const conversation = await this.getConversation(input.adminId, input.conversationId);
-    if (!conversation) return undefined;
+  private async lockMessageConversation(client: PoolClient, adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
+    const locked = await client.query(`select c.* from messages.conversations c where c.id=$1 and exists
+      (select 1 from auth.account_scopes s where s.account_id=c.account_id and s.admin_id=$2 and s.status='active'
+       and (s.expires_at is null or s.expires_at>now())) for update`, [conversationId, adminId]);
+    return locked.rows[0] ? this.toConversation(locked.rows[0]) : undefined;
+  }
+
+  private async resolveMessageRefs(client: PoolClient, conversation: ConversationRecord, refs: string[]): Promise<MessageRecord | undefined> {
+    const found = await client.query(`select m.* from messages.messages m where m.conversation_id=$1
+      and (m.external_message_ref=any($2::text[]) or exists (select 1 from messages.message_external_ref_aliases a
+        where a.message_id=m.id and a.external_message_ref=any($2::text[]))) limit 2 for update`, [conversation.id, refs]);
+    if (found.rows.length > 1) throw new Error('MESSAGE_IDENTITY_CONFLICT');
+    if (!found.rows[0]) return undefined;
+    const existing = this.toMessage(found.rows[0]);
+    const aliases = [...new Set(refs.filter(ref => ref !== existing.externalMessageRef))];
+    if (aliases.length) {
+      const inserted = await client.query(`insert into messages.message_external_ref_aliases (account_id,conversation_id,message_id,external_message_ref)
+        select $1,$2,$3,ref from unnest($4::text[]) ref order by ref on conflict (account_id,external_message_ref) do nothing`,
+        [conversation.accountId, conversation.id, existing.id, aliases]);
+      if (inserted.rowCount !== aliases.length) {
+        const other = await client.query(`select 1 from messages.message_external_ref_aliases
+          where account_id=$1 and external_message_ref=any($2::text[]) and message_id<>$3 limit 1`, [conversation.accountId, aliases, existing.id]);
+        if (other.rows[0]) throw new Error('MESSAGE_IDENTITY_CONFLICT');
+      }
+      if (inserted.rowCount) await client.query('update messages.conversations set version=version+1 where id=$1', [conversation.id]);
+    }
+    return existing;
+  }
+
+  async reconcileExternalMessage(input: { adminId: string; conversationId: string; externalMessageRef: string; externalMessageRefAliases?: string[]; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; source?: MessageRecord['source']; riskFlags?: string[]; traceId?: string }): Promise<{ message: MessageRecord; event?: ConversationEventRecord } | undefined> {
     const client = await this.pool.connect();
     try {
       await client.query('begin');
-      const result = await client.query('select m.* from messages.messages m where m.conversation_id=$1 and (m.external_message_ref=$2 or exists (select 1 from messages.message_external_ref_aliases a where a.message_id=m.id and a.external_message_ref=$2)) limit 1 for update', [input.conversationId, input.externalMessageRef]);
-      if (!result.rows[0]) {
-        await client.query('commit');
-        return undefined;
-      }
-      const current = this.toMessage(result.rows[0]);
+      const conversation = await this.lockMessageConversation(client, input.adminId, input.conversationId);
+      if (!conversation) { await client.query('rollback'); return undefined; }
+      const refs = [input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter(Boolean);
+      const current = await this.resolveMessageRefs(client, conversation, refs);
+      if (!current) { await client.query('commit'); return undefined; }
       const systemUpgrade = current.direction === 'inbound' && input.senderRole === 'system' && input.bodyType === 'system';
       const mergedRiskFlags = [...new Set([...current.riskFlags, ...(input.riskFlags ?? [])])];
       const changed = (systemUpgrade && (current.senderRole !== 'system' || current.bodyType !== 'system' || (input.source && current.source !== input.source)))
@@ -2613,32 +2696,32 @@ export class PostgresStore implements Store {
     return this.toConversation(result.rows[0]);
   }
 
-  async createMessage(input: { adminId: string; conversationId: string; direction: MessageRecord['direction']; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; bodyText?: string; bodyRef?: string; externalMessageRef?: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; orderRef?: string; productRef?: string; riskFlags?: string[]; createdAt?: string; traceId?: string }): Promise<{ message: MessageRecord; event: ConversationEventRecord }> {
-    const conversation = await this.getConversationIncludingDeleted(input.adminId, input.conversationId);
-    if (!conversation) throw new Error('CONVERSATION_NOT_FOUND');
-    // A new message for a soft-deleted conversation restores it (with its
-    // history, which soft-delete deliberately leaves intact).
-    if (conversation.deletedAt) await this.restoreConversation(input.adminId, input.conversationId);
-    if (input.externalMessageRef || (input.externalMessageRefAliases?.length ?? 0) > 0) {
-      const refs = [input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter((value): value is string => Boolean(value));
-      const existing = await this.pool.query('select m.* from messages.messages m left join messages.message_external_ref_aliases a on a.message_id=m.id where m.conversation_id=$1 and (m.external_message_ref = any($2::text[]) or a.external_message_ref = any($2::text[])) limit 1', [input.conversationId, refs]);
-      if (existing.rows[0]) {
-        const message = this.toMessage(existing.rows[0]);
-        const eventResult = await this.pool.query("select * from messages.events where conversation_id=$1 and payload_json->'message'->>'id'=$2 order by cursor desc limit 1", [input.conversationId, message.id]);
-        if (eventResult.rows[0]) return { message, event: this.toConversationEvent(eventResult.rows[0]) };
-      }
-    }
+  async createMessage(input: { adminId: string; conversationId: string; direction: MessageRecord['direction']; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; bodyText?: string; bodyRef?: string; externalMessageRef?: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; orderRef?: string; productRef?: string; riskFlags?: string[]; createdAt?: string; traceId?: string }): Promise<{ message: MessageRecord; event: ConversationEventRecord; created?: boolean }> {
     const client = await this.pool.connect();
     try {
       await client.query('begin');
+      const conversation = await this.lockMessageConversation(client, input.adminId, input.conversationId);
+      if (!conversation) throw new Error('CONVERSATION_NOT_FOUND');
+      if (input.externalMessageRef || (input.externalMessageRefAliases?.length ?? 0) > 0) {
+        const refs = [input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter((value): value is string => Boolean(value));
+        const message = await this.resolveMessageRefs(client, conversation, refs);
+        if (message) {
+          const eventResult = await client.query("select * from messages.events where conversation_id=$1 and payload_json->'message'->>'id'=$2 order by cursor desc limit 1", [input.conversationId, message.id]);
+          if (eventResult.rows[0]) {
+            await client.query('commit');
+            return { created: false, message, event: this.toConversationEvent(eventResult.rows[0]) };
+          }
+          throw new Error('MESSAGE_EVENT_MISSING');
+        }
+      }
       const id = createId();
       const createdAt = input.createdAt ?? new Date().toISOString();
       const messageResult = await client.query('insert into messages.messages (id,conversation_id,account_id,direction,sender_role,body_type,body_text,body_ref,external_message_ref,source,order_ref,product_ref,risk_flags,handling_mode,created_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15) returning *', [id, conversation.id, conversation.accountId, input.direction, input.senderRole, input.bodyType, input.bodyText ?? null, input.bodyRef ?? null, input.externalMessageRef ?? null, input.source ?? null, input.orderRef ?? null, input.productRef ?? null, JSON.stringify(input.riskFlags ?? []), conversation.handlingMode, createdAt]);
-      for (const alias of input.externalMessageRefAliases ?? []) {
+      for (const alias of new Set(input.externalMessageRefAliases ?? [])) {
         if (!alias || alias === input.externalMessageRef) continue;
-        await client.query('insert into messages.message_external_ref_aliases (account_id,conversation_id,message_id,external_message_ref) values ($1,$2,$3,$4) on conflict (account_id,external_message_ref) do nothing', [conversation.accountId, conversation.id, id, alias]);
+        await client.query('insert into messages.message_external_ref_aliases (account_id,conversation_id,message_id,external_message_ref) values ($1,$2,$3,$4)', [conversation.accountId, conversation.id, id, alias]);
       }
-      const updated = await client.query("update messages.conversations set unread_count=unread_count + case when $2='inbound' then 1 else 0 end, last_message_preview=case when last_message_at is null or $4::timestamptz>=last_message_at then $3 else last_message_preview end, last_message_at=greatest(coalesce(last_message_at,$4::timestamptz),$4::timestamptz), version=version+1, updated_at=greatest(updated_at, $4::timestamptz) where id=$1 returning *", [conversation.id, input.direction, input.bodyText?.slice(0, 180) ?? null, createdAt]);
+      const updated = await client.query("update messages.conversations set deleted_at=null,deleted_reason=null,missing_since=null,missing_count=0,manual_missing_since=null,manual_missing_count=0,unread_count=unread_count + case when $2='inbound' then 1 else 0 end, last_message_preview=case when last_message_at is null or $4::timestamptz>=last_message_at then $3 else last_message_preview end, last_message_at=greatest(coalesce(last_message_at,$4::timestamptz),$4::timestamptz), version=version+1, updated_at=greatest(updated_at, $4::timestamptz) where id=$1 returning *", [conversation.id, input.direction, input.bodyText?.slice(0, 180) ?? null, createdAt]);
       // Serialize cursor allocation per conversation. PostgreSQL does not allow
       // FOR UPDATE on an aggregate result, so use a transaction-scoped advisory
       // lock before reading max(cursor) and inserting the next event.
@@ -2653,15 +2736,7 @@ export class PostgresStore implements Store {
       return { message, event: this.toConversationEvent(eventResult.rows[0]) };
     } catch (error) {
       await client.query('rollback');
-      if ((error as { code?: string }).code === '23505' && (input.externalMessageRef || (input.externalMessageRefAliases?.length ?? 0) > 0)) {
-        const refs = [input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter((value): value is string => Boolean(value));
-        const existing = await this.pool.query('select m.* from messages.messages m left join messages.message_external_ref_aliases a on a.message_id=m.id where m.conversation_id=$1 and (m.external_message_ref = any($2::text[]) or a.external_message_ref = any($2::text[])) limit 1', [input.conversationId, refs]);
-        if (existing.rows[0]) {
-          const message = this.toMessage(existing.rows[0]);
-          const eventResult = await this.pool.query("select * from messages.events where conversation_id=$1 and payload_json->'message'->>'id'=$2 order by cursor desc limit 1", [input.conversationId, message.id]);
-          if (eventResult.rows[0]) return { message, event: this.toConversationEvent(eventResult.rows[0]) };
-        }
-      }
+      if ((error as { code?: string }).code === '23505' && input.externalMessageRefAliases?.length) throw new Error('MESSAGE_IDENTITY_CONFLICT');
       throw error;
     } finally { client.release(); }
   }
@@ -3600,7 +3675,7 @@ export class PostgresStore implements Store {
     };
   }
 
-  private toConversation(row: Row): ConversationRecord { const rawRole = row.trade_role ? String(row.trade_role) : 'unknown'; const tradeRole: ConversationTradeRole = rawRole === 'seller' || rawRole === 'buyer' ? rawRole : 'unknown'; return { id: String(row.id), accountId: String(row.account_id), externalConversationRef: row.external_conversation_ref ? String(row.external_conversation_ref) : undefined, buyerRef: String(row.buyer_ref), buyerDisplayName: row.buyer_display_name ? String(row.buyer_display_name) : undefined, buyerAvatarUrl: row.buyer_avatar_url ? String(row.buyer_avatar_url) : undefined, itemRef: row.item_ref ? String(row.item_ref) : undefined, itemTitle: row.item_title ? String(row.item_title) : undefined, itemImageUrl: row.item_image_url ? String(row.item_image_url) : undefined, tradeRole, tradeRoleSource: row.trade_role_source ? String(row.trade_role_source) as ConversationTradeRoleSource : undefined, tradeRoleItemRef: row.trade_role_item_ref ? String(row.trade_role_item_ref) : undefined, itemSellerRef: row.item_seller_ref ? String(row.item_seller_ref) : undefined, tradeRoleVerifiedAt: iso(row.trade_role_verified_at), unreadCount: Number(row.unread_count ?? 0), lastMessagePreview: row.last_message_preview ? String(row.last_message_preview) : undefined, lastMessageAt: iso(row.last_message_at), handlingMode: row.handling_mode as ConversationRecord['handlingMode'], version: Number(row.version ?? 1), deletedAt: iso(row.deleted_at), deletedReason: row.deleted_reason ? String(row.deleted_reason) as ConversationRecord['deletedReason'] : undefined, missingSince: iso(row.missing_since), missingCount: row.missing_count === null || row.missing_count === undefined ? undefined : Number(row.missing_count), createdAt: dateIso(row.created_at), updatedAt: dateIso(row.updated_at) }; }
+  private toConversation(row: Row): ConversationRecord { const rawRole = row.trade_role ? String(row.trade_role) : 'unknown'; const tradeRole: ConversationTradeRole = rawRole === 'seller' || rawRole === 'buyer' ? rawRole : 'unknown'; return { id: String(row.id), accountId: String(row.account_id), externalConversationRef: row.external_conversation_ref ? String(row.external_conversation_ref) : undefined, buyerRef: String(row.buyer_ref), buyerDisplayName: row.buyer_display_name ? String(row.buyer_display_name) : undefined, buyerAvatarUrl: row.buyer_avatar_url ? String(row.buyer_avatar_url) : undefined, itemRef: row.item_ref ? String(row.item_ref) : undefined, itemTitle: row.item_title ? String(row.item_title) : undefined, itemImageUrl: row.item_image_url ? String(row.item_image_url) : undefined, tradeRole, tradeRoleSource: row.trade_role_source ? String(row.trade_role_source) as ConversationTradeRoleSource : undefined, tradeRoleItemRef: row.trade_role_item_ref ? String(row.trade_role_item_ref) : undefined, itemSellerRef: row.item_seller_ref ? String(row.item_seller_ref) : undefined, tradeRoleVerifiedAt: iso(row.trade_role_verified_at), unreadCount: Number(row.unread_count ?? 0), lastMessagePreview: row.last_message_preview ? String(row.last_message_preview) : undefined, lastMessageAt: iso(row.last_message_at), handlingMode: row.handling_mode as ConversationRecord['handlingMode'], version: Number(row.version ?? 1), deletedAt: iso(row.deleted_at), deletedReason: row.deleted_reason ? String(row.deleted_reason) as ConversationRecord['deletedReason'] : undefined, manualMissingCount: Number(row.manual_missing_count ?? 0), manualMissingSince: iso(row.manual_missing_since), missingSince: iso(row.missing_since), missingCount: row.missing_count === null || row.missing_count === undefined ? undefined : Number(row.missing_count), createdAt: dateIso(row.created_at), updatedAt: dateIso(row.updated_at) }; }
   private toMessage(row: Row): MessageRecord { const riskFlags = Array.isArray(row.risk_flags) ? row.risk_flags.map(String) : []; return { id: String(row.id), conversationId: String(row.conversation_id), accountId: String(row.account_id), direction: row.direction as MessageRecord['direction'], senderRole: row.sender_role as MessageRecord['senderRole'], bodyType: row.body_type as MessageRecord['bodyType'], bodyText: row.body_text ? String(row.body_text) : undefined, bodyRef: row.body_ref ? String(row.body_ref) : undefined, redactionState: row.redaction_state as MessageRecord['redactionState'], status: row.status as MessageRecord['status'], readStatus: Number(row.read_status ?? 0) === 2 ? 2 : 0, readAt: iso(row.read_at), deletedAt: iso(row.deleted_at), deletedReason: row.deleted_reason ? String(row.deleted_reason) as MessageRecord['deletedReason'] : undefined, externalMessageRef: row.external_message_ref ? String(row.external_message_ref) : undefined, source: row.source as MessageRecord['source'], orderRef: row.order_ref ? String(row.order_ref) : undefined, productRef: row.product_ref ? String(row.product_ref) : undefined, riskFlags, handlingMode: row.handling_mode as MessageRecord['handlingMode'], createdAt: dateIso(row.created_at) }; }
   private toAutoReplyRun(row: Row): AutoReplyRunRecord {
     const riskFlags = Array.isArray(row.risk_flags) ? row.risk_flags.map(String) : [];

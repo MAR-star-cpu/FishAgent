@@ -103,7 +103,7 @@ export class RecordRetentionWorker {
         // same cleaning so no message body or database detail leaks into
         // the recorded archive errors.
         outcome.messageArchiveErrors = [shortError(error)];
-        this.options.onError?.({ scope: 'message_retention', error });
+        this.options.onError?.({ scope: 'message_retention', errors: outcome.messageArchiveErrors });
       }
     }
     return outcome;

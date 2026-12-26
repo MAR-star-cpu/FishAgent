@@ -26,8 +26,8 @@ import { planXianyuChatRefresh } from './xianyu-chat-refresh-policy.js';
  * Safety (the same rules as the manual sync, enforced at every step):
  * - a failed remote read skips that account / conversation for the round
  *   and deletes nothing — a failure is never read as "remote is empty";
- * - the message comparison is bounded by the oldest message on the
- *   fetched remote page, so a partial page can never recall older history;
+ * - only compare strictly inside a complete, fully parsed page and only
+ *   while the local conversation is still at its original version;
  * - conversations already marked remote-missing are skipped for message
  *   comparison (their remote list entry is gone, so there is no list to
  *   compare against);
@@ -44,6 +44,8 @@ import { planXianyuChatRefresh } from './xianyu-chat-refresh-policy.js';
 export interface RemoteMessageRefs {
   refs: string[];
   oldestCreatedAt?: string;
+  newestCreatedAt?: string;
+  complete?: boolean;
   hasMore: boolean;
 }
 
@@ -219,14 +221,15 @@ export class ConversationSyncWorker {
         this.onError({ scope: 'conversation_sync_message_fetch', adminId, accountId, conversationId: conversation.id, error });
         continue;
       }
-      if (!remote.oldestCreatedAt || remote.refs.length === 0) {
+      if (remote.complete !== true || remote.hasMore !== false || !remote.oldestCreatedAt || !remote.newestCreatedAt
+        || !(Date.parse(remote.oldestCreatedAt) < Date.parse(remote.newestCreatedAt)) || remote.refs.length === 0) {
         // No window to compare against (empty page or unparseable
         // timestamps): skip, never treat "no refs" as "all recalled".
         result.messageComparisonSkipped += 1;
         continue;
       }
       try {
-        const recalled = await this.store.softDeleteMessagesNotInSince(adminId, conversation.id, remote.refs, remote.oldestCreatedAt, 'recalled');
+        const recalled = await this.store.softDeleteMessagesNotInSince(adminId, conversation.id, remote.refs, remote.oldestCreatedAt, 'recalled', { before: remote.newestCreatedAt, expectedVersion: conversation.version });
         result.messagesCompared += 1;
         result.messagesRecalled += recalled;
       } catch (error) {

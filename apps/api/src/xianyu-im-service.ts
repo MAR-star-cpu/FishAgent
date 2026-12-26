@@ -25,6 +25,7 @@ import { isImVerificationSource } from './xianyu-verification-request.js';
 import { xianyuSessionUserAgent } from './xianyu-browser-identity.js';
 
 interface ExternalPage {
+  complete?: boolean;
   hasMore: boolean;
   nextCursor?: number;
   /** External conversation refs seen on the remote list (all pages). Absent on the owner-RPC path only if the owner runs an older build. */
@@ -135,12 +136,15 @@ export class XianyuImService {
     let hasMore = false;
     let nextCursor: number | undefined;
     const externalConversationRefs: string[] = [];
+    let complete = startCursor === undefined;
+    const seenCursors = new Set<number>();
     const maxPages = startCursor === undefined ? 20 : 1;
     let chatUserInfoPausedForRun = false;
     for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
       const page = await this.withAccountFailure(adminId, accountId, () => client.listConversations(cursor, limit), 'im_read');
       const items = Array.isArray(page.userConvs) ? page.userConvs : [];
       const parsedItems = items.map((item) => normalizeConversation(item, client.selfUserIds)).filter((item): item is NonNullable<ReturnType<typeof normalizeConversation>> => Boolean(item));
+      if (!Array.isArray(page.userConvs) || parsedItems.length !== items.length || typeof page.hasMore !== 'boolean' || (page.hasMore && !items.length)) complete = false;
       const existingByRef = new Map<string, ConversationRecord | undefined>();
       for (const parsed of parsedItems) {
         const existing = await this.store.findConversationByExternalRef(adminId, accountId, parsed.externalConversationRef);
@@ -248,10 +252,15 @@ export class XianyuImService {
       }
       hasMore = Boolean(page.hasMore);
       nextCursor = numeric(page.nextCursor);
-      if (!hasMore || nextCursor === undefined || nextCursor === cursor) break;
+      if (!hasMore) break;
+      if (nextCursor === undefined || seenCursors.has(nextCursor) || (cursor !== undefined && nextCursor >= cursor)) {
+        complete = false;
+        break;
+      }
+      seenCursors.add(nextCursor);
       cursor = nextCursor;
     }
-    return { hasMore, nextCursor, externalConversationRefs };
+    return { hasMore, nextCursor, externalConversationRefs, complete: complete && !hasMore };
   }
 
   async listMessages(adminId: string, accountId: string, conversationId: string, startCursor?: number, limit = 100): Promise<ExternalPage> {
@@ -291,13 +300,12 @@ export class XianyuImService {
    * Unlike listMessages() above, this never calls importExternalMessage:
    * the timed comparison worker must observe the remote list without
    * changing local state first (importing would make the diff compare the
-   * remote list against itself). Returns the refs plus the oldest message
-   * time on the fetched page, which bounds the local comparison window —
-   * local messages older than that page are never treated as recalled.
+   * remote list against itself). Only a fully parsed, terminal page with
+   * trusted timestamps can supply the two exclusive time bounds.
    * Throws on any fetch failure so the caller skips the conversation
    * instead of mistaking a failed read for an empty remote list.
    */
-  async listRemoteMessageRefs(adminId: string, accountId: string, conversationId: string, limit = 100): Promise<{ refs: string[]; oldestCreatedAt?: string; hasMore: boolean }> {
+  async listRemoteMessageRefs(adminId: string, accountId: string, conversationId: string, limit = 100): Promise<{ refs: string[]; oldestCreatedAt?: string; newestCreatedAt?: string; hasMore: boolean; complete: boolean }> {
     if (this.ownerClient) return this.ownerClient.call('listRemoteMessageRefs', [adminId, accountId, conversationId, limit]);
     const conversation = await this.getConversation(adminId, accountId, conversationId);
     const externalRef = conversation.externalConversationRef;
@@ -306,15 +314,19 @@ export class XianyuImService {
     const page = await this.withAccountFailure(adminId, accountId, () => client.listMessages(externalRef, undefined, limit), 'im_read');
     const models = Array.isArray(page.userMessageModels) ? page.userMessageModels : [];
     const refs: string[] = [];
+    let complete = Array.isArray(page.userMessageModels) && page.hasMore === false;
     let oldestCreatedAt: string | undefined;
+    let newestCreatedAt: string | undefined;
     for (const item of models) {
       const parsed = normalizeHistoryMessage(item, client.selfUserIds);
-      if (!parsed) continue;
+      if (!parsed || parsed.riskFlags?.includes('source_timestamp_invalid') || parsed.riskFlags?.includes('source_ref_invalid')
+        || Date.parse(parsed.createdAt) > Date.now() + 5 * 60_000) { complete = false; continue; }
+      if (!newestCreatedAt || parsed.createdAt > newestCreatedAt) newestCreatedAt = parsed.createdAt;
       refs.push(parsed.externalMessageRef);
       if (parsed.externalMessageRefAliases) refs.push(...parsed.externalMessageRefAliases);
       if (!oldestCreatedAt || parsed.createdAt < oldestCreatedAt) oldestCreatedAt = parsed.createdAt;
     }
-    return { refs: [...new Set(refs)], oldestCreatedAt, hasMore: Boolean(page.hasMore) };
+    return { refs: [...new Set(refs)], oldestCreatedAt, newestCreatedAt, complete, hasMore: Boolean(page.hasMore) };
   }
 
   async markConversationRead(adminId: string, accountId: string, conversationId: string, requestId: string, traceId: string): Promise<unknown> {
@@ -1863,7 +1875,9 @@ function normalizeConversation(value: unknown, myId: string | readonly string[])
   const wrapper = record(value);
   const conv = record(wrapper.singleChatUserConversation ?? wrapper);
   const single = record(conv.singleChatConversation ?? conv);
-  const externalConversationRef = strip(single.cid ?? conv.cid ?? wrapper.cid);
+  const rawId = single.cid ?? conv.cid ?? wrapper.cid;
+  if (!validRemoteId(rawId)) return undefined;
+  const externalConversationRef = strip(rawId);
   const first = strip(single.pairFirst ?? conv.pairFirst);
   const second = strip(single.pairSecond ?? conv.pairSecond);
   const extension = mergeRecords(
@@ -1927,11 +1941,13 @@ function normalizeHistoryMessage(value: unknown, myId: string | readonly string[
   // History and live push may expose the same platform message under both a
   // stable `.PNM` id and an internal transport id. Keep the stable id when it
   // is present so the store's external-message uniqueness remains effective.
-  const externalMessageRefCandidates = uniqueStrings([
+  const rawMessageRefs = [
     message.messageId,
     extension.messageId,
     parseQueryParam(string(extension.reminderUrl), 'messageId'),
-  ]);
+  ];
+  const invalidRef = rawMessageRefs.some(value => value != null && !validRemoteId(value));
+  const externalMessageRefCandidates = uniqueStrings(rawMessageRefs.filter(validRemoteId));
   const externalMessageRef = selectCanonicalMessageRef(...externalMessageRefCandidates);
   if (!externalMessageRef) return undefined;
   const senderRef = strip(extension.senderUserId ?? message.senderUserId);
@@ -1949,7 +1965,8 @@ function normalizeHistoryMessage(value: unknown, myId: string | readonly string[
   const bodyType = isXianyuSystemUser(senderRef) ? 'system' : bodyRef ? 'image' : bodyText ? 'text' : 'system';
   const receivedAt = new Date().toISOString();
   const createdAt = normalizeTimestamp(message.createAt);
-  return { externalMessageRef, externalMessageRefAliases: externalMessageRefCandidates.filter((value) => value !== externalMessageRef), senderRef: senderRef || undefined, itemRef, ...(itemSellerRef ? { itemSellerRef } : {}), direction, bodyType, bodyText, bodyRef, ...(platformSystemMessage ? { platformSystemMessage: true } : {}), riskFlags: createdAt ? undefined : ['source_timestamp_invalid'], createdAt: createdAt ?? receivedAt };
+  const flags = [...(!createdAt ? ['source_timestamp_invalid'] : []), ...(invalidRef ? ['source_ref_invalid'] : [])];
+  return { externalMessageRef, externalMessageRefAliases: externalMessageRefCandidates.filter((value) => value !== externalMessageRef), senderRef: senderRef || undefined, itemRef, ...(itemSellerRef ? { itemSellerRef } : {}), direction, bodyType, bodyText, bodyRef, ...(platformSystemMessage ? { platformSystemMessage: true } : {}), riskFlags: flags.length ? flags : undefined, createdAt: createdAt ?? receivedAt };
 }
 
 export function matchRecentOutboundMessage(models: unknown, selfUserIds: readonly string[], expected: { bodyType: 'text' | 'image'; content: string; startedAt: string }): string | undefined {
@@ -2055,8 +2072,25 @@ function normalizeIdentity(value: unknown): string | undefined {
 
 function strip(value: unknown): string { return String(value ?? '').replace(/@goofish$/, '').trim(); }
 function numberValue(value: unknown): number | undefined { const number = Number(value); return Number.isFinite(number) ? Math.max(0, Math.trunc(number)) : undefined; }
-function numeric(value: unknown): number | undefined { const number = Number(value); return Number.isSafeInteger(number) ? number : undefined; }
-function normalizeTimestamp(value: unknown): string | undefined { const number = Number(value); if (!Number.isFinite(number) || number <= 0) return undefined; const millis = number > 10_000_000_000 ? number : number * 1000; const parsed = new Date(millis); return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString(); }
+function numeric(value: unknown): number | undefined {
+  if (typeof value !== 'number' && !(typeof value === 'string' && /^[1-9]\d*$/.test(value))) return undefined;
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number > 0 && number < Number.MAX_SAFE_INTEGER ? number : undefined;
+}
+function validRemoteId(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0;
+  const text = string(value);
+  return !!text && strip(text) !== '' && strip(text) !== '0' && !/\s/.test(text);
+}
+
+function normalizeTimestamp(value: unknown): string | undefined {
+  // Only integer Unix seconds or milliseconds can bound a destructive comparison.
+  const number = numeric(value);
+  if (!number) return undefined;
+  const millis = number < 10_000_000_000 ? number * 1000 : number;
+  if (millis < Date.UTC(2010, 0, 1) || millis >= Date.UTC(2100, 0, 1)) return undefined;
+  return new Date(millis).toISOString();
+}
 function parseQueryParam(value: string | undefined, key: string): string | undefined { if (!value) return undefined; try { return new URL(value.replace(/^fleamarket:\/\//, 'https://placeholder/')).searchParams.get(key) ?? undefined; } catch { return undefined; } }
 
 function recoveryErrorCode(error: unknown): string {

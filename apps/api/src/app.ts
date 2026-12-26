@@ -397,7 +397,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     // remote refs it saw. A failure throws, and syncDeletedConversations then
     // fails the whole sync without deleting anything.
     const page = await xianyuIm.listConversations(adminId, accountId, undefined, 50);
-    return page.externalConversationRefs;
+    return page.complete === true && !page.hasMore ? page.externalConversationRefs : undefined;
   });
   const autoReplyAgentSettings = new AutoReplyAgentSettingsService(store, resolveAutoReplyAgentDefaults(config), async (input) => {
     const auditId = createId();
@@ -996,7 +996,7 @@ async function handleRequest(runtime: AppRuntime, request: IncomingMessage, resp
             : error instanceof PiSkillError && error.code === 'FORBIDDEN'
               ? new ServiceError(403, 'FORBIDDEN', error.message)
               : undefined;
-    const mapped = serviceError ?? new ServiceError(500, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'internal error');
+    const mapped = serviceError ?? new ServiceError(500, 'INTERNAL_ERROR', '服务暂时不可用，请稍后重试');
     const body = failure(ctx, mapped.statusCode, mapped.code, mapped.message, mapped.details);
     writeJson(response, body.statusCode, body.body);
   }

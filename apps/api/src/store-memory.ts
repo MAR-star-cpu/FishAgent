@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { accountArtifactKey } from './object-storage.js';
 import { auditDedupeKey, cleanupBatchLimit, quarantineDedupeKey } from './record-retention-policy.js';
 import { isRecoverableAutomationSkip, isRecoverableManualRetryFailure } from './product-automation-execution-policy.js';
@@ -1308,13 +1309,17 @@ export class MemoryStore implements Store {
     return { ...failed };
   }
 
-  async softDeleteMessagesNotInSince(adminId: string, conversationId: string, externalRefsKept: string[], since: string, reason: ConversationDeletedReason): Promise<number> {
+  async softDeleteMessagesNotInSince(adminId: string, conversationId: string, externalRefsKept: string[], since: string, reason: ConversationDeletedReason, window: { before: string; expectedVersion: number }): Promise<number> {
     const conversation = await this.getConversation(adminId, conversationId);
-    if (!conversation) return 0;
+    if (!conversation || !externalRefsKept.length || !(Date.parse(since) < Date.parse(window.before))
+      || this.conversations.get(conversationId)?.version !== window.expectedVersion || conversation.missingCount) return 0;
     const kept = new Set(externalRefsKept);
+    const keptByAlias = new Set(externalRefsKept.map((ref) => this.inboundMessageAliases.get(`${conversation.accountId}:${conversationId}:${ref}`)));
     let count = 0;
     for (const message of this.messages.values()) {
-      if (message.conversationId !== conversationId || message.deletedAt || !message.externalMessageRef || kept.has(message.externalMessageRef) || message.createdAt < since) continue;
+      if (message.conversationId !== conversationId || message.deletedAt || !message.externalMessageRef || kept.has(message.externalMessageRef)
+        || keptByAlias.has(message.id) || message.riskFlags.includes('source_timestamp_invalid')
+        || !(Date.parse(message.createdAt) > Date.parse(since) && Date.parse(message.createdAt) < Date.parse(window.before))) continue;
       message.deletedAt = new Date().toISOString();
       message.deletedReason = reason;
       count += 1;
@@ -1322,29 +1327,44 @@ export class MemoryStore implements Store {
     return count;
   }
 
-  async listExpiredMessages(input: { createdBefore: string; limit?: number }): Promise<MessageRecord[]> {
-    const limit = Math.max(1, Math.min(1000, Math.trunc(input.limit ?? 100)));
-    return [...this.messages.values()]
-      .filter((message) => message.createdAt < input.createdBefore)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
-      .slice(0, limit)
-      .map((message) => ({ ...message, riskFlags: [...message.riskFlags] }));
+  private archivePayload(message: MessageRecord): MessageArchiveRecord['payload'] {
+    const prefix = `${message.accountId}:${message.conversationId}:`;
+    const externalMessageRefAliases = [...this.inboundMessageAliases.entries()]
+      .filter(([key, id]) => id === message.id && key.startsWith(prefix))
+      .map(([key]) => key.slice(prefix.length)).sort();
+    return { ...message, riskFlags: [...message.riskFlags], externalMessageRefAliases };
   }
 
-  async recordMessageArchives(rows: MessageArchiveRecord[]): Promise<number> {
-    let inserted = 0;
-    for (const row of rows) {
-      if ([...this.messageArchives.values()].some((existing) => existing.messageId === row.messageId)) continue;
-      this.messageArchives.set(row.id, { ...row, payload: { ...row.payload, riskFlags: [...row.payload.riskFlags] } });
-      inserted += 1;
+  private retentionExclusions(cutoff: string): Set<string> {
+    const blocked = new Set([...this.inboundInbox.values()].map((item) => item.inboundMessageId));
+    for (const run of this.autoReplyRuns.values()) {
+      blocked.add(run.inboundMessageId);
+      if (run.outboundMessageId) blocked.add(run.outboundMessageId);
     }
-    return inserted;
+    for (const item of this.messageArchives.values()) if (item.restoredAt && item.restoredAt >= cutoff) blocked.add(item.messageId);
+    return blocked;
   }
 
-  async deleteMessagesByIds(ids: string[]): Promise<number> {
-    let deleted = 0;
-    for (const id of ids) if (this.messages.delete(id)) deleted += 1;
-    return deleted;
+  async listExpiredMessages(input: { createdBefore: string; limit?: number; excludeIds?: string[] }): Promise<MessageArchiveRecord['payload'][]> {
+    const limit = Math.max(1, Math.min(1000, Math.trunc(input.limit ?? 100)));
+    const blocked = this.retentionExclusions(input.createdBefore);
+    for (const id of input.excludeIds ?? []) blocked.add(id);
+    return [...this.messages.values()]
+      .filter((message) => message.createdAt < input.createdBefore && !blocked.has(message.id))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+      .slice(0, limit).map((message) => this.archivePayload(message));
+  }
+
+  async archiveMessageIfUnchanged(row: MessageArchiveRecord, createdBefore: string): Promise<boolean> {
+    const message = this.messages.get(row.messageId);
+    if (!message || message.accountId !== row.accountId || message.conversationId !== row.conversationId
+      || message.createdAt >= createdBefore || this.retentionExclusions(createdBefore).has(message.id)
+      || !isDeepStrictEqual(this.archivePayload(message), row.payload)) return false;
+    const previous = [...this.messageArchives.values()].find((item) => item.messageId === row.messageId);
+    const id = previous?.id ?? row.id;
+    this.messageArchives.set(id, structuredClone({ ...row, id }));
+    for (const [key, messageId] of this.inboundMessageAliases) if (messageId === message.id) this.inboundMessageAliases.delete(key);
+    return this.messages.delete(message.id);
   }
 
   async listMessageArchives(adminId: string, input: { accountId?: string; limit?: number }): Promise<MessageArchiveRecord[]> {
@@ -1355,25 +1375,32 @@ export class MemoryStore implements Store {
       .filter((archive) => scoped.has(archive.accountId) && (!input.accountId || archive.accountId === input.accountId))
       .sort((a, b) => b.archivedAt.localeCompare(a.archivedAt) || b.id.localeCompare(a.id))
       .slice(0, limit)
-      .map((archive) => ({ ...archive, payload: { ...archive.payload, riskFlags: [...archive.payload.riskFlags] } }));
+      .map((archive) => structuredClone(archive));
   }
 
   async getMessageArchive(adminId: string, archiveId: string): Promise<MessageArchiveRecord | undefined> {
     const archive = this.messageArchives.get(archiveId);
     if (!archive || !(await this.hasAccountScope(adminId, archive.accountId))) return undefined;
-    return { ...archive, payload: { ...archive.payload, riskFlags: [...archive.payload.riskFlags] } };
+    return structuredClone(archive);
   }
 
   async restoreMessageArchive(adminId: string, archiveId: string): Promise<MessageRecord | undefined> {
     const archive = await this.getMessageArchive(adminId, archiveId);
-    if (!archive) return undefined;
-    if (this.messages.has(archive.messageId)) return undefined;
-    if ([...this.messages.values()].some((message) => message.conversationId === archive.conversationId && message.externalMessageRef && archive.externalMessageRef && message.externalMessageRef === archive.externalMessageRef)) return undefined;
-    const restored: MessageRecord = { ...archive.payload, riskFlags: [...archive.payload.riskFlags] };
-    this.messages.set(restored.id, restored);
+    if (!archive || archive.restoredAt || this.messages.has(archive.messageId)) return undefined;
+    const { externalMessageRefAliases = [], ...message } = archive.payload;
+    if (message.id !== archive.messageId || message.accountId !== archive.accountId || message.conversationId !== archive.conversationId
+      || this.conversations.get(message.conversationId)?.accountId !== message.accountId) return undefined;
+    const refs = new Set([message.externalMessageRef, ...externalMessageRefAliases].filter(Boolean));
+    const keys = [...this.inboundMessageAliases.keys()].filter((key) => key.startsWith(`${message.accountId}:`));
+    if ([...this.messages.values()].some((item) => item.accountId === message.accountId && item.externalMessageRef && refs.has(item.externalMessageRef))
+      || keys.some((key) => refs.has(key.split(':').slice(2).join(':')))) return undefined;
     const stored = this.messageArchives.get(archiveId);
-    if (stored) stored.restoredAt = new Date().toISOString();
-    return { ...restored, riskFlags: [...restored.riskFlags] };
+    if (!stored || stored.restoredAt) return undefined;
+    this.messages.set(message.id, structuredClone(message));
+    for (const ref of externalMessageRefAliases) this.inboundMessageAliases.set(`${message.accountId}:${message.conversationId}:${ref}`, message.id);
+    stored.restoredAt = new Date().toISOString();
+    this.conversations.get(message.conversationId)!.version += 1;
+    return structuredClone(message);
   }
 
   async listCouponBatches(adminId: string, query: CouponBatchListQuery): Promise<CouponBatchListResult> {
@@ -1728,6 +1755,8 @@ export class MemoryStore implements Store {
     conversation.deletedReason = undefined;
     conversation.missingSince = undefined;
     conversation.missingCount = 0;
+    conversation.manualMissingCount = 0;
+    conversation.manualMissingSince = undefined;
     conversation.version += 1;
     return true;
   }
@@ -1748,15 +1777,18 @@ export class MemoryStore implements Store {
     return { ...event, payload: { ...event.payload } };
   }
 
-  async softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined> {
+  async softDeleteConversation(adminId: string, conversationId: string, reason: ConversationDeletedReason, expectedVersion?: number): Promise<{ conversation: ConversationRecord; event: ConversationEventRecord } | undefined> {
     const conversation = this.conversations.get(conversationId);
     if (!conversation || conversation.deletedAt || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
+    if (reason === 'remote_missing' && (conversation.version !== expectedVersion || !conversation.manualMissingCount)) return undefined;
     // Only the conversation row is soft-deleted. Its messages stay intact so
     // a later inbound message restores the full history with it.
     conversation.deletedAt = new Date().toISOString();
     conversation.deletedReason = reason;
     conversation.missingSince = undefined;
     conversation.missingCount = 0;
+    conversation.manualMissingCount = 0;
+    conversation.manualMissingSince = undefined;
     conversation.version += 1;
     const event = this.appendConversationEvent(conversation, 'chat.conversation.deleted', `soft-delete:${conversation.id}`);
     return { conversation: { ...conversation }, event };
@@ -1787,29 +1819,38 @@ export class MemoryStore implements Store {
     return { conversation: { ...conversation }, event };
   }
 
-  async markConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
+  async markConversationMissing(adminId: string, conversationId: string, expectedVersion: number, manual: boolean): Promise<ConversationRecord | undefined> {
     const conversation = this.conversations.get(conversationId);
     if (!conversation || conversation.deletedAt || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
+    if (conversation.version !== expectedVersion || conversation.deletedAt) return undefined;
+    if (manual) {
+      conversation.manualMissingCount = (conversation.manualMissingCount ?? 0) + 1;
+      conversation.manualMissingSince ??= new Date().toISOString();
+    }
+    conversation.version += 1;
     conversation.missingCount = (conversation.missingCount ?? 0) + 1;
     conversation.missingSince ??= new Date().toISOString();
     return { ...conversation };
   }
 
-  async clearConversationMissing(adminId: string, conversationId: string): Promise<ConversationRecord | undefined> {
+  async clearConversationMissing(adminId: string, conversationId: string, expectedVersion: number): Promise<ConversationRecord | undefined> {
     const conversation = this.conversations.get(conversationId);
     if (!conversation || conversation.deletedAt || !(await this.hasAccountScope(adminId, conversation.accountId))) return undefined;
-    if (!conversation.missingSince && (conversation.missingCount ?? 0) === 0) return undefined;
+    if (conversation.version !== expectedVersion || (!conversation.missingSince && (conversation.missingCount ?? 0) === 0)) return undefined;
+    conversation.version += 1;
     conversation.missingSince = undefined;
     conversation.missingCount = 0;
+    conversation.manualMissingCount = 0;
+    conversation.manualMissingSince = undefined;
     return { ...conversation };
   }
 
-  async listConversationExternalRefs(adminId: string, accountId: string): Promise<Array<{ conversationId: string; externalConversationRef: string; missingSince?: string; missingCount: number }>> {
+  async listConversationExternalRefs(adminId: string, accountId: string): Promise<Array<{ conversationId: string; externalConversationRef: string; version: number; missingSince?: string; missingCount: number }>> {
     if (!(await this.hasAccountScope(adminId, accountId))) return [];
     return [...this.conversations.values()]
       .filter((item) => !item.deletedAt && item.accountId === accountId && item.externalConversationRef)
       .sort((left, right) => conversationSortKey(right).localeCompare(conversationSortKey(left)) || right.id.localeCompare(left.id))
-      .map((item) => ({ conversationId: item.id, externalConversationRef: item.externalConversationRef!, missingSince: item.missingSince, missingCount: item.missingCount ?? 0 }));
+      .map((item) => ({ conversationId: item.id, externalConversationRef: item.externalConversationRef!, version: item.version, missingSince: item.missingSince, missingCount: item.missingCount ?? 0 }));
   }
 
   async softDeleteMessagesNotIn(adminId: string, conversationId: string, externalRefsKept: string[], reason: ConversationDeletedReason): Promise<number> {
@@ -1870,6 +1911,8 @@ export class MemoryStore implements Store {
       // message restores it (see createMessage).
       current.missingSince = undefined;
       current.missingCount = 0;
+      current.manualMissingCount = 0;
+      current.manualMissingSince = undefined;
       if (current.deletedReason === 'remote_missing') { current.deletedAt = undefined; current.deletedReason = undefined; }
       if (input.unreadCount !== undefined) current.unreadCount = Math.max(0, Math.trunc(input.unreadCount));
       if (input.lastMessageAt && (!current.lastMessageAt || input.lastMessageAt >= current.lastMessageAt)) {
@@ -1982,11 +2025,34 @@ export class MemoryStore implements Store {
     return message ? { ...message, riskFlags: [...message.riskFlags] } : undefined;
   }
 
-  async reconcileExternalMessage(input: { adminId: string; conversationId: string; externalMessageRef: string; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; source?: MessageRecord['source']; riskFlags?: string[]; traceId?: string }): Promise<{ message: MessageRecord; event?: ConversationEventRecord } | undefined> {
-    const conversation = await this.getConversation(input.adminId, input.conversationId);
+  private resolveMessageRefs(conversation: ConversationRecord, refs: string[]): { message?: MessageRecord; added: boolean } {
+    const keys = new Set(refs);
+    const matched = [...this.messages.values()].filter((item) => item.conversationId === conversation.id
+      && (keys.has(item.externalMessageRef ?? '') || refs.some(ref => this.inboundMessageAliases.get(`${conversation.accountId}:${conversation.id}:${ref}`) === item.id)));
+    if (matched.length > 1) throw new Error('MESSAGE_IDENTITY_CONFLICT');
+    const message = matched[0];
+    const pending = refs.filter(ref => ref !== message?.externalMessageRef);
+    for (const [key, id] of this.inboundMessageAliases) {
+      if (id !== message?.id && key.startsWith(`${conversation.accountId}:`) && keys.has(key.split(':').slice(2).join(':'))) throw new Error('MESSAGE_IDENTITY_CONFLICT');
+    }
+    if (!message) return { added: false };
+    let added = false;
+    for (const ref of pending) {
+      const key = `${conversation.accountId}:${conversation.id}:${ref}`;
+      if (!this.inboundMessageAliases.has(key)) {
+        this.inboundMessageAliases.set(key, message.id);
+        added = true;
+      }
+    }
+    if (added) conversation.version += 1;
+    return { message, added };
+  }
+
+  async reconcileExternalMessage(input: { adminId: string; conversationId: string; externalMessageRef: string; externalMessageRefAliases?: string[]; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; source?: MessageRecord['source']; riskFlags?: string[]; traceId?: string }): Promise<{ message: MessageRecord; event?: ConversationEventRecord } | undefined> {
+    const conversation = await this.getConversationIncludingDeleted(input.adminId, input.conversationId);
     if (!conversation) return undefined;
-    const aliasMessageId = this.inboundMessageAliases.get(`${conversation.accountId}:${input.conversationId}:${input.externalMessageRef}`);
-    const message = [...this.messages.values()].find((item) => item.conversationId === input.conversationId && (item.externalMessageRef === input.externalMessageRef || item.id === aliasMessageId));
+    const refs = [input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter(Boolean);
+    const { message } = this.resolveMessageRefs(conversation, refs);
     if (!message) return undefined;
 
     const systemUpgrade = message.direction === 'inbound' && input.senderRole === 'system' && input.bodyType === 'system';
@@ -2031,20 +2097,21 @@ export class MemoryStore implements Store {
     return { ...conversation };
   }
 
-  async createMessage(input: { adminId: string; conversationId: string; direction: MessageRecord['direction']; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; bodyText?: string; bodyRef?: string; externalMessageRef?: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; orderRef?: string; productRef?: string; riskFlags?: string[]; createdAt?: string; traceId?: string }): Promise<{ message: MessageRecord; event: ConversationEventRecord }> {
+  async createMessage(input: { adminId: string; conversationId: string; direction: MessageRecord['direction']; senderRole: MessageRecord['senderRole']; bodyType: MessageRecord['bodyType']; bodyText?: string; bodyRef?: string; externalMessageRef?: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; orderRef?: string; productRef?: string; riskFlags?: string[]; createdAt?: string; traceId?: string }): Promise<{ message: MessageRecord; event: ConversationEventRecord; created?: boolean }> {
     const conversation = await this.getConversationIncludingDeleted(input.adminId, input.conversationId);
     if (!conversation) throw new Error('CONVERSATION_NOT_FOUND');
     // A new message for a soft-deleted conversation restores it (with its
     // history, which soft-delete deliberately leaves intact).
-    this.restoreConversation(conversation);
-    if (input.externalMessageRef) {
-      const refs = new Set([input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter((value): value is string => Boolean(value)));
-      const existing = [...this.messages.values()].find((item) => item.conversationId === input.conversationId && (refs.has(item.externalMessageRef ?? '') || [...refs].some((ref) => this.inboundMessageAliases.get(`${conversation.accountId}:${input.conversationId}:${ref}`) === item.id)));
+    if (input.externalMessageRef || input.externalMessageRefAliases?.length) {
+      const refs = [input.externalMessageRef, ...(input.externalMessageRefAliases ?? [])].filter((ref): ref is string => Boolean(ref));
+      const { message: existing } = this.resolveMessageRefs(conversation, refs);
       if (existing) {
         const event = this.eventForMessage(input.conversationId, existing.id);
-        if (event) return { message: { ...existing, riskFlags: [...existing.riskFlags] }, event: { ...event, payload: { ...event.payload } } };
+        if (event) return { created: false, message: { ...existing, riskFlags: [...existing.riskFlags] }, event: { ...event, payload: { ...event.payload } } };
+        throw new Error('MESSAGE_EVENT_MISSING');
       }
     }
+    this.restoreConversation(conversation);
     const now = input.createdAt ?? new Date().toISOString();
     const message: MessageRecord = { id: createId(), conversationId: conversation.id, accountId: conversation.accountId, direction: input.direction, senderRole: input.senderRole, bodyType: input.bodyType, bodyText: input.bodyText, bodyRef: input.bodyRef, redactionState: 'visible', status: 'created', readStatus: 0, externalMessageRef: input.externalMessageRef, source: input.source, orderRef: input.orderRef, productRef: input.productRef, riskFlags: [...(input.riskFlags ?? [])], handlingMode: conversation.handlingMode, createdAt: now };
     this.messages.set(message.id, message);
@@ -2056,6 +2123,10 @@ export class MemoryStore implements Store {
       conversation.lastMessageAt = now;
     }
     if (now > conversation.updatedAt) conversation.updatedAt = now;
+    conversation.missingSince = undefined;
+    conversation.missingCount = 0;
+    conversation.manualMissingCount = 0;
+    conversation.manualMissingSince = undefined;
     conversation.version += 1;
     if (message.direction === 'inbound') conversation.unreadCount += 1;
     const cursor = (this.conversationCursors.get(conversation.id) ?? 0) + 1;

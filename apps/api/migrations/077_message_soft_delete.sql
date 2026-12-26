@@ -24,7 +24,17 @@ CREATE INDEX IF NOT EXISTS messages_conversation_deleted_idx
 CREATE INDEX IF NOT EXISTS conversations_account_missing_idx
   ON messages.conversations (account_id, missing_since) WHERE missing_since IS NOT NULL;
 
-ALTER TABLE messages.events DROP CONSTRAINT IF EXISTS events_type_check;
-ALTER TABLE messages.events ADD CONSTRAINT events_type_check CHECK (type IN (
-  'chat.message.created', 'chat.message.updated', 'chat.message.deleted',
-  'chat.conversation.updated', 'chat.conversation.deleted', 'chat.connection.changed'));
+-- migrate.mjs replays all files. Never narrow an event constraint over existing history.
+DO $event_types$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conrelid='messages.events'::regclass
+      AND conname='events_type_check' AND pg_get_constraintdef(oid) LIKE '%chat.conversation.restored%'
+  ) THEN
+    ALTER TABLE messages.events DROP CONSTRAINT IF EXISTS events_type_check;
+    ALTER TABLE messages.events ADD CONSTRAINT events_type_check CHECK (type IN (
+      'chat.message.created', 'chat.message.updated', 'chat.message.deleted',
+      'chat.conversation.updated', 'chat.conversation.deleted', 'chat.conversation.restored', 'chat.connection.changed'));
+  END IF;
+END
+$event_types$;
